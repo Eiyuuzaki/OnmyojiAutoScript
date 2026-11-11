@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OAS 日志与统计</title>
+<link rel="stylesheet" href="/logui/style.css">
+</head>
+<body>
+
+<header class="bar">
+  <span class="brand">OAS&nbsp;日志</span>
+  <select id="script" title="脚本配置"></select>
+  <nav class="tabs">
+    <button class="tab-btn active" data-tab="log">日志</button>
+    <button class="tab-btn" data-tab="stats">统计</button>
+    <button class="tab-btn" data-tab="errors">错误</button>
+  </nav>
+  <span id="status" class="status"></span>
+</header>
+
+<section class="panel active" id="panel-log">
+  <div class="toolbar">
+    <label>行数 <input id="limit" type="number" value="500" min="1" max="2000" step="100"></label>
+    <button id="btn-latest">最新窗口</button>
+    <button id="btn-older">加载更早</button>
+    <label class="switch"><input id="live" type="checkbox"><span>实时</span></label>
+    <span id="loginfo" class="hint"></span>
+  </div>
+  <div id="logview" class="logview"></div>
+</section>
+
+<section class="panel" id="panel-stats">
+  <div class="toolbar">
+    <label>日期 <select id="date"></select></label>
+    <button id="btn-stats">刷新</button>
+    <label class="switch"><input id="statslive" type="checkbox"><span>实时</span></label>
+    <span id="statsinfo" class="hint"></span>
+  </div>
+  <div class="cards" id="cards"></div>
+  <div class="tablewrap">
+    <table class="grid">
+      <thead>
+        <tr><th>任务</th><th class="n">轮次</th><th class="n">时长</th><th class="n">战斗</th><th class="bar">占比</th></tr>
+      </thead>
+      <tbody id="taskrows"></tbody>
+    </table>
+  </div>
+</section>
+
+<section class="panel" id="panel-errors">
+  <div class="toolbar">
+    <label class="switch"><input id="errtoday" type="checkbox" checked><span>仅今天</span></label>
+    <label class="switch"><input id="errmine" type="checkbox"><span>只看当前脚本</span></label>
+    <button id="btn-errors">刷新</button>
+    <span id="errinfo" class="hint"></span>
+  </div>
+  <div class="split">
+    <ul id="errlist" class="errlist"></ul>
+    <div id="errdetail" class="errdetail"><p class="hint">选择左侧一条错误查看详情与截图。</p></div>
+  </div>
+</section>
+
+<script src="/logui/app.js"></script>
+</body>
+</html>

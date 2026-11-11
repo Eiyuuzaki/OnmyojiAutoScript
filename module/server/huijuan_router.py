@@ -1,0 +1,111 @@
+# This Python file uses the following encoding: utf-8
+"""绘卷棋盘接口（区服维度，按配置对应的账号服务器）。
+
+路由：
+  GET /huijuan/{config_name}        读取该配置账号所在区服的绘卷棋盘
+  GET /huijuan/{config_name}/status 桥接/缓存状态（不打游戏）
+
+数据是**实时**从运行中的游戏客户端读取的（客户端缓存了服务器下发的棋盘），
+无需云服务：一个账号只能看到自己所在区服的数据，这也是客户端本身的行为。
+"""
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+from module.logger import logger
+
+from module.memory.bridge import FridaServerManager, MemoryBridge
+from module.memory.huijuan_reader import HuijuanReader
+from module.server.device_router import _read_config_device
+
+huijuan_app = APIRouter()
+
+CACHE_TTL = 20.0
+
+_lock = threading.RLock()
+_bridges: dict[str, MemoryBridge] = {}
+_cache: dict[str, tuple[float, dict]] = {}
+
+
+def _resolve_device(config_name: str) -> tuple[str | None, str | None]:
+    """从配置里取 (serial, package)；auto/空 → None（由桥自动探测）。"""
+    device = _read_config_device(config_name)
+    serial = str(device.get('serial', '') or '')
+    package = str(device.get('package_name', '') or '')
+    if serial in ('', 'auto'):
+        serial = None
+    if package in ('', 'auto'):
+        package = None
+    return serial, package
+
+
+def _ensure_bridge(config_name: str) -> MemoryBridge:
+    """拿可用桥接；失效则重建。"""
+    with _lock:
+        old = _bridges.get(config_name)
+        if old is not None:
+            try:
+                if old.eval('1') == '1':
+                    return old
+            except Exception:
+                pass
+            try:
+                old.close()
+            except Exception:
+                pass
+            _bridges.pop(config_name, None)
+
+        serial, package = _resolve_device(config_name)
+        try:
+            FridaServerManager(device_serial=serial).ensure_running()
+        except Exception as exc:
+            logger.warning(f'[huijuan] frida-server 拉起失败（继续尝试连接）: {exc}')
+
+        bridge = MemoryBridge(device_serial=serial, package=package).connect()
+        _bridges[config_name] = bridge
+        return bridge
+
+
+@huijuan_app.get('/huijuan/{config_name}')
+def huijuan_board(config_name: str, force: bool = False) -> dict[str, Any]:
+    """读取绘卷棋盘（区服维度）。
+
+    游戏未运行或桥接失败时返回 success=False 与原因（前端显示"需要游戏运行"）。
+    """
+    with _lock:
+        cached = _cache.get(config_name)
+        if cached and not force and time.time() - cached[0] < CACHE_TTL:
+            return cached[1]
+
+    try:
+        bridge = _ensure_bridge(config_name)
+        board = HuijuanReader(bridge).read_board()
+        result: dict[str, Any] = {'success': True, 'config_name': config_name, **board}
+    except Exception as exc:
+        logger.exception(f'[huijuan] 读取失败 {config_name}')
+        result = {
+            'success': False,
+            'config_name': config_name,
+            'error': f'读取失败：{exc}',
+            'hint': '需要游戏运行且已进入主界面（内存桥依赖游戏内嵌解释器）',
+        }
+
+    with _lock:
+        _cache[config_name] = (time.time(), result)
+    return result
+
+
+@huijuan_app.get('/huijuan/{config_name}/status')
+def huijuan_status(config_name: str) -> dict[str, Any]:
+    """桥接与缓存状态（不触达游戏）。"""
+    with _lock:
+        cached = _cache.get(config_name)
+        return {
+            'config_name': config_name,
+            'bridge_attached': config_name in _bridges,
+            'cache_age_seconds': round(time.time() - cached[0], 1) if cached else None,
+            'cache_ttl_seconds': CACHE_TTL,
+        }

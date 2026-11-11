@@ -1,0 +1,402 @@
+# This Python file uses the following encoding: utf-8
+"""资源资产接口（按角色隔离）。
+
+路由（挂载在 `/resource` 前缀下）：
+
+  GET  /resource/{config}/roles                    该配置下出现过的角色
+  GET  /resource/{config}/dates?role_key=          某角色的可用日期
+  GET  /resource/{config}?date=&role_key=          单日资源视图（含增量）
+  GET  /resource/{config}/history?item_id=&role_key=&limit=
+  GET  /resource/{config}/stream?date=&role_key=   当日 SSE 增量推送
+  GET  /resource/{config}/status                   采集器状态
+  POST /resource/{config}/collect                  立即采集一次
+  POST /resource/{config}/start|stop               启停采集器
+  POST /resource/{config}/migrate?role_key=        迁移旧版（无角色）数据
+
+`role_key` 缺省时使用该配置下**最近更新**的角色，避免老前端直接 404。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import date
+
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from module.logger import logger
+from module.resource import filters, store
+from module.resource.collector import collector_registry
+
+resource_app = APIRouter(
+    prefix="/resource",
+    tags=["resource"],
+)
+
+
+# ---------------------------------------------------------------------- 模型
+class ResourceItem(BaseModel):
+    id: str = Field(description="资源 ID")
+    name: str = Field(description="资源名称")
+    icon: str = Field(default="", description="图标名")
+    count: int = Field(description="当前数量")
+    delta: int | None = Field(default=None, description="相对基线的增量；null 表示无基线")
+    delta_from: str = Field(default="", description="基线来源：today / yesterday / 空")
+
+
+class ResourceDayResponse(BaseModel):
+    config_name: str
+    role_key: str = ""
+    role: dict = Field(default_factory=dict)
+    date: str
+    updated_at: str = ""
+    items: list[ResourceItem] = Field(default_factory=list)
+    sample_count: int = 0
+
+
+class ResourceRole(BaseModel):
+    role_key: str
+    name: str = ""
+    level: int = 0
+    server_id: str = ""
+    server_name: str = ""
+    short_id: str = ""
+    avatar_id: str = ""
+    last_updated: str = ""
+    dates: list[str] = Field(default_factory=list)
+
+
+class ResourceRolesResponse(BaseModel):
+    config_name: str
+    roles: list[ResourceRole] = Field(default_factory=list)
+
+
+class ResourceDatesResponse(BaseModel):
+    config_name: str
+    role_key: str
+    dates: list[str] = Field(default_factory=list)
+
+
+class ResourceHistoryPoint(BaseModel):
+    date: str
+    count: int
+
+
+class ResourceHistoryResponse(BaseModel):
+    config_name: str
+    role_key: str
+    item_id: str
+    points: list[ResourceHistoryPoint] = Field(default_factory=list)
+
+
+class ResourceSpanResponse(BaseModel):
+    """数据日期跨度，决定前端是否允许自选范围。"""
+
+    config_name: str
+    role_key: str
+    total_days: int = 0
+    first: str = ""
+    last: str = ""
+    can_pick_range: bool = Field(
+        default=False, description="超过 7 天才允许自选时间范围"
+    )
+
+
+class CollectorStatusResponse(BaseModel):
+    config_name: str
+    running: bool
+
+
+class CollectNowResponse(BaseModel):
+    success: bool
+    message: str = ""
+    role_key: str = ""
+    sample_count: int = 0
+
+
+class MigrateResponse(BaseModel):
+    config_name: str
+    role_key: str
+    migrated: int
+    message: str = ""
+
+
+# ---------------------------------------------------------------------- 工具
+def _normalize_config(config_name: str) -> str:
+    name = (config_name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="config_name 不能为空")
+    return name
+
+
+def _parse_date(text: str) -> date:
+    try:
+        return date.fromisoformat(text)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="date 格式应为 YYYY-MM-DD") from exc
+
+
+def _excluded() -> frozenset:
+    """当前生效的排除集合（默认 + deploy.yaml 追加）。"""
+    try:
+        from module.server.setting import State
+        return filters.excluded_ids(State.deploy_config)
+    except Exception:
+        return filters.excluded_ids()
+
+
+def _resolve_role(config_name: str, role_key: str) -> str:
+    """确定要查询的角色。
+
+    `role_key` 为空时退回「最近更新的角色」；一个角色都没有时返回 `_unknown`。
+    """
+    key = (role_key or "").strip()
+    if key:
+        return key
+    roles = store.list_roles(config_name)
+    if roles:
+        return roles[0]["role_key"]
+    return store.UNKNOWN_ROLE
+
+
+# ---------------------------------------------------------------------- 路由
+@resource_app.get("/{config_name}/roles", response_model=ResourceRolesResponse)
+async def resource_roles(config_name: str):
+    """列出该配置下出现过的角色（按最后更新时间倒序）。"""
+    name = _normalize_config(config_name)
+    roles = []
+    for r in store.list_roles(name):
+        info = r.get("role") or {}
+        roles.append(ResourceRole(
+            role_key=r["role_key"],
+            name=str(info.get("name", "")),
+            level=int(info.get("level", 0) or 0),
+            server_id=str(info.get("server_id", "")),
+            server_name=str(info.get("server_name", "")),
+            short_id=str(info.get("short_id", "")),
+            avatar_id=str(info.get("avatar_id", "")),
+            last_updated=r.get("last_updated", ""),
+            dates=r.get("dates", []),
+        ))
+    return ResourceRolesResponse(config_name=name, roles=roles)
+
+
+@resource_app.get("/{config_name}/dates", response_model=ResourceDatesResponse)
+async def resource_dates(
+    config_name: str,
+    role_key: str = Query(default="", description="角色键；留空用最近更新的角色"),
+):
+    """列出某角色有资源记录的日期（倒序）。"""
+    name = _normalize_config(config_name)
+    key = _resolve_role(name, role_key)
+    return ResourceDatesResponse(
+        config_name=name, role_key=key, dates=store.list_dates(name, key)
+    )
+
+
+@resource_app.get("/{config_name}", response_model=ResourceDayResponse)
+async def resource_day(
+    config_name: str,
+    date_text: str = Query(default="", alias="date", description="YYYY-MM-DD，默认今天"),
+    role_key: str = Query(default="", description="角色键；留空用最近更新的角色"),
+):
+    """读取某一天的资源快照与增量（限定在该角色内）。"""
+    name = _normalize_config(config_name)
+    day = _parse_date(date_text).isoformat() if date_text else date.today().isoformat()
+    key = _resolve_role(name, role_key)
+
+    view = store.build_day_view(name, key, day, excluded=_excluded())
+    return ResourceDayResponse(**view)
+
+
+@resource_app.get("/{config_name}/history", response_model=ResourceHistoryResponse)
+async def resource_history(
+    config_name: str,
+    item_id: str = Query(default="", description="资源 ID（精确查询，与 item_name 二选一）"),
+    item_name: str = Query(
+        default="",
+        description="资源名称；给定时按名称跨期聚合（绘卷碎片每期换 ID，需用名称）",
+    ),
+    role_key: str = Query(default="", description="角色键；留空用最近更新的角色"),
+    limit: int = Query(default=30, ge=1, le=3650),
+    days: int = Query(default=0, ge=0, le=3650, description="只取最近 N 天，0=不限"),
+    start: str = Query(default="", description="自定义区间起，YYYY-MM-DD"),
+    end: str = Query(default="", description="自定义区间止，YYYY-MM-DD"),
+):
+    """单项资源的历史序列（限定该角色）。
+
+    前端逻辑：
+    * 普通资产 → 传 item_id
+    * 周期性资产（绘卷碎片）→ 传 item_name，跨期连成一条曲线
+    * 数据不足 7 天 → 只传 days=7；超过 7 天 → 允许自选 start/end
+    """
+    name = _normalize_config(config_name)
+    if not item_id and not item_name:
+        raise HTTPException(
+            status_code=422, detail="item_id 与 item_name 至少提供一个"
+        )
+    key = _resolve_role(name, role_key)
+    # 区间格式校验（给错直接 422，避免静默返回空）
+    if start:
+        _parse_date(start)
+    if end:
+        _parse_date(end)
+    points = store.build_history(
+        name, key, str(item_id), limit=limit, days=days,
+        start=start, end=end, item_name=item_name,
+    )
+    return ResourceHistoryResponse(
+        config_name=name, role_key=key,
+        item_id=str(item_id or item_name), points=points
+    )
+
+
+@resource_app.get("/{config_name}/history/span", response_model=ResourceSpanResponse)
+async def resource_history_span(
+    config_name: str,
+    role_key: str = Query(default="", description="角色键；留空用最近更新的角色"),
+):
+    """数据的日期跨度，决定前端是否允许自选时间范围。"""
+    name = _normalize_config(config_name)
+    key = _resolve_role(name, role_key)
+    span = store.history_span(name, key)
+    return ResourceSpanResponse(config_name=name, role_key=key, **span)
+
+
+@resource_app.get("/{config_name}/ledger")
+async def resource_ledger(
+    config_name: str,
+    days: int = Query(default=7, ge=1, le=365, description="区间天数（最近 N 天）"),
+    role_key: str = Query(default="", description="角色键；留空用最近更新的角色"),
+):
+    """区间账本：最近 N 天首尾对比，每资产的净增量（|delta| 降序）。"""
+    name = _normalize_config(config_name)
+    key = _resolve_role(name, role_key)
+    view = store.build_ledger(name, key, days=days, excluded=_excluded())
+    return view
+
+
+@resource_app.get("/{config_name}/status", response_model=CollectorStatusResponse)
+async def resource_status(config_name: str):
+    """查询采集器是否在跑。"""
+    name = _normalize_config(config_name)
+    collector = collector_registry.get(name)
+    return CollectorStatusResponse(config_name=name, running=bool(collector and collector.running))
+
+
+@resource_app.post("/{config_name}/start", response_model=CollectorStatusResponse)
+async def resource_start(config_name: str, interval: int = Query(default=300, ge=30, le=86400)):
+    """启动该配置的资源采集器。"""
+    name = _normalize_config(config_name)
+    try:
+        collector_registry.start(name, interval=interval)
+    except Exception as e:
+        logger.exception(e)
+        raise HTTPException(status_code=500, detail=f"启动失败: {e}") from e
+    return CollectorStatusResponse(config_name=name, running=True)
+
+
+@resource_app.post("/{config_name}/stop", response_model=CollectorStatusResponse)
+async def resource_stop(config_name: str):
+    """停止采集器。
+
+    **不能直接在事件循环里调 stop**：它内部 `join(timeout=5)` 并关闭桥接，
+    而关桥要拿 eval 持有的锁（frida 的 eval 没有超时，游戏正在加载时
+    PyGILState_Ensure 可阻塞数秒以上）。同步执行会把整个 FastAPI 事件
+    循环冻住，期间所有 API/WebSocket 全部卡死。丢进线程池执行，接口本身
+    立即返回。
+    """
+    name = _normalize_config(config_name)
+    loop = asyncio.get_running_loop()
+    try:
+        await loop.run_in_executor(None, collector_registry.stop, name)
+    except Exception as e:
+        logger.exception(e)
+        raise HTTPException(status_code=500, detail=f"停止失败: {e}") from e
+    return CollectorStatusResponse(config_name=name, running=False)
+
+
+@resource_app.post("/{config_name}/collect", response_model=CollectNowResponse)
+async def resource_collect(config_name: str):
+    """立即采集一次（同步执行，用于调试）。
+
+    用 `collect_once` 而不是 `start`：后者会给该 config 建一个**常驻**
+    采集器（默认每天 04:00 + 6h 心跳），绕过 `ResourceEnable` 开关，
+    状态还永远显示 running。手动采一次就只采一次。
+    """
+    name = _normalize_config(config_name)
+
+    loop = asyncio.get_running_loop()
+    try:
+        collector = await loop.run_in_executor(
+            None, collector_registry.collect_once, name
+        )
+    except Exception as e:
+        logger.exception(e)
+        return CollectNowResponse(success=False, message=str(e))
+
+    key = collector._last_role_key or _resolve_role(name, "")
+    today = date.today().isoformat()
+    day_data = store.load_day(name, key, today)
+    return CollectNowResponse(
+        success=True,
+        message="已采集",
+        role_key=key,
+        sample_count=len(day_data.get("samples") or []),
+    )
+
+
+@resource_app.post("/{config_name}/migrate", response_model=MigrateResponse)
+async def resource_migrate(
+    config_name: str,
+    role_key: str = Query(default="", description="把旧版无角色数据迁给哪个角色"),
+):
+    """把旧版 `log/resource/<config>/<date>.json` 迁移到角色目录下。
+
+    升级前采集的数据没有角色信息，只有你确认当时用的是哪个角色时才应迁移。
+    """
+    name = _normalize_config(config_name)
+    key = _resolve_role(name, role_key)
+    if key == store.UNKNOWN_ROLE:
+        raise HTTPException(status_code=400, detail="没有可迁移的目标角色，请先采集一次")
+    migrated = store.migrate_legacy(name, key)
+    return MigrateResponse(
+        config_name=name, role_key=key, migrated=migrated,
+        message=f"已迁移 {migrated} 个文件" if migrated else "没有需要迁移的文件",
+    )
+
+
+@resource_app.get("/{config_name}/stream")
+async def resource_stream(
+    config_name: str,
+    date_text: str = Query(default="", alias="date", description="YYYY-MM-DD，默认今天"),
+    role_key: str = Query(default="", description="角色键；留空用最近更新的角色"),
+):
+    """当日资源的 SSE 推送：数值有变化时推一条 `event: snapshot`。"""
+    name = _normalize_config(config_name)
+    day = _parse_date(date_text).isoformat() if date_text else date.today().isoformat()
+
+    async def event_stream():
+        last_signature = None
+        while True:
+            # 每次重新解析角色：切号后会自动跟随到新角色
+            key = _resolve_role(name, role_key)
+            view = store.build_day_view(name, key, day, excluded=_excluded())
+            signature = json.dumps(
+                [key, [[i["id"], i["count"]] for i in view["items"]]],
+                ensure_ascii=False,
+            )
+            if signature != last_signature:
+                last_signature = signature
+                payload = json.dumps(view, ensure_ascii=False)
+                yield f"event: snapshot\ndata: {payload}\n\n"
+            else:
+                yield ": keepalive\n\n"
+            await asyncio.sleep(10)
+
+    response = StreamingResponse(event_stream(), media_type="text/event-stream")
+    response.headers["Cache-Control"] = "no-cache"
+    response.headers["Connection"] = "keep-alive"
+    response.headers["X-Accel-Buffering"] = "no"
+    return response
