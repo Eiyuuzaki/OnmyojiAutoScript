@@ -147,7 +147,14 @@ class SoloExploration(BaseExploration):
                 self.device.click_record_remove(self.S_SWIPE_BACKGROUND_RIGHT.name)
                 if self.check_exit():
                     break
-                self.ui_click(self.I_E_EXPLORATION_CLICK, stop=self.I_E_SETTINGS_BUTTON)
+                # 限时点击：连点 10 次会触发 GameTooManyClickError 并重启游戏，
+                # 加 timeout 提前退出；失败则退回选关重进（章节界面偶发无响应）
+                ok = self.ui_click(
+                    self.I_E_EXPLORATION_CLICK,
+                    stop=self.I_E_SETTINGS_BUTTON,
+                    timeout=8)
+                if not ok:
+                    self.recover_exploration_entrance('solo')
                 continue
             #
             elif scene == Scene.MAIN:
@@ -192,6 +199,7 @@ class SoloExploration(BaseExploration):
             elif scene == Scene.BATTLE_PREPARE or scene == Scene.BATTLE_FIGHTING:
                 self.check_take_over_battle(is_screenshot=False, config=self._config.general_battle_config)
             elif scene == Scene.UNKNOWN:
+                self.handle_unknown_scene('solo')
                 continue
 
     def run_leader(self):
@@ -311,6 +319,7 @@ class SoloExploration(BaseExploration):
             elif scene == Scene.BATTLE_PREPARE or scene == Scene.BATTLE_FIGHTING:
                 self.check_take_over_battle(is_screenshot=False, config=self._config.general_battle_config)
             elif scene == Scene.UNKNOWN:
+                self.handle_unknown_scene('leader')
                 continue
 
     def run_member(self):
@@ -367,6 +376,7 @@ class SoloExploration(BaseExploration):
                 logger.info('[run_member] Handling scene: BATTLE')
                 self.check_take_over_battle(is_screenshot=False, config=self._config.general_battle_config)
             elif scene == Scene.UNKNOWN:
+                self.handle_unknown_scene('member')
                 continue
 
     def invite_friend(self, name: str = None, find_mode: FindMode = FindMode.AUTO_FIND) -> bool:

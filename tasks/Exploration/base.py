@@ -67,7 +67,62 @@ class BaseExploration(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, Replace
         logger.info(f'Swipe end area diff: {diff:.2f}')
         return diff <= threshold
 
+    # ---- 未知场景兜底参数 ----
+    UNKNOWN_OBSERVE_THRESHOLD = 5   # 连续未知场景达到该次数才尝试恢复
+    UNKNOWN_RECOVER_MAX = 3         # 恢复尝试上限，超过判卡死交由上层重启
+
     def get_current_scene(self, reuse_screenshot: bool = True) -> Scene:
+        scene = self._detect_scene(reuse_screenshot)
+        if scene != Scene.UNKNOWN:
+            # 场景恢复正常，清零未知场景计数
+            self._unknown_cnt = 0
+            self._unknown_recover_cnt = 0
+        return scene
+
+    def handle_unknown_scene(self, tag: str = '') -> None:
+        """未知场景兜底：连续多次未知则导航回探索页，超过上限判卡死。
+
+        原实现是 `elif scene == Scene.UNKNOWN: continue` 纯空转：场景落在
+        庭院/弹窗时既不点击也不导航，只能等 stuck_timer 判卡死重启游戏。
+        """
+        self._unknown_cnt = getattr(self, '_unknown_cnt', 0) + 1
+        if self._unknown_cnt < self.UNKNOWN_OBSERVE_THRESHOLD:
+            logger.warning(
+                f'[{tag}] 未知场景 {self._unknown_cnt}/{self.UNKNOWN_OBSERVE_THRESHOLD}')
+            time.sleep(0.5)
+            return
+
+        self._unknown_recover_cnt = getattr(self, '_unknown_recover_cnt', 0) + 1
+        if self._unknown_recover_cnt > self.UNKNOWN_RECOVER_MAX:
+            logger.error(
+                f'[{tag}] 未知场景恢复失败 {self.UNKNOWN_RECOVER_MAX} 次，判定卡死')
+            self._unknown_cnt = 0
+            self._unknown_recover_cnt = 0
+            raise GameStuckError(f'Unknown scene unrecoverable ({tag})')
+
+        logger.warning(
+            f'[{tag}] 连续 {self._unknown_cnt} 次未知场景，导航回探索页'
+            f'（第 {self._unknown_recover_cnt}/{self.UNKNOWN_RECOVER_MAX} 次恢复）')
+        self._unknown_cnt = 0
+        try:
+            self.goto_page(pages.page_mainline)
+        except Exception as exc:
+            logger.warning(f'[{tag}] 恢复导航异常: {exc}')
+
+    def recover_exploration_entrance(self, tag: str = '') -> None:
+        """探索入口点击无响应后的恢复：清点击计数 + 退回选关重进。
+
+        章节界面偶发点「探索」无反应，连点 10 次会触发 GameTooManyClickError
+        并重启游戏；这里主动退回选关重进，避开连点保护。
+        """
+        logger.warning(f'[{tag}] 探索入口无响应，退回选关重进')
+        self.device.click_record_remove(self.I_E_EXPLORATION_CLICK.name)
+        try:
+            self.goto_page(pages.page_mainline)
+        except Exception as exc:
+            logger.warning(f'[{tag}] 退回选关异常: {exc}')
+
+    def _detect_scene(self, reuse_screenshot: bool = True) -> Scene:
         if not reuse_screenshot:
             self.screenshot()
 
