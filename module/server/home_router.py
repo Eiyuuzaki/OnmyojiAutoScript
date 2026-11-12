@@ -98,6 +98,21 @@ async def additional_translate() -> dict:
     return {}
 
 
+@home_app.get('/i18n_full')
+async def i18n_full() -> dict:
+    """完整的中文翻译映射（含小写枚举值）。
+
+    参数页的下拉项是枚举原始值（ignore / wait_10s / restart …），
+    /task_name_translate 只返回首字母大写的键，覆盖不到；前端拉这份
+    完整表即可把参数名、说明、枚举值一并翻译。
+    """
+    try:
+        return I18n.load_zh_cn()
+    except Exception as e:
+        logger.error(e)
+    return {}
+
+
 @home_app.get('/task_name_translate')
 async def task_name_translate() -> dict:
     """任务名 → 中文显示名。
