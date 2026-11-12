@@ -104,10 +104,42 @@ class BaseExploration(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, Replace
             f'[{tag}] 连续 {self._unknown_cnt} 次未知场景，导航回探索页'
             f'（第 {self._unknown_recover_cnt}/{self.UNKNOWN_RECOVER_MAX} 次恢复）')
         self._unknown_cnt = 0
+        # 先清弹窗：协作邀请等弹窗盖住画面时，直接导航会失败
+        try:
+            if self.dismiss_popups(tag):
+                logger.info(f'[{tag}] 弹窗已关闭，重新识别场景')
+                return
+        except Exception as exc:
+            logger.warning(f'[{tag}] 清理弹窗异常: {exc}')
         try:
             self.goto_page(pages.page_mainline)
         except Exception as exc:
             logger.warning(f'[{tag}] 恢复导航异常: {exc}')
+
+    def dismiss_popups(self, tag: str = '', rounds: int = 2) -> bool:
+        """清理挡住画面的弹窗（协作邀请/公告/奖励提示等）。
+
+        只点「红叉」和「取消」两类安全按钮，绝不点确定：邀请弹窗上的
+        确定会接受协作任务，对用户是不可逆的操作。
+
+        Returns:
+            True 表示至少关掉了一个弹窗。
+        """
+        closed = False
+        for _ in range(rounds):
+            self.screenshot()
+            if self.appear(self.I_UI_BACK_RED):
+                logger.warning(f'[{tag}] 检测到弹窗，点击红叉关闭')
+                self.ui_click_until_disappear(self.I_UI_BACK_RED, interval=0.8, timeout=4)
+                closed = True
+                continue
+            if self.appear(self.I_UI_CANCEL):
+                logger.warning(f'[{tag}] 检测到取消/拒绝类弹窗，点击取消')
+                self.ui_click_until_disappear(self.I_UI_CANCEL, interval=0.8, timeout=4)
+                closed = True
+                continue
+            break
+        return closed
 
     def recover_exploration_entrance(self, tag: str = '') -> None:
         """探索入口点击无响应后的恢复：清点击计数 + 退回选关重进。
