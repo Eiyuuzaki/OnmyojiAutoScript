@@ -22,14 +22,17 @@ from module.atom.swipe import RuleSwipe
 from module.base.timer import Timer
 from module.config.config import Config
 from module.device.device import Device
-from module.exception import ScriptError
+from module.device.network import is_online, wait_until_online
+from module.exception import GameStuckError, ScriptError
 from module.logger import logger
 from module.ocr.base_ocr import OcrMode
 
 from tasks.Component.Costume.costume_base import CostumeBase
 from tasks.Component.config_base import Time
 from tasks.GlobalGame.assets import GlobalGameAssets
-from tasks.GlobalGame.config_emergency import FriendInvitation
+from tasks.GlobalGame.config_emergency import (FriendInvitation,
+                                               WhenNetworkAbnormal,
+                                               WhenNetworkError)
 
 
 
@@ -151,17 +154,87 @@ class BaseTask(GlobalGameAssets, CostumeBase):
         # 判断勾协
         self._burst()
 
-        # # 判断网络异常
-        # if self.appear(self.I_NETWORK_ABNORMAL):
-        #     logger.warning(f"Network abnormal")
-        #     raise GameStuckError
-        #
-        # # 判断网络错误
-        # if self.appear(self.I_NETWORK_ERROR):
-        #     logger.warning(f"Network error")
-        #     raise GameStuckError
+        # 判断网络异常 / 需要重新连接服务器
+        # 历史实现里这段是注释，断网时只能等设备层 300 秒卡死判定，
+        # 再被登录重试打满后 exit(1)，长时间断网后脚本会永久停摆。
+        self._handle_network_popup()
 
         return self.device.image
+
+    # 网络弹窗检测间隔（秒）：截图每帧都调，必须限频
+    NETWORK_POPUP_INTERVAL = 5
+    # 同一弹窗的处理冷却时间（秒），避免连续截图时反复等待/反复重启
+    NETWORK_POPUP_COOLDOWN = 60
+
+    def _handle_network_popup(self) -> None:
+        """
+        检测网络弹窗，按全局配置 GlobalGame.Emergency 处理
+
+        Raises:
+            GameStuckError: 需要重启游戏 / 网络等待超时
+        """
+        try:
+            emergency = self.config.global_game.emergency
+        except Exception:
+            return
+
+        if self.appear(self.I_NETWORK_ABNORMAL, interval=self.NETWORK_POPUP_INTERVAL):
+            if self._network_popup_ready():
+                self._on_network_abnormal(emergency)
+            return
+
+        if self.appear(self.I_NETWORK_ERROR, interval=self.NETWORK_POPUP_INTERVAL):
+            if self._network_popup_ready():
+                self._on_network_error(emergency)
+
+    def _network_popup_ready(self) -> bool:
+        """限频：同一个弹窗冷却时间内只处理一次"""
+        now = time()
+        last = getattr(self, '_network_popup_ts', 0.0)
+        if now - last < self.NETWORK_POPUP_COOLDOWN:
+            return False
+        self._network_popup_ts = now
+        return True
+
+    def _on_network_abnormal(self, emergency) -> None:
+        policy = emergency.when_network_abnormal
+        if policy == WhenNetworkAbnormal.DO_NOTHING:
+            return
+        logger.warning(f'Network abnormal, policy: {policy.value}')
+        if policy == WhenNetworkAbnormal.WAIT_10S:
+            self.device.sleep(10)
+            return
+        if policy == WhenNetworkAbnormal.WAIT_UNTIL_ONLINE:
+            if self.wait_network_recover(emergency):
+                logger.info('Network recovered, resume current task')
+                return
+            raise GameStuckError('Network not recovered in time')
+        raise GameStuckError('Network abnormal')
+
+    def _on_network_error(self, emergency) -> None:
+        """游戏客户端已掉线（需要重新连接服务器），只能重进"""
+        policy = emergency.when_network_error
+        logger.warning(f'Network error, policy: {policy.value}')
+        if policy == WhenNetworkError.WAIT_UNTIL_ONLINE:
+            if not self.wait_network_recover(emergency):
+                raise GameStuckError('Network still offline')
+        raise GameStuckError('Network error, game client disconnected')
+
+    def wait_network_recover(self, emergency=None) -> bool:
+        """
+        按全局配置等待外网恢复
+
+        Returns:
+            bool: True 已恢复，False 等待超时
+        """
+        if is_online():
+            return True
+        if emergency is None:
+            emergency = self.config.global_game.emergency
+        timeout = emergency.network_wait_timeout.total_seconds()
+        interval = max(1, int(emergency.network_check_interval))
+        logger.warning(f'Waiting for network, timeout {timeout:.0f}s')
+        return wait_until_online(timeout=timeout, interval=interval)
 
     def maybe_screenshot(self, soft_skip: bool = False):
         """

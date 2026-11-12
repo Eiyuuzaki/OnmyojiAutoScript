@@ -3,11 +3,13 @@
 # github https://github.com/runhey
 import random
 from module.base.timer import Timer
+from module.device.network import is_online, wait_until_online
 from module.exception import RequestHumanTakeover, GameTooManyClickError, GameStuckError
 from module.logger import logger
 from tasks.Restart.assets import RestartAssets
 from tasks.GameUi.assets import GameUiAssets
 from tasks.Component.GeneralBuff.assets import GeneralBuffAssets
+from tasks.GlobalGame.config_emergency import WhenNetworkError
 from tasks.base_task import BaseTask
 import time
 
@@ -66,10 +68,13 @@ class LoginHandler(BaseTask, RestartAssets, GameUiAssets, GeneralBuffAssets):
                         continue
                     confirm_timer.reset()
 
-            # 网络异常
-            # if self.ocr_appear(self.O_LOGIN_NETWORK):
-            #     logger.error('Network error')
-            #     raise RequestHumanTakeover('Network error')
+            # 网络异常：正在连接服务器
+            # 断网时这里等待恢复，不再让 LOGIN_CHECK 的 300 秒卡死判定
+            # 把流程推到 RequestHumanTakeover（那会 exit(1) 带走整个调度器）
+            # 注意：正常进游戏也会短暂出现该文案，只有真断网才介入
+            if self.ocr_appear(self.O_LOGIN_NETWORK, interval=5) and not is_online():
+                self._on_connecting_server()
+                continue
 
             # 跳过观看视频
             # if self.ocr_appear_click(self.O_LOGIN_SKIP_1, interval=1):
@@ -145,6 +150,42 @@ class LoginHandler(BaseTask, RestartAssets, GameUiAssets, GeneralBuffAssets):
                 continue
 
         return login_success
+
+    def _on_connecting_server(self) -> None:
+        """
+        登录界面的"正在连接服务器"：按全局配置处理
+
+        Raises:
+            GameStuckError: 选择重启策略，或等待网络超时
+        """
+        emergency = self.config.global_game.emergency
+        policy = emergency.when_network_error
+        logger.warning(f'Connecting to server, policy: {policy.value}')
+        if policy != WhenNetworkError.WAIT_UNTIL_ONLINE:
+            raise GameStuckError('Network error')
+        if not self.wait_network_recover(emergency):
+            raise GameStuckError('Network still offline')
+        logger.info('Network recovered, keep logging in')
+
+    def _network_gate(self, stage: str = 'login') -> None:
+        """
+        拉起游戏前先确认外网可用
+
+        断网期间拉起游戏只会卡在"正在连接服务器"，白耗 300 秒卡死判定。
+        仅在 when_network_error = wait_until_online 时生效。
+
+        Raises:
+            RequestHumanTakeover: 等待超时仍未恢复
+        """
+        emergency = self.config.global_game.emergency
+        if emergency.when_network_error != WhenNetworkError.WAIT_UNTIL_ONLINE:
+            return
+        if is_online():
+            return
+        logger.warning(f'[{stage}] Network is offline, wait before starting the game')
+        if not self.wait_network_recover(emergency):
+            logger.error(f'[{stage}] Network not recovered, skip starting the game')
+            raise RequestHumanTakeover('Network offline')
 
     def app_handle_login(self) -> bool:
         for _ in range(2):
