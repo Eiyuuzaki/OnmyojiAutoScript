@@ -537,6 +537,41 @@ class Script:
             self.config.task_call('SoulsTidy')
             time.sleep(1)
 
+    def _hold_for_network(self, command: str) -> bool:
+        """
+        断网导致的失败不要带走整个调度进程
+
+        历史实现里 RequestHumanTakeover / 未知异常一律 exit(1)，
+        断网超过登录重试上限后脚本就永久停摆，必须人工点启动。
+        这里：确认当前离线 → 按全局配置等待 → 安排 Restart 重新登录。
+
+        :param command: 失败的任务名
+        :return: True 表示已接管，调用方应继续循环而不是退出
+        """
+        try:
+            emergency = self.config.global_game.emergency
+        except Exception:
+            return False
+
+        from module.device.network import is_online, wait_until_online
+        if is_online():
+            return False
+
+        logger.warning(f'[{command}] Network is offline, hold the scheduler instead of exit')
+        timeout = emergency.network_wait_timeout.total_seconds()
+        interval = max(1, int(emergency.network_check_interval))
+        recovered = wait_until_online(timeout=timeout, interval=interval)
+        if not recovered:
+            # 等不到也退出循环：交给 Restart 再等一轮，
+            # 这样 ISP 长时间故障也不会把进程带走。
+            logger.warning(f'[{command}] Network still offline, retry via Restart later')
+        self.failure_record[command] = 0
+        try:
+            self.config.task_call('Restart')
+        except Exception as err:
+            logger.error(f'[{command}] Schedule Restart failed: {err}')
+        return True
+
     def run(self, command: str) -> bool:
         """
         :param command:  大写驼峰命名的任务名字
@@ -610,6 +645,8 @@ class Script:
         except RequestHumanTakeover as e:
             logger.critical(e)
             self.exception_handler(e=e, command=command)
+            if self._hold_for_network(command):
+                return False
             logger.critical('Request human takeover')
             self.config.notifier.push(title=f'{I18n.trans_zh_cn(command)}{command}', content=f"<{self.config_name}> RequestHumanTakeover")
             exit(1)
@@ -617,6 +654,8 @@ class Script:
             logger.exception(e)
             self.exception_handler(e=e, command=command)
             self.save_error_log()
+            if self._hold_for_network(command):
+                return False
             self.config.notifier.push(title=f'{I18n.trans_zh_cn(command)}{command}', content=f"<{self.config_name}> Exception occured")
             exit(1)
 
@@ -700,6 +739,10 @@ class Script:
             # deep_set(self.failure_record, keys=task, value=failed)
             self.failure_record[task] = failed
             if failed >= 3:
+                # 断网期间连续失败很正常，别把进程带走
+                if self._hold_for_network(task):
+                    del_cached_property(self, 'config')
+                    continue
                 logger.critical(f"Task `{task}` failed 3 or more times.")
                 logger.critical("Possible reason #1: You haven't used it correctly. "
                                 "Please read the help text of the options.")

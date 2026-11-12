@@ -4,6 +4,7 @@
 # github https://github.com/runhey
 import sys, os
 import signal
+import time
 import asyncio
 import multiprocessing
 from asyncio import QueueEmpty, CancelledError, sleep
@@ -29,6 +30,11 @@ class ScriptState(int, Enum):
 
 class ScriptProcess(ScriptWSManager):
 
+    # 看门狗：每 5 秒检查一次子进程，10 分钟内最多自动拉起 2 次
+    WATCHDOG_INTERVAL = 5
+    WATCHDOG_WINDOW = 600
+    WATCHDOG_MAX_RESTART = 2
+
     def __init__(self, config_name: str) -> None:
         super().__init__()
         if config_name not in ConfigManager.all_script_files():
@@ -38,6 +44,7 @@ class ScriptProcess(ScriptWSManager):
         self.state_queue = multiprocessing.Queue()
         self.state: ScriptState = ScriptState.INACTIVE
         self._process = None
+        self._watchdog_restarts: list[float] = []
 
     async def start(self):
         self.state = ScriptState.RUNNING
@@ -120,6 +127,50 @@ class ScriptProcess(ScriptWSManager):
                 logger.info(f'[Resource] {self.config_name} {event} → 已请求采集')
         except Exception as e:
             logger.warning(f'[Resource] 通知采集器失败: {e}')
+
+    async def coroutine_watchdog(self):
+        """脚本子进程看门狗。
+
+        子进程异常退出（断网、脚本错误触发的 exit(1)）后以前没人管，
+        GUI 只显示 warning，必须人工点启动。这里按全局配置
+        GlobalGame.Emergency.auto_restart_script 决定是否自动拉起，
+        并做限频，避免崩溃循环。
+        """
+        from module.config.config import Config
+
+        while 1:
+            await sleep(self.WATCHDOG_INTERVAL)
+            try:
+                # 用户主动停止 / 服务端退出：不干预
+                if self.state == ScriptState.INACTIVE:
+                    continue
+                if self._process is not None and self._process.is_alive():
+                    continue
+
+                try:
+                    if not Config(self.config_name).global_game.emergency.auto_restart_script:
+                        continue
+                except Exception as e:
+                    logger.warning(f'[{self.config_name}] Read auto_restart_script failed: {e}')
+                    continue
+
+                now = time.time()
+                self._watchdog_restarts = [
+                    t for t in self._watchdog_restarts if now - t < self.WATCHDOG_WINDOW
+                ]
+                if len(self._watchdog_restarts) >= self.WATCHDOG_MAX_RESTART:
+                    logger.error(f'[{self.config_name}] Script died too often, give up auto restart')
+                    self.state = ScriptState.WARNING
+                    continue
+
+                logger.warning(f'[{self.config_name}] Script process died, restarting automatically')
+                self._watchdog_restarts.append(now)
+                await self.start()
+            except CancelledError:
+                raise
+            except Exception as e:
+                logger.error(f'[{self.config_name}] Watchdog error: {e}')
+                continue
 
     async def coroutine_broadcast_state(self):
         try:

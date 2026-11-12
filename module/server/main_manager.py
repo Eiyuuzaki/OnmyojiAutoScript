@@ -98,6 +98,11 @@ class MainManager(ConfigManager):
                 if coroutine_log_name not in tasks:
                     tasks[coroutine_log_name] = asyncio.create_task(script_p.coroutine_broadcast_log(),
                                                                     name=coroutine_log_name)
+                # 子进程看门狗：进程意外退出时自动拉起
+                watchdog_name = f'coroutine_watchdog_{name}'
+                if watchdog_name not in tasks:
+                    tasks[watchdog_name] = asyncio.create_task(script_p.coroutine_watchdog(),
+                                                               name=watchdog_name)
 
     async def restart_processes(self, script_instances: list[str]):
         for instance in script_instances:
