@@ -28,6 +28,7 @@ CACHE_TTL = 20.0
 _lock = threading.RLock()
 _bridges: dict[str, MemoryBridge] = {}
 _cache: dict[str, tuple[float, dict]] = {}
+_refreshing: set[str] = set()
 
 
 def _resolve_device(config_name: str) -> tuple[str | None, str | None]:
@@ -77,9 +78,38 @@ def huijuan_board(config_name: str, force: bool = False) -> dict[str, Any]:
     """
     with _lock:
         cached = _cache.get(config_name)
-        if cached and not force and time.time() - cached[0] < CACHE_TTL:
-            return cached[1]
+        fresh = cached and not force and time.time() - cached[0] < CACHE_TTL
 
+    # 缓存新鲜 → 直接回
+    if fresh:
+        return cached[1]
+
+    # 过期但有旧值 → 先回旧值，后台线程静默刷新（stale-while-revalidate）。
+    # 内存桥一次读取 3.5s+，同步等会让每次进页面都白屏。
+    if cached and not force:
+        if config_name not in _refreshing:
+            _refreshing.add(config_name)
+
+            def _refresh():
+                try:
+                    bridge = _ensure_bridge(config_name)
+                    board = HuijuanReader(bridge).read_board()
+                    result: dict[str, Any] = {
+                        'success': True, 'config_name': config_name, **board,
+                    }
+                except Exception as exc:
+                    logger.warning(f'[huijuan] 后台刷新失败 {config_name}: {exc}')
+                    return
+                finally:
+                    with _lock:
+                        _refreshing.discard(config_name)
+                with _lock:
+                    _cache[config_name] = (time.time(), result)
+
+            threading.Thread(target=_refresh, daemon=True).start()
+        return cached[1]
+
+    # 无旧值（首次）或 force → 同步读取
     try:
         bridge = _ensure_bridge(config_name)
         board = HuijuanReader(bridge).read_board()
