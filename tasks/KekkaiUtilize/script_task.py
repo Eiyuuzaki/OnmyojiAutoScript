@@ -581,6 +581,10 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
 
         # ============== 初始化阶段 ==============#
         logger.info(f'启动{"探索模式" if not selected_card else f"确认模式 | 目标: {best_card_type} @ {best_card_num}"}')
+        # 上一轮搜索可能已把列表滑到底（本轮确认模式从当前姿态开始时
+        # 底部之下全是空白，直接"连续4次未检测到结界卡"而失败），
+        # 每次搜索前先回到列表顶部
+        self._scroll_card_list_to_top()
         timer = Timer(TIMEOUT).start()
         miss_count = 0  # 连续无卡计数器
 
@@ -659,6 +663,20 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
         # ============== 终止处理 ==============#
         logger.warning(f'⚠️ 已达到最大滑动次数{MAX_SWIPES}, 终止流程')
         return None
+
+    def _scroll_card_list_to_top(self, flings: int = 5):
+        """把结界卡列表快速滑回顶部。
+
+        探索模式会一路滑到列表末尾；确认模式若也从末尾开始，
+        底部之下没有卡，会立刻连续未检测到而失败。
+        用短时长轻扫产生 fling，比慢速拖动快得多。
+        在顶部时继续轻扫无副作用（列表自然钳制）。
+        """
+        logger.info('⬆️ 滑回结界卡列表顶部')
+        for _ in range(flings):
+            self.device.swipe_adb((480, 160), (480, 600), duration=0.3)
+            time.sleep(0.5)
+        time.sleep(1)
 
     def perform_swipe_action(self):
         """统一滑动操作"""
