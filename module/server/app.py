@@ -20,6 +20,7 @@ from module.server.huijuan_router import huijuan_app
 from module.server.activity_router import activity_app
 from module.server.role_router import role_app
 from module.server.notify_router import notify_app, ensure_foster_loop
+from module.server.huijuan_alert_router import alert_app, ensure_huijuan_alert_loop
 from module.server.stats_router import stats_app
 from module.server.device_router import device_app
 from module.server.log_router import log_app
@@ -63,11 +64,13 @@ app.include_router(huijuan_app)
 app.include_router(activity_app)
 app.include_router(role_app)
 app.include_router(notify_app)
+app.include_router(alert_app)
 
-# 寄养到期提醒常驻线程
+# 寄养到期提醒 + 绘卷进度提醒常驻线程
 @app.on_event("startup")
 def _start_notify_loop():
     ensure_foster_loop()
+    ensure_huijuan_alert_loop()
 app.include_router(stats_app)
 app.include_router(device_app)
 app.include_router(log_app)
