@@ -309,7 +309,9 @@ class HuijuanReader:
                 name = (meta.get(item_id) or {}).get('name') or ''
                 if '绘卷' in name and count:
                     out.append({
-                        'id': item_id,
+                        # 字符串化：与 scrolls[].id 口径一致，客户端按 String 解析
+                        # （曾因输出数字 id 让 Android 端 kotlinx 解析直接失败）
+                        'id': str(item_id),
                         'name': name,
                         'count': count,
                         'icon': (meta.get(item_id) or {}).get('icon') or '',
