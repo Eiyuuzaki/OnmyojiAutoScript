@@ -46,7 +46,7 @@
   "restart": {
     "scheduler": {
       "enable": true,
-      "next_run": "2026-11-09 09:05:00",
+      "next_run": "2026-11-20 09:05:00",
       "priority": 0,
       "success_interval": "01 00:00:00",
       "failure_interval": "01 00:00:00",
@@ -77,6 +77,9 @@
       "friend_invitation": "accept",
       "when_network_abnormal": "wait_10s",
       "when_network_error": "restart",
+      "network_wait_timeout": "00 00:15:00",
+      "network_check_interval": 5,
+      "auto_restart_script": true,
       "home_client_clear": true
     },
     "costume_config": {
