@@ -34,14 +34,26 @@ from module.logger import logger
 from module.server.api_logger import ApiLoggingRoute
 from module.server.adb_util import adb_try_connect as _adb_try_connect
 
+PROJECT_ROOT = Path.cwd().resolve()
+CONFIG_ROOT = PROJECT_ROOT / "config"
+
+
+def _adb_binary() -> str:
+    """项目自带的 adb；PATH 里的第三方 adb 会连到另一个 server 并报 offline。"""
+    from module.server.setting import State
+
+    configured = getattr(State.deploy_config, 'AdbExecutable', '') or 'adb'
+    path = Path(configured)
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return str(path) if path.is_file() else 'adb'
+
+
 device_app = APIRouter(
     prefix="/device",
     tags=["device"],
     route_class=ApiLoggingRoute,
 )
-
-PROJECT_ROOT = Path.cwd().resolve()
-CONFIG_ROOT = PROJECT_ROOT / "config"
 
 # MuMu 12 的典型安装路径（只做探测，不硬依赖）
 _MUMU_ROOT_CANDIDATES = [
@@ -86,9 +98,10 @@ class SwitchDeviceRequest(BaseModel):
 
 def _adb_devices_auto(target: str | None = None) -> dict[str, dict[str, str]]:
     """_adb_devices + TCP 自愈：target 不在线时 connect 一次再枚举。"""
+    adb = _adb_binary()
     devs = _adb_devices()
     if target and target not in devs:
-        _adb_try_connect(target)
+        _adb_try_connect(target, adb_binary=adb)
         devs = _adb_devices()
     return devs
 
@@ -100,8 +113,8 @@ def _adb_devices() -> dict[str, dict[str, str]]:
     """
     try:
         result = subprocess.run(
-            ["adb", "devices", "-l"],
-            capture_output=True, text=True, timeout=20,
+            [_adb_binary(), 'devices', '-l'],
+            capture_output=True, text=True, timeout=5,
         )
         out = result.stdout or ""
     except Exception as exc:
@@ -220,11 +233,12 @@ async def list_instances():
                       if inst.emulator == "mumu" and inst.adb_port]
     except Exception:
         mumu_ports = []
+    adb = _adb_binary()
     healed = False
     for inst in mumu_ports:
         serial = inst.serial or f"127.0.0.1:{inst.adb_port}"
         if serial not in adb_online:
-            _adb_try_connect(serial)
+            _adb_try_connect(serial, adb_binary=adb)
             healed = True
     if healed:
         adb_online = _adb_devices()
