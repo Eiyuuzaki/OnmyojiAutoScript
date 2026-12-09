@@ -183,6 +183,40 @@ async def get_error_log_image(
     return FileResponse(str(image_path), media_type="image/png")
 
 
+@log_app.delete("/errors/{error_id}")
+async def delete_error_log(
+    error_id: str = Path(description="错误目录名, 支持 <script_name>_<timestamp_ms> 和旧格式 <timestamp_ms>"),
+):
+    """删除单个错误记录目录。"""
+    try:
+        return log_browser_service.delete_error_log(error_id)
+    except LogServiceError as exc:
+        _raise_log_error(exc)
+
+
+@log_app.delete("/errors")
+async def delete_error_logs(
+    date_text: str | None = Query(default=None, alias="date", description="只删除该日期(YYYY-MM-DD)的错误"),
+    script_name: str | None = Query(default=None, description="只删除该脚本的错误"),
+    older_than_days: int | None = Query(default=None, ge=0, description="只删除 N 天前的错误(保留最近 N 天)"),
+    confirm_all: bool = Query(default=False, description="无过滤条件时须置 true 才允许全量删除"),
+):
+    """按条件批量删除错误记录。
+
+    未提供任何过滤条件时必须显式传 `confirm_all=true`，否则返回 422，
+    避免一次误调用清空全部归档。
+    """
+    try:
+        return log_browser_service.delete_error_logs(
+            date_text=date_text,
+            script_name=script_name,
+            older_than_days=older_than_days,
+            confirm_all=confirm_all,
+        )
+    except LogServiceError as exc:
+        _raise_log_error(exc)
+
+
 @log_app.get("/{script_name}", response_model=LogWindowResponse)
 async def get_log_window(
     script_name: str = Path(description="脚本配置名或日志脚本名"),

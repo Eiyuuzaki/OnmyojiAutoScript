@@ -5,8 +5,9 @@ import asyncio
 import base64
 import json
 import re
+import shutil
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -630,6 +631,92 @@ class LogBrowserService:
             "images": images,
         }
 
+    def delete_error_log(self, error_id: str) -> dict[str, Any]:
+        """删除单个错误日志目录。
+
+        Args:
+            error_id: 错误目录名。
+
+        Returns:
+            含 deleted 数量的结果字典。
+
+        Raises:
+            LogServiceError: 当目录名非法、越界或不存在时抛出（由
+                `_get_error_info` 统一校验）。
+        """
+        info = self._get_error_info(error_id)
+        shutil.rmtree(ERROR_LOG_ROOT / info.id)
+        return {"deleted": 1, "ids": [info.id]}
+
+    def delete_error_logs(
+        self,
+        date_text: str | None = None,
+        script_name: str | None = None,
+        older_than_days: int | None = None,
+        confirm_all: bool = False,
+    ) -> dict[str, Any]:
+        """按条件批量删除错误日志目录。
+
+        必须至少提供一个过滤条件，或显式 `confirm_all=True`；
+        否则拒绝执行，避免一次误请求清空全部归档。
+
+        Args:
+            date_text: 目标日期 `YYYY-MM-DD`，删除该日期的错误。
+            script_name: 只删除该脚本的错误。
+            older_than_days: 只删除 N 天前的错误（保留最近 N 天）。
+            confirm_all: 无过滤条件时需置 True 才允许全量删除。
+
+        Returns:
+            含 deleted 数量与受影响 id 列表的结果字典。
+
+        Raises:
+            LogServiceError: 无过滤且未确认，或日期/天数非法时抛出。
+        """
+        if date_text is None and script_name is None and older_than_days is None and not confirm_all:
+            raise LogServiceError(
+                422,
+                "LOG_DELETE_FILTER_REQUIRED",
+                "Refusing to delete every error log without a filter; pass confirm_all=true to proceed",
+            )
+        if older_than_days is not None and older_than_days < 0:
+            raise LogServiceError(
+                422, "LOG_LIMIT_INVALID", "older_than_days must be >= 0")
+
+        target_date = self._parse_error_date(date_text) if date_text else None
+        normalized_script = normalize_script_name(script_name) if script_name else None
+        cutoff = (
+            datetime.now() - timedelta(days=older_than_days)
+            if older_than_days is not None else None
+        )
+
+        deleted: list[str] = []
+        for info in self._scan_error_logs():
+            if target_date is not None and self._error_log_date(info) != target_date:
+                continue
+            if normalized_script is not None and info.script_name != normalized_script:
+                continue
+            if cutoff is not None:
+                happened = datetime.fromtimestamp(info.timestamp_ms / 1000)
+                if happened >= cutoff:
+                    continue
+            try:
+                original_path = ERROR_LOG_ROOT / info.id
+                if original_path.is_symlink():
+                    continue
+                safe_path = ensure_child_path(ERROR_LOG_ROOT, original_path)
+                if not safe_path.is_dir():
+                    continue
+                shutil.rmtree(original_path)
+            except (OSError, LogServiceError):
+                continue
+            deleted.append(info.id)
+
+        return {
+            "deleted": len(deleted),
+            "ids": deleted[:MAX_ERROR_LIMIT],
+            "truncated": len(deleted) > MAX_ERROR_LIMIT,
+        }
+
     def get_error_image_path(self, error_id: str, image_name: str) -> Path:
         """解析并校验错误截图路径。
 
@@ -1183,7 +1270,7 @@ class LogBrowserService:
 
         items: list[ErrorLogInfo] = []
         for path in ERROR_LOG_ROOT.iterdir():
-            if not path.is_dir():
+            if path.is_symlink() or not path.is_dir():
                 continue
             info = self._parse_error_dir(path)
             if info is not None:
@@ -1235,7 +1322,10 @@ class LogBrowserService:
         """
         if Path(error_id).name != error_id:
             raise LogServiceError(400, "LOG_ERROR_ID_INVALID", "Error id is not valid")
-        path = ensure_child_path(ERROR_LOG_ROOT, ERROR_LOG_ROOT / error_id)
+        original_path = ERROR_LOG_ROOT / error_id
+        if original_path.is_symlink():
+            raise LogServiceError(400, "LOG_PATH_INVALID", "Error log path must not be a symlink")
+        path = ensure_child_path(ERROR_LOG_ROOT, original_path)
         if not path.exists() or not path.is_dir():
             raise LogServiceError(404, "LOG_ERROR_NOT_FOUND", "Error log does not exist")
         info = self._parse_error_dir(path)
