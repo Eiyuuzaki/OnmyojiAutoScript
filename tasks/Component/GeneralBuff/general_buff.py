@@ -121,6 +121,45 @@ class GeneralBuff(BaseTask, GeneralBuffAssets):
             if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=10):
                 logger.warning('Close gold 100 buff failed')
 
+    def _buff_conflict_toast(self) -> bool:
+        """新手超绝加成等冲突提示：暂无法启动同类型加成。"""
+        try:
+            results = self.O_EXP_50.model.detect_and_ocr(self.device.image)
+            texts = ''.join([r.ocr_text for r in results])
+        except Exception:
+            return False
+        conflict_keys = ('暂无法启动同类型加成', '新手阴阳师超绝加成', '同类型加成')
+        if any(k in texts for k in conflict_keys):
+            logger.warning(f'Buff conflict toast detected: {texts[:80]}')
+            return True
+        return False
+
+    def _locate_exp_switch(self, buff_ocr: RuleOcr, name: str, max_try: int = 8) -> bool:
+        """
+        定位经验加成开关；找不到或冲突时返回 False，避免无限滑动卡住。
+        """
+        miss = 0
+        for _ in range(max_try):
+            self.screenshot()
+            if self._buff_conflict_toast():
+                return False
+            area = self.get_area(buff_ocr)
+            if not area:
+                miss += 1
+                logger.warning(f'No {name} buff ({miss}/{max_try})')
+                if miss >= max_try:
+                    return False
+                self.device.swipe(p2=(530, 240), p1=(580, 320))
+                time.sleep(0.8)
+                continue
+            self.set_switch_area(area)
+            if self.appear(self.I_OPEN_YELLOW) or self.appear(self.I_CLOSE_RED):
+                return True
+            self.device.swipe(p2=(530, 240), p1=(580, 320))
+            time.sleep(0.8)
+        logger.warning(f'Locate {name} switch failed after {max_try} tries')
+        return False
+
     def exp_50(self, is_open: bool = True):
         """
         经验50buff
@@ -128,25 +167,17 @@ class GeneralBuff(BaseTask, GeneralBuffAssets):
         :return:
         """
         logger.info(f'{"Open" if is_open else "Close"} exp 50 buff')
-        while 1:
-            self.screenshot()
-            area = self.get_area(self.O_EXP_50)
-            if not area:
-                logger.warning('No exp 50 buff')
-                continue
-            self.set_switch_area(area)
-
-            if not self.appear(self.I_OPEN_YELLOW) and not self.appear(self.I_CLOSE_RED):
-                self.device.swipe(p2=(530, 240), p1=(580, 320))
-                time.sleep(1)
-            else:
-                break
+        if not self._locate_exp_switch(self.O_EXP_50, 'exp 50'):
+            logger.warning('Skip exp 50 buff (not found or conflict)')
+            return None
 
         if is_open:
-            if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=10):
+            if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=6):
                 logger.warning('Open exp 50 buff failed')
+                if self._buff_conflict_toast():
+                    logger.warning('Skip exp 50 due to newbie super buff conflict')
         else:
-            if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=10):
+            if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=6):
                 logger.warning('Close exp 50 buff failed')
 
     def exp_100(self, is_open: bool = True):
@@ -156,25 +187,17 @@ class GeneralBuff(BaseTask, GeneralBuffAssets):
         :return:
         """
         logger.info(f'{"Open" if is_open else "Close"} exp 100 buff')
-        while 1:
-            self.screenshot()
-            area = self.get_area(self.O_EXP_100)
-            if not area:
-                logger.warning('No exp 100 buff')
-                continue
-            self.set_switch_area(area)
-
-            if not self.appear(self.I_OPEN_YELLOW) and not self.appear(self.I_CLOSE_RED):
-                self.device.swipe(p2=(530, 240), p1=(580, 320))
-                time.sleep(1)
-            else:
-                break
+        if not self._locate_exp_switch(self.O_EXP_100, 'exp 100'):
+            logger.warning('Skip exp 100 buff (not found or conflict)')
+            return None
 
         if is_open:
-            if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=10):
+            if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=6):
                 logger.warning('Open exp 100 buff failed')
+                if self._buff_conflict_toast():
+                    logger.warning('Skip exp 100 due to newbie super buff conflict')
         else:
-            if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=10):
+            if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=6):
                 logger.warning('Close exp 100 buff failed')
 
     def get_area_image(self, target: RuleImage) -> list:
