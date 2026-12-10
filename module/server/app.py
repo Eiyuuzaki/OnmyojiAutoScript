@@ -102,6 +102,9 @@ async def on_startup():
     :return:
     """
     logger.info('OAS web service startup done')
+    # adb server 重启会丢失 TCP serial 注册，先预热已配置设备再拉起脚本/采集器
+    from module.server.adb_util import preheat_configured_serials
+    preheat_configured_serials()
     if app.state.script_instances:
         await mm.restart_processes(app.state.script_instances)
 

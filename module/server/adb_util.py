@@ -8,8 +8,39 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+def _project_adb_binary() -> str:
+    """项目自带的 adb；PATH 里的第三方 adb 可能连到另一个 server。"""
+    from module.server.setting import State
+
+    configured = getattr(State.deploy_config, 'AdbExecutable', '') or 'adb'
+    path = Path(configured)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    return str(path) if path.is_file() else 'adb'
+
+
+def preheat_configured_serials() -> None:
+    """预热所有配置里用到的 TCP serial，避免 adb server 重启后设备掉线。"""
+    import json
+
+    serials = set()
+    for path in (Path.cwd() / 'config').glob('*.json'):
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+            serial = str(data.get('script', {}).get('device', {}).get('serial', '') or '')
+        except Exception:
+            continue
+        if re.match(r'^[0-9.]+:[0-9]+$', serial):
+            serials.add(serial)
+
+    adb = _project_adb_binary()
+    for serial in sorted(serials):
+        adb_try_connect(serial, adb_binary=adb)
 
 
 def adb_try_connect(serial: str, timeout: float = 3.0, adb_binary: str | None = None) -> None:
