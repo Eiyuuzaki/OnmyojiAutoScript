@@ -153,7 +153,14 @@ class CollectSchedule:
             return False
 
         scheduled = datetime.combine(today, target)
-        return now >= scheduled
+        if now < scheduled:
+            return False
+
+        # 固定时刻之后已经采过（启动/手动/心跳都算），那次采样已经覆盖日基线，
+        # 不再补一次。否则脚本在 04:00 之后启动时，KIND_FIRST 采完 60s
+        # （min_gap）一过就会再触发 KIND_DAILY，写入一条重复样本。
+        last = self._last_collected_at
+        return last is None or last < scheduled
 
     def mark_daily_done(self, now: datetime = None) -> None:
         """标记当日固定时刻采集已完成（由调用方在采集成功后调用）。"""
