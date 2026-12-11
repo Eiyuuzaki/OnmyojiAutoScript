@@ -53,7 +53,11 @@ class ScriptProcess(ScriptWSManager):
             logger.warning(f'Script {self.config_name} is initialized')
         if self._process and self._process.is_alive():
             logger.warning(f'Script {self.config_name} is already running and first stop it')
-            self.stop()
+            # 必须 await：stop() 是协程，裸调用只会创建一个永不执行的
+            # 协程对象，旧进程不会被 terminate，新旧两个脚本并存互踩
+            # （抢 minitouch、同点一个游戏 → GameTooManyClickError 刷屏）。
+            # 重启场景不做收尾采集：新进程 on_task_start 会采一次基线。
+            await self.stop(collect_final=False)
         self._process = multiprocessing.Process(target=func,
                                                 args=(self.config_name, self.state_queue, self.log_pipe_in,),
                                                 name=self.config_name,
@@ -63,7 +67,7 @@ class ScriptProcess(ScriptWSManager):
         # 资源采集：脚本启动时抓一次基线
         self._notify_resource("on_task_start")
 
-    async def stop(self):
+    async def stop(self, collect_final: bool = True):
         self.state = ScriptState.INACTIVE
         await self.broadcast_state({"state": _state_text(self.state)})
         # 资源采集：脚本结束前记录收尾数值。
@@ -71,7 +75,9 @@ class ScriptProcess(ScriptWSManager):
         # **必须等它采完再杀进程**：采集要 attach 游戏（0.5~1.3s），
         # 而 terminate 会立刻结束子进程、模拟器也可能被关。这里把收尾
         # 采集丢到线程里跑并等它返回，超时上限 5s，不影响正常停止速度。
-        await self._collect_final_async()
+        # collect_final=False 用于"停了马上重启"的场景，跳过收尾采集。
+        if collect_final:
+            await self._collect_final_async()
         if self._process is None:
             logger.warning(f'Script {self.config_name} process is removed')
             return
