@@ -159,6 +159,19 @@ async def on_shutdown():
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
+    # 客户端在响应写完前断开（轮询设备/统计时关页面、取消请求）会抛
+    # ClientDisconnect。这不是服务端错误，降到 warning、不打整段栈，
+    # 免得 /device/current、/stats/<name> 的正常断连刷屏误导排障。
+    from starlette.requests import ClientDisconnect
+
+    if isinstance(exc, ClientDisconnect):
+        logger.warning(f"Client disconnected during {request.method} {request.url.path}")
+        # 499 = nginx 风格的"客户端已关闭"语义；starlette 无此常量，用字面量。
+        return JSONResponse(
+            status_code=499,
+            content={'message': 'Client closed request'},
+        )
+
     logger.error(f"Internal Server Error: ", exc_info=True)
 
     return JSONResponse(

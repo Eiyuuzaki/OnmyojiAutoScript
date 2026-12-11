@@ -268,6 +268,12 @@ async def websocket_endpoint(websocket: WebSocket, script_name: str):
     except WebSocketDisconnect:
         logger.warning(f'[{script_name}] websocket disconnect')
         await script_process.disconnect(websocket)
+    except (RuntimeError, ConnectionError) as e:
+        # 前端关页面 / 鉴权失败时 socket 已断，广播或发送会抛
+        # "WebSocket is not connected. Need to call accept first."。
+        # 属正常断连，降到 warning，不打整段栈。
+        logger.warning(f'[{script_name}] websocket closed: {e}')
+        await script_process.disconnect(websocket)
     except Exception as e:
         logger.exception(f'[{script_name}] websocket error: {e}')
         await script_process.disconnect(websocket)
