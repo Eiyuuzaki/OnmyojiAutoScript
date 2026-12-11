@@ -5,6 +5,8 @@ import time
 from datetime import datetime, timedelta, time as dt_time
 import random
 
+import cv2
+
 from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
 from tasks.RyouToppa.assets import RyouToppaAssets
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
@@ -156,9 +158,21 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RyouToppaAssets):
         # --------------------------------------------------------------------------------------------------------------
         area_index = 0
         success = True
+        # 列表加载自愈：网络抖动时页面框架进来了但目标列表空白（I_TOPPA_RECORD
+        # 一直不出现），干等会被 60s 卡死计时器判死、重启游戏。这里列表 8s 不
+        # 出现就主动切 tab 强制重载，最多 3 次；仍不行才放行给外层 GameStuckError。
+        refresh_timer = Timer(8).start()
+        refresh_count = 0
         while 1:
             self.screenshot()
             if not self.appear(self.I_TOPPA_RECORD, threshold=0.6):
+                if refresh_timer.reached() and refresh_count < 3:
+                    refresh_count += 1
+                    logger.warning(
+                        f'Toppa list not loaded for 8s, switching tab to refresh '
+                        f'({refresh_count}/3)')
+                    self._refresh_toppa_tab()
+                    refresh_timer.reset()
                 continue
             # 设置长任务标志,用来寻找寮突可进攻的目标
             self.device.stuck_record_add('PREPARE_BEFORE_BATTLE')
@@ -265,6 +279,63 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RyouToppaAssets):
         if self.appear(f1, threshold=0.8) or self.appear(f2, threshold=0.8):
             logger.info('Area [%s] is futile attack, skip.' % str(index + 1))
             return False
+        return True
+
+    # tab 亮度采样区（紧贴木框，判断选中/未选中）与匹配搜索区（略大留余量）分开：
+    # 采样区混入左侧亮背景会误判选中态，搜索区太小则模板没有匹配余量。
+    _TAB_PERSONAL_BRIGHT = (1163, 240, 1272, 385)
+    _TAB_PERSONAL_SEARCH = (1150, 225, 1285, 400)
+    _TAB_GUILD_BRIGHT = (1163, 380, 1272, 520)
+    _TAB_GUILD_SEARCH = (1150, 365, 1285, 535)
+
+    def _locate_tab(self, on_asset, off_asset, bright_region, search_region):
+        """定位右侧 tab 按钮，返回点击中心坐标；找不到返回 None。
+
+        tab 选中态有白色发光边框、未选中态是暗色，亮度差异大（实测
+        选中 ~81、未选中 ~65），先用紧贴木框的采样区亮度选对应模板，
+        再用该模板在搜索区内匹配给出坐标——坐标始终来自模板匹配，不
+        依赖亮度，UI 微移也能跟上。亮/暗各一张模板，无论当前哪个态
+        总有一张高匹配。
+        """
+        bx0, by0, bx1, by1 = bright_region
+        bright = cv2.cvtColor(self.device.image[by0:by1, bx0:bx1], cv2.COLOR_BGR2GRAY).mean() > 75
+        asset = on_asset if bright else off_asset
+        # 把搜索区设为 roi_back，match() 在其中搜索并把 roi_front 更新到命中位置
+        asset.roi_back = list(search_region)
+        if not asset.match(self.device.image):
+            return None
+        return asset.front_center()
+
+    def _refresh_toppa_tab(self) -> bool:
+        """寮突目标列表加载空白时，切「个人」再切回「阴阳寮」强制重载。
+
+        网络抖动时页面框架能进来（I_KEKKAI_TOPPA 匹配 ~0.99）但列表数据
+        拉不下来（I_TOPPA_RECORD ~0.1），主循环干等到 60s 卡死计时器抛
+        GameStuckError 重启游戏。手动切 tab 可强制重载列表，这里把该动作
+        自动化：点个人 tab -> 点回阴阳寮 tab。返回是否成功定位并点击。
+        """
+        personal = self._locate_tab(
+            self.I_TOPPA_TAB_PERSONAL_ON, self.I_TOPPA_TAB_PERSONAL_OFF,
+            self._TAB_PERSONAL_BRIGHT, self._TAB_PERSONAL_SEARCH,
+        )
+        if personal is None:
+            logger.warning('Refresh toppa: personal tab not found')
+            return False
+        logger.info(f'Click personal tab to refresh list: {point2str(*personal)}')
+        self.device.click(*personal, control_name='toppa_tab_personal')
+        time.sleep(1.5)
+
+        self.screenshot()
+        guild = self._locate_tab(
+            self.I_TOPPA_TAB_GUILD_ON, self.I_TOPPA_TAB_GUILD_OFF,
+            self._TAB_GUILD_BRIGHT, self._TAB_GUILD_SEARCH,
+        )
+        if guild is None:
+            logger.warning('Refresh toppa: guild tab not found')
+            return False
+        logger.info(f'Click guild tab back: {point2str(*guild)}')
+        self.device.click(*guild, control_name='toppa_tab_guild')
+        time.sleep(1.5)
         return True
 
     def flush_area_cache(self):

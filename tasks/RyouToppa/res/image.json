@@ -79,5 +79,41 @@
     "method": "Template matching",
     "threshold": 0.8,
     "description": "击破后的寮奖励"
+  },
+  {
+    "itemName": "toppa_tab_personal_on",
+    "imageName": "res_toppa_tab_personal_on.png",
+    "roiFront": "1160,235,115,153",
+    "roiBack": "1160,235,115,153",
+    "method": "Template matching",
+    "threshold": 0.7,
+    "description": "寮突破-个人tab(选中亮)"
+  },
+  {
+    "itemName": "toppa_tab_personal_off",
+    "imageName": "res_toppa_tab_personal_off.png",
+    "roiFront": "1160,235,115,153",
+    "roiBack": "1160,235,115,153",
+    "method": "Template matching",
+    "threshold": 0.7,
+    "description": "寮突破-个人tab(未选中暗)"
+  },
+  {
+    "itemName": "toppa_tab_guild_on",
+    "imageName": "res_toppa_tab_guild_on.png",
+    "roiFront": "1160,375,115,153",
+    "roiBack": "1160,375,115,153",
+    "method": "Template matching",
+    "threshold": 0.7,
+    "description": "寮突破-阴阳寮tab(选中亮)"
+  },
+  {
+    "itemName": "toppa_tab_guild_off",
+    "imageName": "res_toppa_tab_guild_off.png",
+    "roiFront": "1160,375,115,153",
+    "roiBack": "1160,375,115,153",
+    "method": "Template matching",
+    "threshold": 0.7,
+    "description": "寮突破-阴阳寮tab(未选中暗)"
   }
 ]
