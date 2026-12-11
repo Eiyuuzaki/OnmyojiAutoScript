@@ -45,29 +45,40 @@ class ScriptProcess(ScriptWSManager):
         self.state: ScriptState = ScriptState.INACTIVE
         self._process = None
         self._watchdog_restarts: list[float] = []
+        # start/stop 互斥：看门狗、前端 ws、启动预热三路都可能并发调用，
+        # 而 start 内有 await 点（broadcast、收尾采集），交错执行会让两个
+        # 调用都通过 is_alive() 检查、各自 spawn 一个子进程（双进程互踩）。
+        # 用实例级锁把启停全程串行化。
+        self._lifecycle_lock = asyncio.Lock()
 
     async def start(self):
-        self.state = ScriptState.RUNNING
-        await self.broadcast_state({"state": _state_text(self.state)})
-        if self._process:
-            logger.warning(f'Script {self.config_name} is initialized')
-        if self._process and self._process.is_alive():
-            logger.warning(f'Script {self.config_name} is already running and first stop it')
-            # 必须 await：stop() 是协程，裸调用只会创建一个永不执行的
-            # 协程对象，旧进程不会被 terminate，新旧两个脚本并存互踩
-            # （抢 minitouch、同点一个游戏 → GameTooManyClickError 刷屏）。
-            # 重启场景不做收尾采集：新进程 on_task_start 会采一次基线。
-            await self.stop(collect_final=False)
-        self._process = multiprocessing.Process(target=func,
-                                                args=(self.config_name, self.state_queue, self.log_pipe_in,),
-                                                name=self.config_name,
-                                                daemon=True
-                                                )
-        self._process.start()
-        # 资源采集：脚本启动时抓一次基线
-        self._notify_resource("on_task_start")
+        async with self._lifecycle_lock:
+            self.state = ScriptState.RUNNING
+            await self.broadcast_state({"state": _state_text(self.state)})
+            if self._process:
+                logger.warning(f'Script {self.config_name} is initialized')
+            if self._process and self._process.is_alive():
+                logger.warning(f'Script {self.config_name} is already running and first stop it')
+                # 必须 await：stop() 是协程，裸调用只会创建一个永不执行的
+                # 协程对象，旧进程不会被 terminate，新旧两个脚本并存互踩
+                # （抢 minitouch、同点一个游戏 → GameTooManyClickError 刷屏）。
+                # 重启场景不做收尾采集：新进程 on_task_start 会采一次基线。
+                await self._stop_unlocked(collect_final=False)
+            self._process = multiprocessing.Process(target=func,
+                                                    args=(self.config_name, self.state_queue, self.log_pipe_in,),
+                                                    name=self.config_name,
+                                                    daemon=True
+                                                    )
+            self._process.start()
+            # 资源采集：脚本启动时抓一次基线
+            self._notify_resource("on_task_start")
 
     async def stop(self, collect_final: bool = True):
+        async with self._lifecycle_lock:
+            await self._stop_unlocked(collect_final=collect_final)
+
+    async def _stop_unlocked(self, collect_final: bool = True):
+        """停止子进程；调用方必须已持有 _lifecycle_lock。"""
         self.state = ScriptState.INACTIVE
         await self.broadcast_state({"state": _state_text(self.state)})
         # 资源采集：脚本结束前记录收尾数值。
@@ -89,6 +100,8 @@ class ScriptProcess(ScriptWSManager):
         if self._process.is_alive():
             logger.error(f'Script {self.config_name} subprocess terminate failed')
             self._process.kill()
+            # kill 后补一次 join，避免 SIGKILL 后进程残留成僵尸
+            self._process.join(timeout=2)
         self._process = None
 
     async def _collect_final_async(self) -> None:

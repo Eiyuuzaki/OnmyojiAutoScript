@@ -89,18 +89,28 @@ class MainManager(ConfigManager):
                 # 如果这个进程异常/运行中 那这个协程也应该存在
                 # logger.info(f'检测脚本的process: {name}')
                 if script_p.state == ScriptState.INACTIVE:
+                    # 脚本已停止：清掉它的协程任务。dict 只增不减时，旧任务
+                    # 句柄会让同名脚本重建时的 `not in tasks` 判断为假，新
+                    # 协程永远不会被创建（状态/日志推送静默失效）。
+                    for prefix in ('coroutine_state_', 'coroutine_log_', 'coroutine_watchdog_'):
+                        task = tasks.pop(prefix + name, None)
+                        if task is not None and not task.done():
+                            task.cancel()
                     continue
                 coroutine_state_name = f'coroutine_state_{name}'
-                if coroutine_state_name not in tasks:
+                existing = tasks.get(coroutine_state_name)
+                if existing is None or existing.done():
                     tasks[coroutine_state_name] = asyncio.create_task(script_p.coroutine_broadcast_state(),
                                                                       name=coroutine_state_name)
                 coroutine_log_name = f'coroutine_log_{name}'
-                if coroutine_log_name not in tasks:
+                existing = tasks.get(coroutine_log_name)
+                if existing is None or existing.done():
                     tasks[coroutine_log_name] = asyncio.create_task(script_p.coroutine_broadcast_log(),
                                                                     name=coroutine_log_name)
                 # 子进程看门狗：进程意外退出时自动拉起
                 watchdog_name = f'coroutine_watchdog_{name}'
-                if watchdog_name not in tasks:
+                existing = tasks.get(watchdog_name)
+                if existing is None or existing.done():
                     tasks[watchdog_name] = asyncio.create_task(script_p.coroutine_watchdog(),
                                                                name=watchdog_name)
 
