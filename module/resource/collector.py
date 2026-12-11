@@ -82,10 +82,24 @@ class ResourceCollector:
 
     def stop(self) -> None:
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-            self._thread = None
-        self._close_bridge()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=5)
+
+        # 采集可能仍卡在 attach/adb；等它退出临界区后再关闭 bridge，
+        # 避免 close() 与游戏侧求值并发。若线程仍未退出则保留引用，
+        # 防止随后 start() 又创建第二条采集线程。
+        with self._collect_lock:
+            self._close_bridge()
+
+        if thread is not None:
+            thread.join(timeout=5)
+            if thread.is_alive():
+                logger.warning(
+                    f"[ResourceCollector] {self.config_name} 线程未在停止期限内退出"
+                )
+            else:
+                self._thread = None
         logger.info(f"[ResourceCollector] {self.config_name} stopped")
 
     @property
