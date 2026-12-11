@@ -39,6 +39,15 @@ class ScriptProcess(Process):
         run
         :return:
         """
+        # 同 server 模式：Windows 中文系统下 stdout/stderr 默认 gbk，
+        # rich Console 按 file.encoding 编码，遇到 emoji 会抛
+        # UnicodeEncodeError 打崩整个调度循环。起日志前强制 utf-8。
+        import sys
+        for _stream in (sys.stdout, sys.stderr):
+            try:
+                _stream.reconfigure(encoding='utf-8')
+            except (AttributeError, ValueError, OSError):
+                pass
         self.start_log()
         try:
             from script import Script

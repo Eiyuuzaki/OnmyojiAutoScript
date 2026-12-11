@@ -233,6 +233,18 @@ class ScriptProcess(ScriptWSManager):
 
 
 def func(config: str, state_queue: multiprocessing.Queue, log_pipe_in) -> None:
+    # 子进程 stdout/stderr 在 Windows 中文系统默认是 gbk；rich 的日志
+    # Console 直接用 file.encoding 编码，遇到 emoji（如 KekkaiUtilize 的
+    # "⬆️"）会抛 UnicodeEncodeError 打崩整个 script.loop()，表现为一整天的
+    # 调度在某个任务处突然 Exit(1)、被看门狗判成 died-too-often 连锁重启。
+    # 这里在起日志前把两个流强制成 utf-8，从根上消除编码分叉。
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding='utf-8')
+        except (AttributeError, ValueError, OSError):
+            # 流已被重定向成非 TextIO（或平台不支持）时退回默认编码，不阻塞启动
+            pass
+
     def signal_handler(signum, frame):
         logger.info(f'Script {config} received signal {signum}, exiting gracefully')
         log_pipe_in.close()
