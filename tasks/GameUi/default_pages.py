@@ -63,8 +63,14 @@ def handle_login_page(task) -> bool:
 page_login = Page(SwitchAccountAssets.I_CHECK_LOGIN_FORM, category="global")
 page_login.add_enter_success_hooks(handle_login_page)
 
-# 庭院主页(此处通过提高阈值来处理部分探索章节会识别成原始庭院的问题, 后续有其他更好方法需改善)
-page_main = Page(GameUiAssets.I_CHECK_MAIN, category="global")
+# 庭院主页。主界面可左右滑动，天空模板（I_CHECK_MAIN）会被滑过来的
+# 装饰（如探索灯笼）遮挡而漏检（12-11 实测遮挡时仅 0.835 < 0.95），
+# 导致导航器认不出主界面、整个导航崩掉。底部导航栏不随横滑移动，
+# 加它做兜底：主界面上稳定 0.98+，战斗/其它界面仅 0.17~0.34，无误判。
+page_main = Page(
+    any_of(GameUiAssets.I_CHECK_MAIN, GameUiAssets.I_MAIN_GOTO_SHIKIGAMI_RECORDS),
+    category="global",
+)
 page_main.add_enter_success_hooks(
     GameUiAssets.I_AD_CLOSE_RED, GlobalGameAssets.I_UI_BACK_RED, GlobalGameAssets.I_UI_CANCEL_SAMLL,
     conditional_action(RestartAssets.I_LOGIN_COURTYARD, RestartAssets.C_LOGIN_SCROLL_CLOSE_AREA),
