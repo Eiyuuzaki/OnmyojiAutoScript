@@ -46,27 +46,22 @@ class ResourceReader:
             body_lines: 语句块，内部约定把 dict 赋给 `_res`。
             out_var: 本段脚本专用的输出变量名。
         """
-        head = [
-            "import base64, json",
-            f"{out_var} = None",
-            "_res = {}",
-        ]
-        tail = [
-            f"{out_var} = base64.b64encode("
-            f"json.dumps(_res, ensure_ascii=False, default=str)"
-            f".encode('utf-8', 'surrogatepass')).decode('ascii')",
-        ]
-        code = "\n".join(head + body_lines + tail)
+        fn_var = self._var("query")
+        code = "\n".join([
+            f"def {fn_var}():",
+            "    import base64, json",
+            "    _res = {}",
+            *(f"    {line}" for line in body_lines),
+            "    return base64.b64encode("
+            "json.dumps(_res, ensure_ascii=False, default=str)"
+            ".encode('utf-8', 'surrogatepass')).decode('ascii')",
+            f"{out_var} = {fn_var}()",
+            f"del {fn_var}",
+        ])
         self.bridge.exec(code)
         try:
             return self.bridge.eval_json(out_var)
         finally:
-            # 读回后删掉输出变量。
-            #
-            # 变量名带 uuid，每次调用都是新的：不清理就会在游戏 `__main__`
-            # 里永久堆积（每次一条 base64 字符串，约 10~20KB）。长期挂机
-            # 加上反复手动采集，游戏进程内存会缓慢上涨。
-            # `_res` 是同名复用、每次覆盖，不会累积，不必单独处理。
             try:
                 self.bridge.exec(f"del {out_var}")
             except Exception:
