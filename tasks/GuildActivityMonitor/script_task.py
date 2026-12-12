@@ -31,9 +31,8 @@ class ScriptTask(GameUi, GuildActivityMonitorAssets):
             return False
 
         in_run_days = today in run_days
-        candidate_days = [day for day in run_days if day != today] if in_run_days else run_days
-        delta_days = min((day - today) % 7 for day in candidate_days)
-        next_date = now + timedelta(days=delta_days or 7)
+        delta_days = min((day - today) % 7 or 7 for day in run_days)
+        next_date = now + timedelta(days=delta_days)
 
         server_update = self.config.guild_activity_monitor.scheduler.server_update
         use_server_time = (server_update.hour, server_update.minute, server_update.second) != (9, 0, 0)

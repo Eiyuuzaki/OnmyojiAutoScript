@@ -7,9 +7,9 @@ from typing import Dict, Any
 import re
 import inflection
 
-from pathlib import Path
 from pydantic import BaseModel, ValidationError, Field
 
+from module.base.path_safety import safe_config_file_path
 from module.config.utils import *
 from module.logger import logger
 
@@ -187,7 +187,7 @@ class ConfigModel(ConfigBase):
         :param config_name:  不带后缀
         :return:
         """
-        filepath = Path.cwd() / "config" / f"{config_name}.json"
+        filepath = safe_config_file_path(config_name)
         return read_file(filepath)
 
     @staticmethod
@@ -198,7 +198,7 @@ class ConfigModel(ConfigBase):
         :param data:  字典而不是字符串
         :return:
         """
-        filepath = Path.cwd() / "config" / f"{config_name}.json"
+        filepath = safe_config_file_path(config_name)
         write_file(filepath, data)
 
     def gui_args(self, task: str) -> str:
@@ -404,23 +404,21 @@ class ConfigModel(ConfigBase):
         argument_object = getattr(group_object, argument, None)
 
         if argument_object is None:
-            logger.error(f'Set arg {task}.{group}.{argument}.{value} failed')
+            logger.error(f'Set arg {task}.{group}.{argument} failed')
             return False
 
-        # XXX temp implementation to enable oasx control the datetime configuration globally rather than a single task
-        if task == "restart" and group == "task_config" and argument == "reset_task_datetime_enable" and value == True:
-            date_time = self.restart.task_config.reset_task_datetime
-            logger.info(f"reset_task_datetime={date_time}")
+        if task == "restart" and group == "tasks_config_reset" and argument == "reset_task_datetime_enable" and value is True:
+            date_time = self.restart.tasks_config_reset.reset_task_datetime
             self.reset_datetime_for_all_enabled_tasks(date_time)
 
         # 设置参数
         try:
             setattr(group_object, argument, value)
-            logger.info(f'Set arg {self.config_name}.{task}.{group}.{argument}.{value}')
-            self.save()  # 我是没有想到什么方法可以使得属性改变自动保存的
+            self.save()
+            logger.info(f'Set arg {self.config_name}.{task}.{group}.{argument}')
             return True
-        except ValidationError as e:
-            logger.error(e)
+        except ValidationError:
+            logger.error(f'Validation failed: {task}.{group}.{argument}')
             return False
 
     def copy_script_task(self, task_name: str, source_task: BaseModel) -> bool:
@@ -452,34 +450,11 @@ class ConfigModel(ConfigBase):
             logger.error(e)
             return False
 
-    def replace_next_run(self, d, dt: datetime):
-        for k, v in d.items():
-            if isinstance(v, dict):
-                self.replace_next_run(v, dt=dt)
-            elif k == "next_run":
-                d[k] = dt
-                # convert value to datetime if it's a str
-                if isinstance(v, str):
-                    current_time = datetime.strptime(v, "%Y-%m-%d %H:%M:%S")
-                    if current_time != dt:
-                        d[k] = dt.strftime("%Y-%m-%d %H:%M:%S")
-                # already a datetime value
-                elif isinstance(v, datetime) and v != dt:
-                    d[k] = dt.strftime("%Y-%m-%d %H:%M:%S")
-
     def reset_datetime_for_all_enabled_tasks(self, task_datetime: datetime):
-        logger.warn(f"trying to reset datetime of all tasks to: {task_datetime}")
-        # logger.info(f"current config: {self.dict()}")
-        data = self.dict()
-        self.replace_next_run(data, task_datetime)
-        # logger.info(f"new config: {data}")
-
-        # write to json config  file
-        self.write_json(self.config_name, data)
-
-        # reload from the newly modified json config file
-        data = self.read_json(self.config_name)
-        super().__init__(**data)
+        for task in self.__dict__.values():
+            scheduler = getattr(task, 'scheduler', None)
+            if scheduler is not None and scheduler.enable:
+                scheduler.next_run = task_datetime
 
 
 if __name__ == "__main__":

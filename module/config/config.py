@@ -4,14 +4,15 @@
 import copy
 import datetime
 import operator
-import threading
 import random
 
 from datetime import datetime, timedelta
 from cached_property import cached_property
-from threading import Lock
+from filelock import FileLock
+from pathlib import Path
 
 from module.base.filter import Filter
+from module.base.path_safety import safe_config_file_path
 from module.config.config_updater import ConfigUpdater
 from module.config.config_manual import ConfigManual
 from module.config.config_watcher import ConfigWatcher
@@ -24,6 +25,8 @@ from module.notify.notify import Notifier
 
 from module.exception import RequestHumanTakeover, ScriptError
 from module.logger import logger
+
+_CONFIG_DIR = Path.cwd() / 'config'
 
 
 class Function:
@@ -119,9 +122,8 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
             # logger.error(f'can not ask this variable {name}')
             return None  # 或者抛出异常，或者返回其他默认值
 
-    @cached_property
-    def lock_config(self) -> Lock:
-        return Lock()
+    def transaction(self) -> FileLock:
+        return shared_file_lock(safe_config_file_path(self.config_name, root=_CONFIG_DIR))
 
     @cached_property
     def notifier(self):
@@ -272,22 +274,24 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
         :param force_call:
         :return:
         """
-        task = convert_to_underscore(task)
-        if self.model.deep_get(self.model, keys=f'{task}.scheduler.next_run') is None:
-            raise ScriptError(f"Task to call: `{task}` does not exist in user config")
+        with self.transaction():
+            self.reload()
+            task = convert_to_underscore(task)
+            if self.model.deep_get(self.model, keys=f'{task}.scheduler.next_run') is None:
+                raise ScriptError(f"Task to call: `{task}` does not exist in user config")
 
-        task_enable = self.model.deep_get(self.model, keys=f'{task}.scheduler.enable')
-        if force_call or task_enable:
-            logger.info(f"Task call: {task}")
-            next_run = datetime.now().replace(
-                microsecond=0
-            )
-            self.model.deep_set(self.model, keys=f'{task}.scheduler.next_run', value=next_run)
-            self.save()
-            return True
-        else:
-            logger.info(f"Task call: {task} (skipped because disabled by user)")
-            return False
+            task_enable = self.model.deep_get(self.model, keys=f'{task}.scheduler.enable')
+            if force_call or task_enable:
+                logger.info(f"Task call: {task}")
+                next_run = datetime.now().replace(
+                    microsecond=0
+                )
+                self.model.deep_set(self.model, keys=f'{task}.scheduler.next_run', value=next_run)
+                self.save()
+                return True
+            else:
+                logger.info(f"Task call: {task} (skipped because disabled by user)")
+                return False
 
     def task_delay(self, task: str, start_time: datetime = None,
                    success: bool = None, server: bool = True, target: datetime = None) -> None:
@@ -300,87 +304,70 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
         :param finish: 是完成任务后的时间为基准还是开始任务的时间为基准
         :return:
         """
-        # 加载配置文件
-        self.reload()
-        # 任务预处理
-        if not task:
-            task = self.task.command
-        task = convert_to_underscore(task)
-        task_object = getattr(self.model, task, None)
-        if not task_object:
-            logger.warning(f'No task named {task}')
-            return
-        scheduler = getattr(task_object, 'scheduler', None)
-        if not scheduler:
-            logger.warning(f'No scheduler in {task}')
-            return
+        with self.transaction():
+            self.reload()
+            if not task:
+                task = self.task.command
+            task = convert_to_underscore(task)
+            task_object = getattr(self.model, task, None)
+            if not task_object:
+                logger.warning(f'No task named {task}')
+                return
+            scheduler = getattr(task_object, 'scheduler', None)
+            if not scheduler:
+                logger.warning(f'No scheduler in {task}')
+                return
 
-        # 任务开始时间
-        if not start_time:
-            start_time = datetime.now().replace(microsecond=0)
+            if not start_time:
+                start_time = datetime.now().replace(microsecond=0)
 
-        # 依次判断是否有自定义的下次运行时间
-        run = []
-        if success is not None:
-            interval = (
-                scheduler.success_interval
-                if success
-                else scheduler.failure_interval
+            run = []
+            if success is not None:
+                interval = (
+                    scheduler.success_interval
+                    if success
+                    else scheduler.failure_interval
+                )
+                if isinstance(interval, str):
+                    interval = timedelta(interval)
+                run.append(start_time + interval)
+            if target is not None:
+                target = [target] if not isinstance(target, list) else target
+                target = nearest_future(target)
+                run.append(target)
+
+            next_run = None
+            if not len(run):
+                raise ScriptError(
+                    "Missing argument in delay_next_run, should set at least one"
+                )
+
+            run = min(run).replace(microsecond=0)
+            next_run = run
+
+            if server and hasattr(scheduler, 'server_update'):
+                float_seconds = (scheduler.float_time.hour * 3600 +
+                                 scheduler.float_time.minute * 60 +
+                                 scheduler.float_time.second)
+                random_float = random.randint(0, float_seconds)
+                if scheduler.server_update == time(hour=9):
+                    next_run += timedelta(seconds=random_float)
+                else:
+                    next_run = parse_tomorrow_server(scheduler.server_update, scheduler.delay_date, random_float)
+
+            kv = dict_to_kv(
+                {
+                    "success": success,
+                    "server_update": server,
+                    "target": target,
+                },
+                allow_none=False,
             )
-            if isinstance(interval, str):
-                interval = timedelta(interval)
-            run.append(start_time + interval)
-        # if server is not None:
-        #     if server:
-        #         server = scheduler.server_update
-        #         run.append(get_server_next_update(server))
-        if target is not None:
-            target = [target] if not isinstance(target, list) else target
-            target = nearest_future(target)
-            run.append(target)
+            logger.info(f"Delay task `{task}` to {next_run} ({kv})")
 
-        next_run = None
-        # 排序
-        if not len(run):
-            raise ScriptError(
-                "Missing argument in delay_next_run, should set at least one"
-            )
-
-        run = min(run).replace(microsecond=0)
-        next_run = run
-
-        if server and hasattr(scheduler, 'server_update'):
-            # 加入随机延迟时间
-            float_seconds = (scheduler.float_time.hour * 3600 +
-                             scheduler.float_time.minute * 60 +
-                             scheduler.float_time.second)
-            random_float = random.randint(0, float_seconds)
-            # 如果有强制运行时间
-            if scheduler.server_update == time(hour=9):
-                next_run += timedelta(seconds=random_float)
-            else:
-                next_run = parse_tomorrow_server(scheduler.server_update, scheduler.delay_date, random_float)
-
-        # 将这些连接起来，方便日志输出
-        kv = dict_to_kv(
-            {
-                "success": success,
-                "server_update": server,
-                "target": target,
-            },
-            allow_none=False,
-        )
-        logger.info(f"Delay task `{task}` to {next_run} ({kv})")
-
-        # 保证线程安全的
-        self.lock_config.acquire()
-        try:
             scheduler.next_run = next_run
             self.save()
-        finally:
-            self.lock_config.release()
-        # 设置
-        logger.attr(f'{task}.scheduler.next_run', next_run)
+            logger.attr(f'{task}.scheduler.next_run', next_run)
 
 
 if __name__ == '__main__':

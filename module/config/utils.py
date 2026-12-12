@@ -3,24 +3,41 @@
 # github https://github.com/runhey
 import os
 import json
+import threading
 import yaml
 
 from filelock import FileLock
 from datetime import datetime, timedelta, timezone, time
 
+from module.base.path_safety import safe_child_path, safe_config_file_path, validate_component
 from module.config.atomicwrites import atomic_write
 from module.logger import logger
 
 DEFAULT_TIME = datetime(2023, 1, 1, 0, 0)
 
+_FILE_LOCKS = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+
+
+def shared_file_lock(file) -> FileLock:
+    path = os.path.abspath(os.fspath(file))
+    key = os.path.normcase(path)
+    lock_path = safe_child_path(os.path.dirname(path), os.path.basename(path) + '.lock')
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(key)
+        if lock is None:
+            lock = FileLock(str(lock_path), timeout=10)
+            _FILE_LOCKS[key] = lock
+        return lock
+
 def filepath_config(filename, mod_name='script') -> str:
     """
     返回配置文件的路径
     """
-    if mod_name == 'script':
-        return os.path.join('./config', f'{filename}.json')
-    else:
-        return os.path.join('./config', f'{filename}.{mod_name}.json')
+    name = validate_component(filename, field='配置名')
+    if mod_name != 'script':
+        name += '.' + validate_component(mod_name, field='模块名')
+    return str(safe_config_file_path(name))
 
 def filepath_args(filename='args', mod_name='alas'):
     return f'./module/config/argument/{filename}.json'
@@ -49,8 +66,7 @@ def read_file(file: str):
         return {}
 
     _, ext = os.path.splitext(file)
-    lock = FileLock(f"{file}.lock")
-    with lock:
+    with shared_file_lock(file):
         logger.debug(f'read: {file}')
         if ext == '.yaml':
             with open(file, mode='r', encoding='utf-8') as f:
@@ -82,8 +98,7 @@ def write_file(file: str, data):
         os.mkdir(folder)
 
     _, ext = os.path.splitext(file)
-    lock = FileLock(f"{file}.lock")
-    with lock:
+    with shared_file_lock(file):
         logger.debug(f'write: {file}')
         if ext == '.yaml':
             with atomic_write(file, overwrite=True, encoding='utf-8', newline='') as f:
