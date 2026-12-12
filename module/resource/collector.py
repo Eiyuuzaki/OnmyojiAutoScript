@@ -10,6 +10,7 @@ import threading
 import time
 from datetime import datetime
 
+from module.base.path_safety import validate_component
 from module.logger import logger
 from module.memory.bridge import MemoryBridge, MemoryBridgeError, FridaServerManager
 from module.memory.resource_reader import ResourceReader
@@ -25,13 +26,15 @@ class ResourceCollector:
     桥接保持长连接，避免反复 attach。
     """
 
+    STOP_TIMEOUT_SECONDS = 10.0
+
     def __init__(self, config_name: str, device_serial: str = None,
                  interval: int = 0, package: str = None,
                  frida_server_local: str = None,
                  exclude_ids: frozenset[int] = None,
                  daily_at=None,
                  heartbeat_seconds: int = 6 * 3600) -> None:
-        self.config_name = config_name
+        self.config_name = validate_component(config_name, field="配置名")
         self.device_serial = device_serial
         self.package = package
         self.frida_server_local = frida_server_local
@@ -51,6 +54,9 @@ class ResourceCollector:
 
         self._thread: threading.Thread = None
         self._stop = threading.Event()
+        self._lifecycle_lock = threading.Lock()
+        self._stop_error: str = None
+        self._close_error: str = None
         self._bridge: MemoryBridge = None
         # 复用的读取器：保存资源名称表缓存（首次全量查 194 项，之后只读
         # currency）。原先每次采集都新建 ResourceReader，缓存随之丢弃，
@@ -64,47 +70,68 @@ class ResourceCollector:
 
     # ------------------------------------------------------------------ 控制
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._loop,
-            name=f"ResourceCollector-{self.config_name}",
-            daemon=True,
-        )
-        self._thread.start()
-        daily = (self.schedule.plan.daily_at.strftime('%H:%M')
-                 if self.schedule.plan.daily_at else 'off')
-        logger.info(
-            f"[ResourceCollector] {self.config_name} started "
-            f"(daily={daily}, heartbeat={self.schedule.plan.heartbeat_seconds}s)"
-        )
+        with self._lifecycle_lock:
+            if self._stop.is_set():
+                raise RuntimeError(
+                    f"采集器 {self.config_name} 正在停止或已经停止，请创建新实例"
+                )
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_error = None
+            self._close_error = None
+            self._thread = threading.Thread(
+                target=self._loop,
+                name=f"ResourceCollector-{self.config_name}",
+                daemon=True,
+            )
+            self._thread.start()
+            daily = (self.schedule.plan.daily_at.strftime('%H:%M')
+                     if self.schedule.plan.daily_at else 'off')
+            logger.info(
+                f"[ResourceCollector] {self.config_name} started "
+                f"(daily={daily}, heartbeat={self.schedule.plan.heartbeat_seconds}s)"
+            )
 
     def stop(self) -> None:
-        self._stop.set()
-        thread = self._thread
-        if thread is not None:
-            thread.join(timeout=5)
+        """在统一期限内停止；超时或桥接清理失败必须显式抛错。"""
+        with self._lifecycle_lock:
+            self._stop.set()
+            self._stop_error = None
+            thread = self._thread
+            deadline = time.monotonic() + self.STOP_TIMEOUT_SECONDS
+            try:
+                if thread is not None:
+                    thread.join(timeout=max(0.0, deadline - time.monotonic()))
+                    if thread.is_alive():
+                        raise TimeoutError("采集线程未退出")
 
-        # 采集可能仍卡在 attach/adb；等它退出临界区后再关闭 bridge，
-        # 避免 close() 与游戏侧求值并发。若线程仍未退出则保留引用，
-        # 防止随后 start() 又创建第二条采集线程。
-        with self._collect_lock:
-            self._close_bridge()
-
-        if thread is not None:
-            thread.join(timeout=5)
-            if thread.is_alive():
-                logger.warning(
-                    f"[ResourceCollector] {self.config_name} 线程未在停止期限内退出"
+                remaining = max(0.0, deadline - time.monotonic())
+                if not self._collect_lock.acquire(timeout=remaining):
+                    raise TimeoutError("采集锁未释放")
+                self._collect_lock.release()
+            except TimeoutError as e:
+                self._stop_error = f"停止超时: {e}"
+                logger.error(
+                    f"[ResourceCollector] {self.config_name} {self._stop_error}"
                 )
-            else:
-                self._thread = None
-        logger.info(f"[ResourceCollector] {self.config_name} stopped")
+                raise TimeoutError(self._stop_error) from e
+
+            if self._close_error is not None:
+                raise RuntimeError(self._close_error)
+            self._thread = None
+            logger.info(f"[ResourceCollector] {self.config_name} stopped")
 
     @property
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def stopping(self) -> bool:
+        return self._stop.is_set()
+
+    @property
+    def stop_error(self) -> str:
+        return self._stop_error or self._close_error
 
     # ------------------------------------------------------------------ 事件
     def on_task_start(self) -> None:
@@ -128,89 +155,102 @@ class ResourceCollector:
 
     # ------------------------------------------------------------------ 主循环
     def _loop(self) -> None:
-        # 首次采样稍作延迟，避开游戏刚启动的加载期
-        if self._stop.wait(15):
-            return
-
-        while not self._stop.is_set():
-            should, kind, reason = self.schedule.should_collect_detailed()
-            if should:
-                try:
-                    self._collect_once(reason, kind)
-                except Exception as e:
-                    logger.warning(f"[ResourceCollector] 采样失败: {e}")
-                    self._close_bridge()
-
-            # 每 60 秒检查一次时机；真正的采集频率由 schedule 决定
-            if self._stop.wait(60):
-                break
-
-    def _collect_once(self, reason: str = "手动", kind: str = "") -> None:
-        """采集一次并落盘。
-
-        用 `_collect_lock` 串行化：后台定时线程与 `POST /collect` 可能同时触发，
-        而游戏解释器里的临时变量是全局共享的，并发执行会互相覆盖（曾导致
-        「数量表」当成「名称表」解析，报 `'int' object has no attribute 'get'`）。
-
-        落盘前必须确认角色身份：同设备多账号时，若身份不明就把数据写进同一个桶，
-        会造成串数据，因此宁可丢一次采样。
-
-        Args:
-            reason: 本次采集的触发原因，仅用于日志
-            kind: 触发类别（见 `schedule.KIND_*`）；为空表示手动触发，
-                按事件处理——手动点「立即采集」就是要看到新样本
-        """
-        with self._collect_lock:
-            bridge = self._ensure_bridge()
-            # 复用 reader（名称表缓存挂在它身上）；桥接重建时一并重建
-            if self._reader is None:
-                self._reader = ResourceReader(bridge)
-            snapshot = self._reader.snapshot()
-
-            if not snapshot.get("items"):
-                raise MemoryBridgeError("读到空资源集合")
-
-            role_key = (snapshot.get("role_key") or "").strip()
-            if not role_key:
-                raise MemoryBridgeError(
-                    "未能识别角色身份（avatarId/server_id），"
-                    "可能游戏停在登录或切换角色界面，本次跳过写入"
-                )
-
-            # 剔除版本相关的噪声资源（活动次数、限时加成等），见 module/resource/filters.py
-            snapshot, dropped = filters.filter_snapshot(snapshot, self._excluded)
-            if dropped and not self._logged_filter:
-                logger.info(
-                    f"[ResourceCollector] 已按规则剔除 {dropped} 项版本相关资源"
-                )
-                self._logged_filter = True
-
-            # 角色变了（切号），清空去重签名，避免把新角色数据当成"重复"跳过
-            if role_key != self._last_role_key:
-                logger.info(f"[ResourceCollector] 角色变更: {self._last_role_key} -> {role_key}")
-                self._last_role_key = role_key
-                self._last_signature = None
-
-            # 去重：数值完全没变且不是事件触发（启停/每日）就跳过写盘
-            #
-            # **不要拿 reason 文案做判断**：心跳的 reason 里带分钟数
-            # （"心跳兜底（已 360 分钟）"），与字面量等值比较永远不成立，
-            # 去重会静默失效、反复写入重复样本。这里用结构化的 kind；
-            # kind 为空代表手动触发，按事件处理。
-            signature = str(sorted((k, v["count"]) for k, v in snapshot["items"].items()))
-            is_event = (not kind) or (kind in schedule.EVENT_KINDS)
-            if signature == self._last_signature and not is_event:
-                logger.debug(f"[ResourceCollector] 数值未变，跳过（{reason}）")
-                self.schedule.mark_collected()
+        try:
+            # 首次采样稍作延迟，避开游戏刚启动的加载期
+            if self._stop.wait(15):
                 return
 
-            self._last_signature = signature
-            store.append_sample(self.config_name, role_key, snapshot)
+            while not self._stop.is_set():
+                should, kind, reason = self.schedule.should_collect_detailed()
+                if should:
+                    try:
+                        self._collect_once(reason, kind)
+                    except Exception as e:
+                        logger.warning(f"[ResourceCollector] 采样失败: {e}")
+
+                # 每 60 秒检查一次时机；真正的采集频率由 schedule 决定
+                if self._stop.wait(60):
+                    break
+        finally:
+            try:
+                with self._collect_lock:
+                    self._close_bridge()
+            except Exception as e:
+                logger.error(
+                    f"[ResourceCollector] {self.config_name} 桥接关闭失败: {e}"
+                )
+
+    def _collect_once(self, reason: str = "手动", kind: str = "") -> None:
+        """串行采集，并由持锁线程完成异常或停止时的桥接清理。"""
+        with self._collect_lock:
+            try:
+                self._collect_locked(reason, kind)
+            except Exception:
+                try:
+                    self._close_bridge()
+                except Exception as close_error:
+                    logger.error(
+                        f"[ResourceCollector] {self.config_name} "
+                        f"异常后的桥接清理失败: {close_error}"
+                    )
+                raise
+            finally:
+                if ((self.stopping or not self.running)
+                        and self._bridge is not None):
+                    self._close_bridge()
+
+    def _collect_locked(self, reason: str = "手动", kind: str = "") -> None:
+        """实际采集；调用方必须持有 `_collect_lock`。"""
+        bridge = self._ensure_bridge()
+        # 复用 reader（名称表缓存挂在它身上）；桥接重建时一并重建
+        if self._reader is None:
+            self._reader = ResourceReader(bridge)
+        snapshot = self._reader.snapshot()
+
+        if not snapshot.get("items"):
+            raise MemoryBridgeError("读到空资源集合")
+
+        role_key = (snapshot.get("role_key") or "").strip()
+        if not role_key:
+            raise MemoryBridgeError(
+                "未能识别角色身份（avatarId/server_id），"
+                "可能游戏停在登录或切换角色界面，本次跳过写入"
+            )
+
+        # 剔除版本相关的噪声资源（活动次数、限时加成等），见 module/resource/filters.py
+        snapshot, dropped = filters.filter_snapshot(snapshot, self._excluded)
+        if dropped and not self._logged_filter:
+            logger.info(
+                f"[ResourceCollector] 已按规则剔除 {dropped} 项版本相关资源"
+            )
+            self._logged_filter = True
+
+        # 角色变了（切号），清空去重签名，避免把新角色数据当成"重复"跳过
+        if role_key != self._last_role_key:
+            logger.info(f"[ResourceCollector] 角色变更: {self._last_role_key} -> {role_key}")
+            self._last_role_key = role_key
+            self._last_signature = None
+
+        # 去重：数值完全没变且不是事件触发（启停/每日）就跳过写盘
+        #
+        # **不要拿 reason 文案做判断**：心跳的 reason 里带分钟数
+        # （"心跳兜底（已 360 分钟）"），与字面量等值比较永远不成立，
+        # 去重会静默失效、反复写入重复样本。这里用结构化的 kind；
+        # kind 为空代表手动触发，按事件处理。
+        signature = str(sorted((k, v["count"]) for k, v in snapshot["items"].items()))
+        is_event = (not kind) or (kind in schedule.EVENT_KINDS)
+        if signature == self._last_signature and not is_event:
+            logger.debug(f"[ResourceCollector] 数值未变，跳过（{reason}）")
             self.schedule.mark_collected()
-            # 每日采集成功后才记账（失败允许下个 tick 重试）
-            if kind == schedule.KIND_DAILY:
-                self.schedule.mark_daily_done()
-            logger.info(f"[ResourceCollector] 采样完成（{reason}）")
+            return
+
+        self._last_signature = signature
+        store.append_sample(self.config_name, role_key, snapshot)
+        self.schedule.mark_collected()
+        # 每日采集成功后才记账（失败允许下个 tick 重试）
+        if kind == schedule.KIND_DAILY:
+            self.schedule.mark_daily_done()
+        logger.info(f"[ResourceCollector] 采样完成（{reason}）")
 
     # ------------------------------------------------------------------ 连接管理
     def _ensure_bridge(self) -> MemoryBridge:
@@ -231,6 +271,7 @@ class ResourceCollector:
         )
         # frida-server 可能随模拟器重启消失，确保它在跑
         manager.ensure_running()
+        self.device_serial = manager.device_serial
 
         self._bridge = MemoryBridge(
             device_serial=self.device_serial,
@@ -272,14 +313,18 @@ class ResourceCollector:
         return True
 
     def _close_bridge(self) -> None:
-        # reader 持有旧 bridge 引用与名称表缓存，桥接换了就必须丢弃
         self._reader = None
-        if self._bridge is not None:
-            try:
-                self._bridge.close()
-            except Exception:
-                pass
-            self._bridge = None
+        bridge = self._bridge
+        if bridge is None:
+            self._close_error = None
+            return
+        try:
+            bridge.close()
+        except Exception as e:
+            self._close_error = f"桥接关闭失败: {e}"
+            raise
+        self._bridge = None
+        self._close_error = None
 
 
 class CollectorRegistry:
@@ -313,16 +358,30 @@ class CollectorRegistry:
 
     def stop(self, config_name: str) -> None:
         with self._lock:
-            c = self._collectors.pop(config_name, None)
-        if c is not None:
-            c.stop()
+            c = self._collectors.get(config_name)
+        if c is None:
+            return
+        c.stop()
+        with self._lock:
+            if self._collectors.get(config_name) is c and not c.running:
+                self._collectors.pop(config_name, None)
 
     def stop_all(self) -> None:
         with self._lock:
-            items = list(self._collectors.values())
-            self._collectors.clear()
-        for c in items:
-            c.stop()
+            items = list(self._collectors.items())
+        errors = []
+        for name, c in items:
+            try:
+                c.stop()
+            except Exception as e:
+                errors.append(f"{name}: {e}")
+                logger.error(f"[ResourceCollector] {name} 停止失败: {e}")
+                continue
+            with self._lock:
+                if self._collectors.get(name) is c and not c.running:
+                    self._collectors.pop(name, None)
+        if errors:
+            raise RuntimeError("部分采集器停止失败: " + "; ".join(errors))
 
     def status(self) -> dict[str, bool]:
         with self._lock:
@@ -336,6 +395,8 @@ class CollectorRegistry:
         状态还永远是 running。手动「立即采集」不该有这种副作用。
         """
         existing = self.get(config_name)
+        if existing is not None and existing.stopping:
+            raise RuntimeError(f"采集器 {config_name} 正在停止，不能开始手动采集")
         if existing is not None and existing.running:
             # 已有常驻采集器：借它采一次即可。**不要关它的桥**——那条
             # 连接是后台线程正在用的，关掉会让它下一轮重新 attach。

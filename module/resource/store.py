@@ -33,6 +33,9 @@ import re
 from datetime import date, timedelta, datetime
 from pathlib import Path
 
+from filelock import FileLock
+
+from module.base.path_safety import PathSafetyError, safe_child_path
 from module.config.atomicwrites import atomic_write
 from module.logger import logger
 from module.resource import filters
@@ -57,12 +60,16 @@ def sanitize_role_key(role_key: str) -> str:
     return key or UNKNOWN_ROLE
 
 
+def _config_dir(config_name: str) -> Path:
+    return safe_child_path(RESOURCE_ROOT, config_name)
+
+
 def _dir_of(config_name: str, role_key: str) -> Path:
-    return RESOURCE_ROOT / config_name / sanitize_role_key(role_key)
+    return safe_child_path(_config_dir(config_name), sanitize_role_key(role_key))
 
 
 def _file_of(config_name: str, role_key: str, day: date) -> Path:
-    return _dir_of(config_name, role_key) / f"{day.isoformat()}.json"
+    return safe_child_path(_dir_of(config_name, role_key), f"{day.isoformat()}.json")
 
 
 def _read(path: Path) -> dict:
@@ -104,31 +111,35 @@ def append_sample(config_name: str, role_key: str, snapshot: dict,
     when = when or datetime.now()
     day = when.date()
     path = _file_of(config_name, key, day)
+    path.parent.mkdir(parents=True, exist_ok=True)
 
-    data = _read(path) or {
-        "config_name": config_name,
-        "role_key": key,
-        "role": {},
-        "date": day.isoformat(),
-        "samples": [],
-    }
+    # 原子写只保证文件完整；读改写必须由同一文件锁保护，才能避免并发丢样本。
+    lock_path = safe_child_path(path.parent, path.name + '.lock')
+    with FileLock(str(lock_path), timeout=10):
+        data = _read(path) or {
+            "config_name": config_name,
+            "role_key": key,
+            "role": {},
+            "date": day.isoformat(),
+            "samples": [],
+        }
 
-    if snapshot.get("player"):
-        data["player"] = snapshot["player"]
-    if snapshot.get("role"):
-        data["role"] = snapshot["role"]
-    data["role_key"] = key
+        if snapshot.get("player"):
+            data["player"] = snapshot["player"]
+        if snapshot.get("role"):
+            data["role"] = snapshot["role"]
+        data["role_key"] = key
 
-    data["samples"].append({
-        "ts": when.strftime("%Y-%m-%d %H:%M:%S"),
-        "items": snapshot.get("items", {}),
-    })
+        data["samples"].append({
+            "ts": when.strftime("%Y-%m-%d %H:%M:%S"),
+            "items": snapshot.get("items", {}),
+        })
 
-    # 防止单文件无限膨胀：同一天最多保留 2000 次采样
-    if len(data["samples"]) > 2000:
-        data["samples"] = data["samples"][-2000:]
+        # 防止单文件无限膨胀：同一天最多保留 2000 次采样
+        if len(data["samples"]) > 2000:
+            data["samples"] = data["samples"][-2000:]
 
-    _write(path, data)
+        _write(path, data)
     logger.info(
         f"[ResourceStore] {config_name}/{key} {day} 采样已保存"
         f"（共 {len(data['samples'])} 次）"
@@ -148,6 +159,20 @@ def server_display_name(server_id: str) -> str:
     return SERVER_NAMES.get(sid, sid)
 
 
+def _day_files(directory: Path) -> list[Path]:
+    files = []
+    for item in directory.glob('*.json'):
+        try:
+            if date.fromisoformat(item.stem).isoformat() != item.stem:
+                continue
+            path = safe_child_path(directory, item.name)
+        except ValueError:
+            continue
+        if path.is_file():
+            files.append(path)
+    return sorted(files)
+
+
 def list_roles(config_name: str) -> list[dict]:
     """列出该配置下出现过的角色。
 
@@ -155,13 +180,19 @@ def list_roles(config_name: str) -> list[dict]:
         [{"role_key": "...", "role": {...}, "dates": [...], "last_updated": "..."}]
         按最后更新时间倒序。
     """
-    base = RESOURCE_ROOT / config_name
+    base = _config_dir(config_name)
     if not base.exists():
         return []
 
     out = []
-    for role_dir in sorted(p for p in base.iterdir() if p.is_dir()):
-        files = sorted(p for p in role_dir.glob("*.json") if p.stem[:4].isdigit())
+    for entry in sorted(base.iterdir()):
+        try:
+            role_dir = safe_child_path(base, entry.name)
+        except PathSafetyError:
+            continue
+        if not role_dir.is_dir():
+            continue
+        files = _day_files(role_dir)
         if not files:
             continue
         latest = files[-1]
@@ -187,8 +218,7 @@ def list_dates(config_name: str, role_key: str) -> list[str]:
     d = _dir_of(config_name, role_key)
     if not d.exists():
         return []
-    dates = [p.stem for p in d.glob("*.json") if p.stem[:4].isdigit()]
-    return sorted(dates, reverse=True)
+    return [p.stem for p in reversed(_day_files(d))]
 
 
 def load_day(config_name: str, role_key: str, day: str) -> dict:
@@ -481,14 +511,12 @@ def migrate_legacy(config_name: str, role_key: str) -> int:
 
     只在该角色目录还没有对应日期文件时迁移，返回迁移的文件数。
     """
-    base = RESOURCE_ROOT / config_name
+    base = _config_dir(config_name)
     if not base.exists():
         return 0
 
     migrated = 0
-    for legacy in sorted(base.glob("*.json")):
-        if not legacy.stem[:4].isdigit():
-            continue
+    for legacy in _day_files(base):
         target = _file_of(config_name, role_key, date.fromisoformat(legacy.stem))
         if target.exists():
             continue

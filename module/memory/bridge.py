@@ -64,49 +64,69 @@ class MemoryBridge:
                 return self
 
             try:
-                import frida
-            except ImportError as e:
-                raise MemoryBridgeError(f"未安装 frida: {e}") from e
+                try:
+                    import frida
+                except ImportError as e:
+                    raise MemoryBridgeError(f"未安装 frida: {e}") from e
 
-            self._device = self._get_device_with_refresh(frida)
-            self._pid = self._find_game_pid(self._device)
-            if self._pid is None:
-                raise MemoryBridgeError(
-                    f"未找到游戏进程（包名前缀 {self.package}），请确认游戏已启动"
-                )
+                self._device = self._get_device_with_refresh(frida)
+                self._pid = self._find_game_pid(self._device)
+                if self._pid is None:
+                    raise MemoryBridgeError(
+                        f"未找到游戏进程（包名前缀 {self.package}），请确认游戏已启动"
+                    )
 
-            try:
-                self._session = self._device.attach(self._pid)
-            except Exception as e:
-                raise MemoryBridgeError(
-                    f"attach 失败 pid={self._pid}: {e}\n"
-                    f"请确认 {self.frida_server} 已以 root 运行"
-                ) from e
+                try:
+                    self._session = self._device.attach(self._pid)
+                except Exception as e:
+                    raise MemoryBridgeError(
+                        f"attach 失败 pid={self._pid}: {e}\n"
+                        f"请确认 {self.frida_server} 已以 root 运行"
+                    ) from e
 
-            source = BRIDGE_JS.read_text(encoding="utf-8")
-            self._script = self._session.create_script(source)
-            self._script.on("message", self._on_message)
-            self._script.load()
-            self._api = self._script.exports_sync
+                source = BRIDGE_JS.read_text(encoding="utf-8")
+                self._script = self._session.create_script(source)
+                self._script.on("message", self._on_message)
+                self._script.load()
+                self._api = self._script.exports_sync
 
-            # 探活：确认 Python 解释器可用
-            if self.eval("1+1") != "2":
-                raise MemoryBridgeError("桥接脚本已加载，但 Python 求值不可用")
+                if self.eval("1+1") != "2":
+                    raise MemoryBridgeError("桥接脚本已加载，但 Python 求值不可用")
 
-            logger.info(f"[MemoryBridge] attached pid={self._pid}")
-            return self
+                logger.info(f"[MemoryBridge] attached pid={self._pid}")
+                return self
+            except Exception:
+                try:
+                    self.close()
+                except Exception as cleanup_error:
+                    logger.error(
+                        f"[MemoryBridge] 初始化失败后的资源清理也失败: {cleanup_error}"
+                    )
+                raise
 
     def close(self) -> None:
         with self._lock:
-            try:
-                if self._session is not None:
-                    self._session.detach()
-            except Exception:
-                pass
-            self._session = None
+            script = self._script
+            session = self._session
             self._script = None
+            self._session = None
+            self._device = None
             self._api = None
             self._pid = None
+
+            errors = []
+            if script is not None:
+                try:
+                    script.unload()
+                except Exception as e:
+                    errors.append(f"脚本卸载失败: {e}")
+            if session is not None:
+                try:
+                    session.detach()
+                except Exception as e:
+                    errors.append(f"session 释放失败: {e}")
+            if errors:
+                raise MemoryBridgeError("; ".join(errors))
 
     def __enter__(self):
         return self.connect()
@@ -161,20 +181,39 @@ class MemoryBridge:
             raise MemoryBridgeError(f"JSON 解析失败: {e}; text={text[:300]}") from e
 
     # ------------------------------------------------------------------ 内部
-    def _resolve_serial(self, frida) -> str:
-        """把配置里的 serial 解析成实际可用的设备 id。
+    @staticmethod
+    def _is_emulator_serial(serial: str) -> bool:
+        return serial.startswith(("127.0.0.1:", "localhost:", "emulator-"))
 
-        模拟器端口会变（MuMu 从 16384 → 7555），写死或手改配置都不现实。
-        策略：
-        1. 配置值本来就是 frida 能看到的设备 → 直接用；
-        2. 否则扫全部设备，优先本机 TCP 回环地址（模拟器），
-           其次 emulator-xxxx，最后任意非 local/socket/barebone 的真实设备。
-        """
+    @staticmethod
+    def _select_device_serial(requested: str, candidates: list[str]) -> str:
+        requested = (requested or "").strip()
+        ids = list(dict.fromkeys(candidates))
+        if requested and requested in ids:
+            return requested
+        if requested and not MemoryBridge._is_emulator_serial(requested):
+            raise MemoryBridgeError(f"指定的设备 {requested!r} 不在线，请显式检查连接")
+
+        emulators = sorted({
+            serial for serial in ids
+            if MemoryBridge._is_emulator_serial(serial)
+        })
+        if len(emulators) != 1:
+            raise MemoryBridgeError(
+                f"无法唯一确定模拟器（配置={requested!r}，模拟器={emulators}）；"
+                "请显式配置 serial"
+            )
+        return emulators[0]
+
+    def _resolve_serial(self, frida) -> str:
+        """只使用显式设备或唯一模拟器，绝不回退到其他真实设备。"""
         serial = (self.device_serial or "").strip()
         try:
             manager = frida.get_device_manager()
             devices = manager.enumerate_devices()
         except Exception as e:
+            if not serial:
+                raise MemoryBridgeError(f"枚举设备失败且未配置 serial: {e}") from e
             logger.warning(f"[MemoryBridge] 枚举设备失败: {e}")
             return serial
 
@@ -182,37 +221,20 @@ class MemoryBridge:
         if serial and serial in ids:
             return serial
 
-        # 自愈：TCP 设备可能只是 adb 桥没注册（模拟器重启后常见），
-        # connect 一次再重扫，避免把"桥没连"误判成"模拟器离线"。
+        # TCP 设备可能只是 adb 桥未注册，重连后使用同一套安全选择规则。
         self._ensure_adb_connected()
         try:
             devices = frida.get_device_manager().enumerate_devices()
             ids = [d.id for d in devices]
-            if serial and serial in ids:
-                logger.info(f"[MemoryBridge] adb 自动连接后找到设备: {serial}")
-                return serial
         except Exception as e:
             logger.warning(f"[MemoryBridge] 自连后重扫失败: {e}")
 
-        # 排除 frida 内置的虚拟设备
-        real = [i for i in ids
-                if i not in ("local", "socket", "barebone")]
-        if not real:
-            return serial
-
-        # 优先顺序：回环 TCP（模拟器常用）> emulator-xxxx > 其他
-        def rank(did: str) -> tuple:
-            if did.startswith("127.0.0.1:"):
-                return (0, did)
-            if did.startswith("emulator-"):
-                return (1, did)
-            return (2, did)
-
-        picked = sorted(real, key=rank)[0]
-        logger.info(
-            f"[MemoryBridge] 配置的 serial {serial!r} 不可用，"
-            f"自动选用 {picked!r}（可用: {ids}）"
-        )
+        picked = self._select_device_serial(serial, ids)
+        if picked != serial:
+            logger.info(
+                f"[MemoryBridge] 配置的模拟器 serial {serial!r} 不可用，"
+                f"唯一候选为 {picked!r}"
+            )
         self.device_serial = picked
         return picked
 
@@ -400,31 +422,27 @@ class FridaServerManager:
         self.local_binary = local_binary or self._find_default_binary()
         self.remote_binary = remote_binary
 
-    @staticmethod
-    def _pick_serial() -> str:
-        """从 adb 设备列表挑一个（模拟器优先），拿不到返回空串。"""
+    def _pick_serial(self) -> str:
+        """与 MemoryBridge 共用设备选择规则，并在本实例固定选择结果。"""
         import subprocess
 
         adb = MemoryBridge._adb_executable()
         try:
             r = subprocess.run([adb, "devices"], capture_output=True, text=True,
                                timeout=10, encoding="utf-8", errors="replace")
-        except Exception:
-            return ""
+        except Exception as e:
+            raise MemoryBridgeError(f"adb devices 执行失败: {e}") from e
         ids = []
         for line in (r.stdout or "").splitlines():
             parts = line.split()
             if len(parts) >= 2 and parts[1] == "device":
                 ids.append(parts[0])
 
-        def rank(did: str) -> tuple:
-            if did.startswith("127.0.0.1:") or did.startswith("localhost:"):
-                return (0, did)
-            if did.startswith("emulator-"):
-                return (1, did)
-            return (2, did)
-
-        return sorted(ids, key=rank)[0] if ids else ""
+        picked = MemoryBridge._select_device_serial(self.device_serial, ids)
+        if picked != self.device_serial:
+            logger.info(f"[FridaServer] 唯一模拟器设备: {picked}")
+        self.device_serial = picked
+        return picked
 
     @classmethod
     def _find_default_binary(cls) -> str:
@@ -459,6 +477,7 @@ class FridaServerManager:
 
     def ensure_running(self) -> bool:
         """确保 frida-server 在设备上以 root 运行。"""
+        self._pick_serial()
         if self._is_running():
             return True
 

@@ -39,6 +39,13 @@ class ResourceReader:
         """生成一个尽量不会撞车的游戏侧变量名。"""
         return f"_{prefix}_{uuid.uuid4().hex[:10]}"
 
+    def _cleanup_temp_names(self, *names: str) -> None:
+        quoted = ", ".join(repr(name) for name in names)
+        self.bridge.exec(
+            f"for _name in ({quoted},): globals().pop(_name, None)\n"
+            "del _name"
+        )
+
     def _run_json_block(self, body_lines: list[str], out_var: str) -> Any:
         """执行一段 Python 语句，并把结果（JSON→base64）取回来。
 
@@ -56,16 +63,20 @@ class ResourceReader:
             "json.dumps(_res, ensure_ascii=False, default=str)"
             ".encode('utf-8', 'surrogatepass')).decode('ascii')",
             f"{out_var} = {fn_var}()",
-            f"del {fn_var}",
         ])
-        self.bridge.exec(code)
         try:
-            return self.bridge.eval_json(out_var)
-        finally:
+            self.bridge.exec(code)
+            result = self.bridge.eval_json(out_var)
+        except Exception:
             try:
-                self.bridge.exec(f"del {out_var}")
-            except Exception:
-                pass
+                self._cleanup_temp_names(out_var, fn_var)
+            except Exception as cleanup_error:
+                logger.warning(
+                    f"[ResourceReader] 查询异常后的临时变量清理失败: {cleanup_error}"
+                )
+            raise
+        self._cleanup_temp_names(out_var, fn_var)
+        return result
 
     # ---------------------------------------------------------------- 资源数值
     def read_currency(self) -> dict[int, int]:
@@ -267,9 +278,12 @@ class ResourceReader:
             }
 
         player = self.read_player_info()
+        identity_after = self.read_identity()
+        if identity.get("role_key", "") != identity_after.get("role_key", ""):
+            raise MemoryBridgeError("采集期间角色已切换，本次快照已丢弃")
         return {
-            "role_key": identity.get("role_key", ""),
-            "role": identity,
+            "role_key": identity_after.get("role_key", ""),
+            "role": identity_after,
             "items": items,
             "player": player,
         }

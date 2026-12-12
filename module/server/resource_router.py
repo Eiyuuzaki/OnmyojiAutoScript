@@ -25,6 +25,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from module.base.path_safety import PathSafetyError, validate_component
 from module.logger import logger
 from module.resource import filters, store
 from module.resource.collector import collector_registry
@@ -124,10 +125,10 @@ class MigrateResponse(BaseModel):
 
 # ---------------------------------------------------------------------- 工具
 def _normalize_config(config_name: str) -> str:
-    name = (config_name or "").strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="config_name 不能为空")
-    return name
+    try:
+        return validate_component(config_name, field="config_name")
+    except PathSafetyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _parse_date(text: str) -> date:
