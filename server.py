@@ -28,15 +28,30 @@ import threading
 
 from module.logger import logger
 from module.server.setting import State
+from module.server.main_manager import mm
+from module.server.auth_middleware import configure_auth
 from module.ocr.rpc import ensure_ocr_server_started, shutdown_ocr_server
+
+
+def create_uvicorn_server(host: str, port: int):
+    import uvicorn
+
+    config = uvicorn.Config(
+        'module.server.app:fastapi_app',
+        host=host,
+        port=port,
+        factory=True,
+    )
+    server = uvicorn.Server(config)
+    configure_auth(host, port)
+    mm.set_uvicorn_server(server)
+    return server
 
 
 def fun(ev: threading.Event):
     import argparse
     import asyncio
     import sys
-
-    import uvicorn
 
     # 不知道干啥的照着抄就行了
     if sys.platform.startswith("win"):
@@ -80,14 +95,15 @@ def fun(ev: threading.Event):
     logger.attr("Port", port)
     logger.attr("Reload", ev is not None)
 
+    if args.key is not None:
+        os.environ['OAS_API_KEY'] = args.key
     ensure_ocr_server_started()
 
+    server = create_uvicorn_server(host, port)
     try:
-        uvicorn.run("module.server.app:fastapi_app",
-                    host=host,
-                    port=port,
-                    factory=True)
+        server.run()
     finally:
+        mm.set_uvicorn_server(None)
         shutdown_ocr_server()
 
 

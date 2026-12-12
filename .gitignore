@@ -4,6 +4,8 @@ __pycache__/
 *.pyo
 
 # --- 运行产物 ---
+/config/auth.json
+/config/*.lock
 log/
 bin/
 toolkit/

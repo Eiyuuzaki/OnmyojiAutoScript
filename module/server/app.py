@@ -1,26 +1,36 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
+import asyncio
+import os
 from pathlib import Path
 
 from contextlib import asynccontextmanager
 
 import argparse
 from starlette import status
+from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
 
 from module.logger import logger
-from module.server.home_router import home_app
+from module.base.path_safety import PathSafetyError
+from module.server.auth_middleware import AuthMiddleware
+from module.server.auth_router import auth_app
+from module.ocr.rpc import shutdown_ocr_server
+from module.server.home_router import home_app, update_coordinator
 from module.server.script_router import script_app
 from module.server.tool_router import tool_app
 from module.server.resource_router import resource_app
 from module.server.huijuan_router import huijuan_app
 from module.server.activity_router import activity_app
 from module.server.role_router import role_app
-from module.server.notify_router import notify_app, ensure_foster_loop
-from module.server.huijuan_alert_router import alert_app, ensure_huijuan_alert_loop
+from module.server.notify_router import notify_app, ensure_foster_loop, stop_foster_loop
+from module.server.huijuan_alert_router import (
+    alert_app,
+    ensure_huijuan_alert_loop,
+    stop_huijuan_alert_loop,
+)
 from module.server.stats_router import stats_app
 from module.server.device_router import device_app
 from module.server.log_router import log_app
@@ -32,26 +42,39 @@ from starlette.staticfiles import StaticFiles
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await on_startup()
-    yield
-    await on_shutdown()
+    try:
+        await on_startup()
+        ensure_foster_loop()
+        ensure_huijuan_alert_loop()
+        yield
+    finally:
+        await on_shutdown()
 
-app = FastAPI(
+
+class OASApplication(FastAPI):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        except ClientDisconnect:
+            if scope['type'] != 'http':
+                raise
+            logger.warning(
+                f"Client disconnected during {scope.get('method', '')} "
+                f"{scope.get('path', '')}"
+            )
+
+
+app = OASApplication(
     title='OAS',
     description='OAS web service',
     version='0.0.0',
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"]
-)
+app.add_middleware(AuthMiddleware)
 
 
+app.include_router(auth_app)
 app.include_router(home_app)
 # transfer 必须先于 script_app：script_app 里有 `/{script_name}/...`
 # 这类通配路由，注册在它后面的 `/config/export` 会被抢先匹配成
@@ -66,11 +89,6 @@ app.include_router(role_app)
 app.include_router(notify_app)
 app.include_router(alert_app)
 
-# 寄养到期提醒 + 绘卷进度提醒常驻线程
-@app.on_event("startup")
-def _start_notify_loop():
-    ensure_foster_loop()
-    ensure_huijuan_alert_loop()
 app.include_router(stats_app)
 app.include_router(device_app)
 app.include_router(log_app)
@@ -148,30 +166,53 @@ def _start_resource_collectors() -> None:
         logger.exception(f'[Resource] 启动采集器失败: {e}')
 
 
+async def _stop_notify_loops() -> None:
+    foster_ok, huijuan_ok = await asyncio.gather(
+        asyncio.to_thread(stop_foster_loop),
+        asyncio.to_thread(stop_huijuan_alert_loop),
+    )
+    failed = []
+    if not foster_ok:
+        failed.append('寄养提醒')
+    if not huijuan_ok:
+        failed.append('绘卷提醒')
+    if failed:
+        raise RuntimeError('、'.join(failed) + '线程未在期限内退出')
+
+
 async def on_shutdown():
+    logger.info('OAS web service shutting down')
+    errors = []
+
+    async def capture(name, operation):
+        try:
+            await operation
+        except Exception as e:
+            errors.append(f'{name}: {e}')
+            logger.exception(f'{name}关闭失败: {e}')
+
+    await capture('更新任务', update_coordinator.close())
+    await capture('提醒线程', _stop_notify_loops())
+    await capture('脚本进程', mm.shutdown())
+
+    from module.resource.collector import collector_registry
+    await capture('资源采集器', asyncio.to_thread(collector_registry.stop_all))
+    await capture('OCR 服务', asyncio.to_thread(shutdown_ocr_server))
+
+    if errors:
+        raise RuntimeError('; '.join(errors))
     logger.info('OAS web service shutdown done')
-    try:
-        from module.resource.collector import collector_registry
-        collector_registry.stop_all()
-    except Exception:
-        pass
+
+
+@app.exception_handler(PathSafetyError)
+async def invalid_config_path(request: Request, exc: PathSafetyError):
+    return JSONResponse(status_code=400, content={'detail': '配置或资源名称无效'})
 
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    # 客户端在响应写完前断开（轮询设备/统计时关页面、取消请求）会抛
-    # ClientDisconnect。这不是服务端错误，降到 warning、不打整段栈，
-    # 免得 /device/current、/stats/<name> 的正常断连刷屏误导排障。
-    from starlette.requests import ClientDisconnect
-
     if isinstance(exc, ClientDisconnect):
-        logger.warning(f"Client disconnected during {request.method} {request.url.path}")
-        # 499 = nginx 风格的"客户端已关闭"语义；starlette 无此常量，用字面量。
-        return JSONResponse(
-            status_code=499,
-            content={'message': 'Client closed request'},
-        )
-
+        raise exc
     logger.error(f"Internal Server Error: ", exc_info=True)
 
     return JSONResponse(
@@ -197,6 +238,8 @@ def fastapi_app():
         help="Run OAS by config names on startup",
     )
     args, _ = parser.parse_known_args()
+    if args.key is not None:
+        os.environ['OAS_API_KEY'] = args.key
     # ------------------------------------------------------------------------------------------------------------------
 
     runs = None
