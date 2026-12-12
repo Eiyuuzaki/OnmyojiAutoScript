@@ -4,93 +4,276 @@
 #
 #    pip-compile --annotation-style=line --output-file=requirements.txt requirements-in.txt
 #
-adbutils==0.11.0          # via -r requirements-in.txt, uiautomator2
-annotated-types==0.7.0    # via pydantic
-anyio==3.7.1              # via fastapi, starlette
-anytree==2.8.0            # via -r requirements-in.txt
-apkutils2==1.0.0          # via adbutils
-cached-property==1.5.2    # via uiautomator2
-certifi==2023.11.17       # via requests
-cffi==1.16.0              # via cryptography, gevent
-charset-normalizer==3.3.2  # via requests
-cigam==0.0.3              # via apkutils2
-click==8.1.7              # via uvicorn
-cn2an==0.5.23             # via -r requirements-in.txt
-colorama==0.4.6           # via click, frida-tools, logzero, tqdm
-coloredlogs==15.0.1       # via onnxruntime
-cryptography==42.0.8      # via -r requirements-in.txt
-decorator==5.1.1          # via retry
-deprecated==1.2.14        # via uiautomator2
-deprecation==2.1.0        # via adbutils
-exceptiongroup==1.2.0     # via anyio
-fastapi==0.104.1          # via -r requirements-in.txt
-filelock==3.13.1          # via uiautomator2
-flatbuffers==23.5.26      # via onnxruntime
-frida==17.6.2             # via -r requirements-in.txt, frida-tools
-frida-tools==14.5.2       # via -r requirements-in.txt
-future==0.18.3            # via zerorpc
-gevent==23.9.1            # via zerorpc
-greenlet==3.0.3           # via gevent
-h11==0.14.0               # via uvicorn
-humanfriendly==10.0       # via coloredlogs
-idna==3.6                 # via anyio, requests
-inflection==0.5.1         # via -r requirements-in.txt
-logzero==1.7.0            # via uiautomator2
-lxml==5.0.0               # via uiautomator2
-markdown-it-py==2.2.0     # via rich
-mdurl==0.1.2              # via markdown-it-py
-mpmath==1.3.0             # via sympy
-msgpack==1.0.7            # via zerorpc
-numpy==1.24.3             # via -r requirements-in.txt, onnxruntime, opencv-python, ppocr-onnx, shapely
-oas-checkin-biggod==0.0.1  # via -r requirements-in.txt
-oashya==0.0.7             # via -r requirements-in.txt
-onepush==1.3.0            # via -r requirements-in.txt
-onnxruntime==1.16.3       # via ppocr-onnx
-opencv-python==4.7.0.72   # via -r requirements-in.txt, ppocr-onnx
-packaging==20.9           # via deprecation, onnxruntime, uiautomator2
-paho-mqtt==1.6.1          # via -r requirements-in.txt
-pillow==10.2.0            # via ppocr-onnx, uiautomator2
-ppocr-onnx==0.0.3.9       # via -r requirements-in.txt
-proces==0.1.7             # via cn2an
-progress==1.6             # via uiautomator2
-prompt-toolkit==3.0.52    # via frida-tools
-protobuf==4.25.1          # via onnxruntime
-psutil==6.1.1             # via -r requirements-in.txt
-py==1.11.0                # via retry
-pyclipper==1.3.0.post5    # via ppocr-onnx
-pycparser==2.21           # via cffi
-pycryptodome==3.21.0      # via onepush
-pydantic==2.10.0          # via -r requirements-in.txt, fastapi
-pydantic-core==2.27.0     # via pydantic
-pyelftools==0.30          # via apkutils2
-pygments==2.17.2          # via frida-tools, rich
-pyparsing==3.1.1          # via packaging
-pyreadline3==3.4.1        # via humanfriendly
-pywin32==306              # via -r requirements-in.txt
-pyyaml==6.0               # via -r requirements-in.txt
-pyzmq==25.1.2             # via zerorpc
-requests==2.31.0          # via adbutils, onepush, ppocr-onnx, uiautomator2
-retry==0.9.2              # via adbutils, uiautomator2
-rich==13.3.5              # via -r requirements-in.txt
-shapely==2.0.2            # via ppocr-onnx
-six==1.16.0               # via adbutils, anytree, uiautomator2
-sniffio==1.3.0            # via anyio
-starlette==0.27.0         # via fastapi
-sympy==1.12               # via onnxruntime
-tqdm==4.65.0              # via -r requirements-in.txt
-typing-extensions==4.12.2  # via fastapi, frida, pydantic, pydantic-core, uvicorn
-uiautomator2==2.16.17     # via -r requirements-in.txt
-uiautomator2cache==0.3.0.1  # via -r requirements-in.txt
-urllib3==2.1.0            # via requests
-uvicorn==0.38.0           # via -r requirements-in.txt
-wcwidth==0.6.0            # via prompt-toolkit
-websockets==13.1          # via -r requirements-in.txt, frida-tools
-whichcraft==0.6.1         # via adbutils, uiautomator2
-wrapt==1.15.0             # via -r requirements-in.txt, deprecated
-xmltodict==0.13.0         # via apkutils2
-zerorpc==0.6.3            # via -r requirements-in.txt
-zope-event==5.0           # via gevent
-zope-interface==6.1       # via gevent
+adbutils==0.11.0 \
+    --hash=sha256:11228c5d23e77ea52723ac6a97952179501fd56fc4bb9fe3dd0aaddcb361d5ba
+    # via -r requirements-in.txt, uiautomator2
+annotated-doc==0.0.4 \
+    --hash=sha256:571ac1dc6991c450b25a9c2d84a3705e2ae7a53467b5d111c24fa8baabbed320
+    # via fastapi
+annotated-types==0.7.0 \
+    --hash=sha256:1f02e8b43a8fbbc3f3e0d4f0f4bfc8131bcb4eebe8849b8e5c773f3a1c582a53
+    # via pydantic
+anyio==4.12.0 \
+    --hash=sha256:dad2376a628f98eeca4881fc56cd06affd18f659b17a747d3ff0307ced94b1bb
+    # via fastapi, starlette
+anytree==2.8.0 \
+    --hash=sha256:14c55ac77492b11532395049a03b773d14c7e30b22aa012e337b1e983de31521
+    # via -r requirements-in.txt
+apkutils2==1.0.0 \
+    --hash=sha256:c5ae8f86d3ebee6a59fc014d88507741d7f3f9ab183bab34b44d011fe878660b
+    # via adbutils
+cached-property==1.5.2 \
+    --hash=sha256:df4f613cf7ad9a588cc381aaf4a512d26265ecebd5eb9e1ba12f1319eb85a6a0
+    # via uiautomator2
+certifi==2026.1.4 \
+    --hash=sha256:9943707519e4add1115f44c2bc244f782c0249876bf51b6599fee1ffbedd685c
+    # via requests
+cffi==2.1.1 \
+    --hash=sha256:a48d62ab9d6f4f98c983223a547af44be6ca3691074c31cecced6facd3ba2dc1
+    # via cryptography, gevent
+charset-normalizer==3.3.2 \
+    --hash=sha256:3e4d1f6587322d2788836a99c69062fbb091331ec940e02d12d179c1d53e25fc
+    # via requests
+cigam==0.0.3 \
+    --hash=sha256:8fcf65d7361f0372c53780e861307abd1f11a94b6204fa653ba3f38277822783
+    # via apkutils2
+click==8.1.7 \
+    --hash=sha256:ae74fb96c20a0277a1d615f1e4d73c8414f5a98db8b799a7931d1582f3390c28
+    # via uvicorn
+cn2an==0.5.23 \
+    --hash=sha256:b19ab3c53676765c038ccdab51f69b7efa4f0b888139c34088935769241f1cbf
+    # via -r requirements-in.txt
+colorama==0.4.6 \
+    --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
+    # via click, frida-tools, logzero, tqdm
+coloredlogs==15.0.1 \
+    --hash=sha256:612ee75c546f53e92e70049c9dbfcc18c935a2b9a53b66085ce9ef6a6e5c0934
+    # via onnxruntime
+cryptography==51.0.1 \
+    --hash=sha256:f2fba05f966c2b3e7f04b7978ffaf79c6c857d1535b8345968bd81958ff3f89b
+    # via -r requirements-in.txt
+decorator==5.1.1 \
+    --hash=sha256:b8c3f85900b9dc423225913c5aace94729fe1fa9763b38939a95226f02d37186
+    # via retry
+deprecated==1.2.14 \
+    --hash=sha256:6fac8b097794a90302bdbb17b9b815e732d3c4720583ff1b198499d78470466c
+    # via uiautomator2
+deprecation==2.1.0 \
+    --hash=sha256:a10811591210e1fb0e768a8c25517cabeabcba6f0bf96564f8ff45189f90b14a
+    # via adbutils
+exceptiongroup==1.2.0 \
+    --hash=sha256:4bfd3996ac73b41e9b9628b04e079f193850720ea5945fc96a08633c66912f14
+    # via anyio
+fastapi==0.162.5 \
+    --hash=sha256:5303c67415fde762889ca337db79d27b755b8bd09cef314fa7a4340bb30bfd2b
+    # via -r requirements-in.txt
+filelock==3.13.1 \
+    --hash=sha256:57dbda9b35157b05fb3e58ee91448612eb674172fab98ee235ccb0b5bee19a1c
+    # via uiautomator2
+flatbuffers==23.5.26 \
+    --hash=sha256:c0ff356da363087b915fde4b8b45bdda73432fc17cddb3c8157472eab1422ad1
+    # via onnxruntime
+frida==17.6.2 \
+    --hash=sha256:c8669c36875c4e87064ffbda3ee59075c85de0eee76131e7ab1dde30e16289ea
+    # via -r requirements-in.txt, frida-tools
+frida-tools==14.5.2 \
+    --hash=sha256:c9a9f5de1a31babbfc714cef056f2212685e7523a6b3e9532e93a694915bcfd5
+    # via -r requirements-in.txt
+future==0.18.3 \
+    --hash=sha256:34a17436ed1e96697a86f9de3d15a3b0be01d8bc8de9c1dffd59fb8234ed5307
+    # via zerorpc
+gevent==23.9.1 \
+    --hash=sha256:707904027d7130ff3e59ea387dddceedb133cc742b00b3ffe696d567147a9c9e
+    # via zerorpc
+greenlet==3.0.3 \
+    --hash=sha256:68834da854554926fbedd38c76e60c4a2e3198c6fbed520b106a8986445caaf9
+    # via gevent
+h11==0.14.0 \
+    --hash=sha256:e3fe4ac4b851c468cc8363d500db52c2ead036020723024a109d37346efaa761
+    # via uvicorn
+humanfriendly==10.0 \
+    --hash=sha256:1697e1a8a8f550fd43c2865cd84542fc175a61dcb779b6fee18cf6b6ccba1477
+    # via coloredlogs
+idna==3.6 \
+    --hash=sha256:c05567e9c24a6b9faaa835c4821bad0590fbb9d5779e7caa6e1cc4978e7eb24f
+    # via anyio, requests
+inflection==0.5.1 \
+    --hash=sha256:f38b2b640938a4f35ade69ac3d053042959b62a0f1076a5bbaa1b9526605a8a2
+    # via -r requirements-in.txt
+logzero==1.7.0 \
+    --hash=sha256:23eb1f717a2736f9ab91ca0d43160fd2c996ad49ae6bad34652d47aba908769d
+    # via uiautomator2
+lxml==5.0.0 \
+    --hash=sha256:3e6cbb68bf70081f036bfc018649cf4b46c4e7eaf7860a277cae92dee2a57f69
+    # via uiautomator2
+markdown-it-py==2.2.0 \
+    --hash=sha256:5a35f8d1870171d9acc47b99612dc146129b631baf04970128b568f190d0cc30
+    # via rich
+mdurl==0.1.2 \
+    --hash=sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8
+    # via markdown-it-py
+mpmath==1.3.0 \
+    --hash=sha256:a0b2b9fe80bbcd81a6647ff13108738cfb482d481d826cc0e02f5b35e5c88d2c
+    # via sympy
+msgpack==1.0.7 \
+    --hash=sha256:a40821a89dc373d6427e2b44b572efc36a2778d3f543299e2f24eb1a5de65415
+    # via zerorpc
+numpy==1.24.3 \
+    --hash=sha256:ab5f23af8c16022663a652d3b25dcdc272ac3f83c3af4c02eb8b824e6b3ab9d7
+    # via -r requirements-in.txt, onnxruntime, opencv-python, ppocr-onnx, shapely
+oas-checkin-biggod==0.0.1 \
+    --hash=sha256:294209b934395e23aa0a7678740305a586dd2b2b2fe07ae163780b51a586f699
+    # via -r requirements-in.txt
+oashya==0.0.7 \
+    --hash=sha256:8ec58533ce3194db36e2eeebe05aae02b322af63a76fec2cd6351da319e7e235
+    # via -r requirements-in.txt
+onepush==1.3.0 \
+    --hash=sha256:196af2e147a54381b5ffa32565f5f3955a0647328cc283812ce2f87f4bc09f47
+    # via -r requirements-in.txt
+onnxruntime==1.16.3 \
+    --hash=sha256:3c467eaa3d2429c026b10c3d17b78b7f311f718ef9d2a0d6938e5c3c2611b0cf
+    # via ppocr-onnx
+opentelemetry-api==1.44.0 \
+    --hash=sha256:94b98c893a91b88657eaac1e3ba89618cdb85be6918196705354f34728b2cdef
+    # via fastapi
+opencv-python==4.7.0.72 \
+    --hash=sha256:812af57553ec1c6709060c63f6b7e9ad07ddc0f592f3ccc6d00c71e0fe0e6376
+    # via -r requirements-in.txt, ppocr-onnx
+packaging==20.9 \
+    --hash=sha256:67714da7f7bc052e064859c05c595155bd1ee9f69f76557e21f051443c20947a
+    # via deprecation, onnxruntime, uiautomator2
+paho-mqtt==1.6.1 \
+    --hash=sha256:2a8291c81623aec00372b5a85558a372c747cbca8e9934dfe218638b8eefc26f
+    # via -r requirements-in.txt
+pillow==12.3.0 \
+    --hash=sha256:300557495eb45ebb8aec96c2da9c4be642fbf7cd937278b4013ba894ea8eb0eb
+    # via ppocr-onnx, uiautomator2
+ppocr-onnx==0.0.3.9 \
+    --hash=sha256:a5c5d89e94b847b31bcacbc07a54cb5cb11eda719b32f5e66a32cd2a7dfd75f0
+    # via -r requirements-in.txt
+proces==0.1.7 \
+    --hash=sha256:308325bbc96877263f06e57e5e9c760c4b42cc722887ad60be6b18fc37d68762
+    # via cn2an
+progress==1.6 \
+    --hash=sha256:c9c86e98b5c03fa1fe11e3b67c1feda4788b8d0fe7336c2ff7d5644ccfba34cd
+    # via uiautomator2
+prompt-toolkit==3.0.52 \
+    --hash=sha256:9aac639a3bbd33284347de5ad8d68ecc044b91a762dc39b7c21095fcd6a19955
+    # via frida-tools
+protobuf==4.25.1 \
+    --hash=sha256:a19731d5e83ae4737bb2a089605e636077ac001d18781b3cf489b9546c7c80d6
+    # via onnxruntime
+psutil==6.1.1 \
+    --hash=sha256:f35cfccb065fff93529d2afb4a2e89e363fe63ca1e4a5da22b603a85833c2649
+    # via -r requirements-in.txt
+py==1.11.0 \
+    --hash=sha256:607c53218732647dff4acdfcd50cb62615cedf612e72d1724fb1a0cc6405b378
+    # via retry
+pyclipper==1.3.0.post5 \
+    --hash=sha256:847f1e2fc3994bb498fe675f55c98129b95dc26a5c92304ba4cf0ab40721ea3d
+    # via ppocr-onnx
+pycparser==2.23 \
+    --hash=sha256:e5c6e8d3fbad53479cab09ac03729e0a9faf2bee3db8208a550daf5af81a5934
+    # via cffi
+pycryptodome==3.21.0 \
+    --hash=sha256:b7aa25fc0baa5b1d95b7633af4f5f1838467f1815442b22487426f94e0d66c53
+    # via onepush
+pydantic==2.10.0 \
+    --hash=sha256:5e7807ba9201bdf61b1b58aa6eb690916c40a47acfb114b1b4fef3e7fd5b30fc
+    # via -r requirements-in.txt, fastapi
+pydantic-core==2.27.0 \
+    --hash=sha256:99b2863c1365f43f74199c980a3d40f18a218fbe683dd64e470199db426c4d6a
+    # via pydantic
+pyelftools==0.30 \
+    --hash=sha256:544c3440eddb9a0dce70b6611de0b28163d71def759d2ed57a0d00118fc5da86
+    # via apkutils2
+pygments==2.17.2 \
+    --hash=sha256:b27c2826c47d0f3219f29554824c30c5e8945175d888647acd804ddd04af846c
+    # via frida-tools, rich
+pyparsing==3.1.1 \
+    --hash=sha256:32c7c0b711493c72ff18a981d24f28aaf9c1fb7ed5e9667c9e84e3db623bdbfb
+    # via packaging
+pyreadline3==3.4.1 \
+    --hash=sha256:b0efb6516fd4fb07b45949053826a62fa4cb353db5be2bbb4a7aa1fdd1e345fb
+    # via humanfriendly
+pywin32==306 \
+    --hash=sha256:84f4471dbca1887ea3803d8848a1616429ac94a4a8d05f4bc9c5dcfd42ca99c8
+    # via -r requirements-in.txt
+pyyaml==6.0 \
+    --hash=sha256:daf496c58a8c52083df09b80c860005194014c3698698d1a57cbcfa182142a3a
+    # via -r requirements-in.txt
+pyzmq==25.1.2 \
+    --hash=sha256:fa99973d2ed20417744fca0073390ad65ce225b546febb0580358e36aa90dba6
+    # via zerorpc
+requests==2.34.2 \
+    --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0
+    # via adbutils, onepush, ppocr-onnx, uiautomator2
+retry==0.9.2 \
+    --hash=sha256:ccddf89761fa2c726ab29391837d4327f819ea14d244c232a1d24c67a2f98606
+    # via adbutils, uiautomator2
+rich==13.3.5 \
+    --hash=sha256:69cdf53799e63f38b95b9bf9c875f8c90e78dd62b2f00c13a911c7a3b9fa4704
+    # via -r requirements-in.txt
+shapely==2.0.2 \
+    --hash=sha256:34eac2337cbd67650248761b140d2535855d21b969d76d76123317882d3a0c1a
+    # via ppocr-onnx
+six==1.16.0 \
+    --hash=sha256:8abb2f1d86890a2dfb989f9a77cfcfd3e47c2a354b01111771326f8aa26e0254
+    # via adbutils, anytree, uiautomator2
+sniffio==1.3.0 \
+    --hash=sha256:eecefdce1e5bbfb7ad2eeaabf7c1eeb404d7757c379bd1f7e5cce9d8bf425384
+    # via anyio
+starlette==1.7.0 \
+    --hash=sha256:67f8e99895493dd2911a03f11314af6ceebeae4e704bb9f43dfc6a9db151c93e
+    # via fastapi
+sympy==1.12 \
+    --hash=sha256:c3588cd4295d0c0f603d0f2ae780587e64e2efeedb3521e46b9bb1d08d184fa5
+    # via onnxruntime
+tqdm==4.65.0 \
+    --hash=sha256:c4f53a17fe37e132815abceec022631be8ffe1b9381c2e6e30aa70edc99e9671
+    # via -r requirements-in.txt
+typing-extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+    # via anyio, cffi, fastapi, frida, pydantic, pydantic-core, starlette, typing-inspection, uvicorn
+typing-inspection==0.4.2 \
+    --hash=sha256:4ed1cacbdc298c220f1bd249ed5287caa16f34d44ef4e9c3d0cbad5b521545e7
+    # via fastapi
+uiautomator2==2.16.17 \
+    --hash=sha256:4df2ac425a3db99a1cd3b84e7d02f4b7718b7b919ddf121fb3673ec82df210c3
+    # via -r requirements-in.txt
+uiautomator2cache==0.3.0.1 \
+    --hash=sha256:18e4184e1a5841bb25cfe4e8b2c2b6b014bcdb556d7ece213845389b802225b3
+    # via -r requirements-in.txt
+urllib3==2.8.0 \
+    --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3
+    # via requests
+uvicorn==0.38.0 \
+    --hash=sha256:48c0afd214ceb59340075b4a052ea1ee91c16fbc2a9b1469cca0e54566977b02
+    # via -r requirements-in.txt
+wcwidth==0.6.0 \
+    --hash=sha256:1a3a1e510b553315f8e146c54764f4fb6264ffad731b3d78088cdb1478ffbdad
+    # via prompt-toolkit
+websockets==13.1 \
+    --hash=sha256:a9a396a6ad26130cdae92ae10c36af09d9bfe6cafe69670fd3b6da9b07b4044f
+    # via -r requirements-in.txt, frida-tools
+whichcraft==0.6.1 \
+    --hash=sha256:deda9266fbb22b8c64fd3ee45c050d61139cd87419765f588e37c8d23e236dd9
+    # via adbutils, uiautomator2
+wrapt==1.15.0 \
+    --hash=sha256:64b1df0f83706b4ef4cfb4fb0e4c2669100fd7ecacfb59e091fad300d4e04640
+    # via -r requirements-in.txt, deprecated
+xmltodict==0.13.0 \
+    --hash=sha256:aa89e8fd76320154a40d19a0df04a4695fb9dc5ba977cbb68ab3e4eb225e7852
+    # via apkutils2
+zerorpc==0.6.3 \
+    --hash=sha256:0a91ab78db756aec25d5c7c326f8d0dcdf852144acba2cced2cfb2e736c51628
+    # via -r requirements-in.txt
+zope-event==5.0 \
+    --hash=sha256:2832e95014f4db26c47a13fdaef84cef2f4df37e66b59d8f1f4a8f319a632c26
+    # via gevent
+zope-interface==6.1 \
+    --hash=sha256:239a4a08525c080ff833560171d23b249f7f4d17fcbf9316ef4159f44997616f
+    # via gevent
 
 # The following packages are considered to be unsafe in a requirements file:
 # setuptools
