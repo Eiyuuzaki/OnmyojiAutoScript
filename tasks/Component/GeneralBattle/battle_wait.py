@@ -341,6 +341,15 @@ class PerTaskPreset:
     # 一次任务类型触发一次，想要再次触发把done设置False
     done: bool = False
 
+    @classmethod
+    def reset_preset_state(cls, owner: 'BattleWait') -> None:
+        if runtime.task_owner is not owner:
+            # runtime 还没绑定到本任务，per_task 会在首个钩子调用时整体重建，这里无需处理
+            return
+        for hook_name, ctx in runtime.pri_ctx.items():
+            if runtime.hook2event(hook_name) == 'preset':
+                ctx.per_task = cls()
+
 
 @dataclass
 class PerTaskGreen:
@@ -1100,6 +1109,10 @@ class BattleWait(BaseTask, GeneralBattleAssets):
         print('=' * 64)
         time.sleep(0.6)
 
+    def refresh_long_time(self) -> None:
+        self.device.stuck_record_add('BATTLE_STATUS_S')
+        self.device.click_record_clear()
+
     # ------------------------------------------------------------------------------------------------------------------
     # build in
     # ------------------------------------------------------------------------------------------------------------------
@@ -1107,8 +1120,7 @@ class BattleWait(BaseTask, GeneralBattleAssets):
         self.C_REWARD_1.name = 'C_REWARD'
         self.C_REWARD_2.name = 'C_REWARD'
         self.C_REWARD_3.name = 'C_REWARD'
-        self.device.stuck_record_add('BATTLE_STATUS_S')
-        self.device.click_record_clear()
+        self.refresh_long_time()
         logger.info('Start battle process')
         return HookSignal.DONE
 
@@ -1184,10 +1196,6 @@ class BattleWait(BaseTask, GeneralBattleAssets):
         while 1:
             self.screenshot()
 
-            # 发现御魂溢出，直接跳出，在interupt里面处理
-            if self.appear(self.I_OVER_GHOST):
-                return HookSignal.CONTINUE
-
             # 结算的时候御魂溢出提示，点击【知道了】
             if self.appear(self.I_OVER_GHOST):
                 self.click(self.I_OVER_GHOST)
@@ -1248,6 +1256,7 @@ class BattleWait(BaseTask, GeneralBattleAssets):
         if pri_options.lock_team or self.is_in_real_battle(False):
             logger.info('Prepare stage finish')
             state.done = True
+            self.refresh_long_time()
             return runtime.hook_enabled_update(
                 enable=('green', 'red', 'echo'),
                 disable=('prepare', 'preset'),
@@ -1478,6 +1487,7 @@ class BattleWait(BaseTask, GeneralBattleAssets):
             # 点击绿标
             self.device.click(x, y)
         state.done = True
+        self.refresh_long_time()
         return runtime.hook_enabled_update(
             enable=(),
             disable=('green',),
@@ -1565,7 +1575,7 @@ class BattleWait(BaseTask, GeneralBattleAssets):
         return HookSignal.CONTINUE
 
     @cached_property
-    def exclude_click_activity(self, areas: list[str] = None) -> RuleClickExclude:
+    def exclude_click_activity(self) -> RuleClickExclude:
         inputs = []
         for area in ['C_END_MESSAGE_RIGHT_TOP', 'C_END_ACTIVITY_REWARD']:
             click = getattr(self, area, None)
