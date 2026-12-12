@@ -7,10 +7,13 @@ import signal
 import time
 import asyncio
 import multiprocessing
+import threading
 from asyncio import QueueEmpty, CancelledError, sleep
+from contextlib import asynccontextmanager
 from enum import Enum
 
 from module.logger import logger
+from module.config.instance_guard import InstanceGuard
 from module.server.config_manager import ConfigManager
 from module.server.script_websocket import ScriptWSManager
 
@@ -39,70 +42,167 @@ class ScriptProcess(ScriptWSManager):
         super().__init__()
         if config_name not in ConfigManager.all_script_files():
             raise FileNotFoundError(f'{config_name}.json not found')
-        self.config_name = config_name  # config_name
+        self.config_name = config_name
         self.log_pipe_out, self.log_pipe_in = multiprocessing.Pipe(False)
         self.state_queue = multiprocessing.Queue()
         self.state: ScriptState = ScriptState.INACTIVE
         self._process = None
         self._watchdog_restarts: list[float] = []
-        # start/stop 互斥：看门狗、前端 ws、启动预热三路都可能并发调用，
-        # 而 start 内有 await 点（broadcast、收尾采集），交错执行会让两个
-        # 调用都通过 is_alive() 检查、各自 spawn 一个子进程（双进程互踩）。
-        # 用实例级锁把启停全程串行化。
-        self._lifecycle_lock = asyncio.Lock()
+        self._lifecycle_lock = threading.Lock()
+        self._tasks_lock = threading.Lock()
+        self._background_tasks: dict[str, asyncio.Task] = {}
+        self._disposing = False
+        self._disposed = False
+        self._stop_requested = False
 
-    async def start(self):
-        async with self._lifecycle_lock:
-            self.state = ScriptState.RUNNING
-            await self.broadcast_state({"state": _state_text(self.state)})
-            if self._process:
-                logger.warning(f'Script {self.config_name} is initialized')
-            if self._process and self._process.is_alive():
+    @asynccontextmanager
+    async def _lifecycle(self):
+        loop = asyncio.get_running_loop()
+        acquiring = loop.run_in_executor(None, self._lifecycle_lock.acquire)
+        try:
+            await asyncio.shield(acquiring)
+        except CancelledError:
+            # 执行器可能在线程取消后才取得锁，取得后立即归还。
+            def release_if_acquired(future):
+                if future.cancelled():
+                    return
+                try:
+                    acquired = future.result()
+                except Exception:
+                    return
+                if acquired:
+                    self._lifecycle_lock.release()
+            acquiring.add_done_callback(release_if_acquired)
+            raise
+        try:
+            yield
+        finally:
+            self._lifecycle_lock.release()
+
+    @staticmethod
+    async def _wait_for_cleanup(coroutine):
+        task = asyncio.ensure_future(coroutine)
+        try:
+            return await asyncio.shield(task)
+        except CancelledError:
+            await task
+            raise
+
+    async def start(self, from_watchdog: bool = False):
+        if from_watchdog and self._stop_requested:
+            return
+        if not from_watchdog:
+            self._stop_requested = False
+        if self._disposing or self._disposed:
+            raise RuntimeError(f'Script {self.config_name} is disposed')
+        async with self._lifecycle():
+            if from_watchdog and self._stop_requested:
+                return
+            if self._disposing or self._disposed:
+                raise RuntimeError(f'Script {self.config_name} is disposed')
+            process = self._process
+            if process is not None and process.is_alive():
                 logger.warning(f'Script {self.config_name} is already running and first stop it')
-                # 必须 await：stop() 是协程，裸调用只会创建一个永不执行的
-                # 协程对象，旧进程不会被 terminate，新旧两个脚本并存互踩
-                # （抢 minitouch、同点一个游戏 → GameTooManyClickError 刷屏）。
-                # 重启场景不做收尾采集：新进程 on_task_start 会采一次基线。
-                await self._stop_unlocked(collect_final=False)
-            self._process = multiprocessing.Process(target=func,
-                                                    args=(self.config_name, self.state_queue, self.log_pipe_in,),
-                                                    name=self.config_name,
-                                                    daemon=True
-                                                    )
-            self._process.start()
-            # 资源采集：脚本启动时抓一次基线
-            self._notify_resource("on_task_start")
+                await self._wait_for_cleanup(self._stop_process(collect_final=False))
+            elif process is not None:
+                self._process = None
+                self._close_process(process)
+
+            process = multiprocessing.Process(
+                target=func,
+                args=(self.config_name, self.state_queue, self.log_pipe_in,),
+                name=self.config_name,
+                daemon=True,
+            )
+            try:
+                process.start()
+            except Exception:
+                self._process = None
+                self.state = ScriptState.INACTIVE
+                self._close_process(process)
+                await self.broadcast_state({'state': _state_text(self.state)})
+                raise
+
+            self._process = process
+            self.state = ScriptState.RUNNING
+            self._notify_resource('on_task_start')
+            await self.broadcast_state({'state': _state_text(self.state)})
 
     async def stop(self, collect_final: bool = True):
-        async with self._lifecycle_lock:
-            await self._stop_unlocked(collect_final=collect_final)
+        self._stop_requested = True
+        await self._wait_for_cleanup(self._stop_and_detach_tasks(collect_final))
 
-    async def _stop_unlocked(self, collect_final: bool = True):
-        """停止子进程；调用方必须已持有 _lifecycle_lock。"""
-        self.state = ScriptState.INACTIVE
-        await self.broadcast_state({"state": _state_text(self.state)})
-        # 资源采集：脚本结束前记录收尾数值。
-        #
-        # **必须等它采完再杀进程**：采集要 attach 游戏（0.5~1.3s），
-        # 而 terminate 会立刻结束子进程、模拟器也可能被关。这里把收尾
-        # 采集丢到线程里跑并等它返回，超时上限 5s，不影响正常停止速度。
-        # collect_final=False 用于"停了马上重启"的场景，跳过收尾采集。
-        if collect_final:
-            await self._collect_final_async()
-        if self._process is None:
-            logger.warning(f'Script {self.config_name} process is removed')
+    async def _stop_and_detach_tasks(self, collect_final: bool):
+        async with self._lifecycle():
+            await self._stop_process(collect_final=collect_final)
+        await self.stop_background_tasks()
+
+    async def _stop_process(self, collect_final: bool = True):
+        """调用方必须已持有生命周期锁。"""
+        try:
+            if collect_final:
+                await self._collect_final_async()
+            process = self._process
+            if process is not None:
+                if process.is_alive():
+                    process.terminate()
+                    await asyncio.to_thread(process.join, timeout=0.7)
+                if process.is_alive():
+                    logger.error(f'Script {self.config_name} subprocess terminate failed')
+                    process.kill()
+                    await asyncio.to_thread(process.join, timeout=2)
+                if process.is_alive():
+                    raise RuntimeError(f'Script {self.config_name} subprocess kill failed')
+                self._process = None
+                self._close_process(process)
+        finally:
+            process = self._process
+            if process is not None and not process.is_alive():
+                self._process = None
+                self._close_process(process)
+            if self._process is None:
+                try:
+                    await asyncio.to_thread(self._remove_from_instance_queue)
+                finally:
+                    self.state = ScriptState.INACTIVE
+                    await self.broadcast_state({'state': _state_text(self.state)})
+            else:
+                self.state = ScriptState.WARNING
+                await self.broadcast_state({'state': _state_text(self.state)})
+
+    def _close_process(self, process) -> None:
+        try:
+            process.close()
+        except Exception as e:
+            logger.warning(f'Script {self.config_name} process handle close failed: {e}')
+
+    def _remove_from_instance_queue(self) -> None:
+        InstanceGuard(self.config_name).remove_from_queue()
+
+    async def dispose(self) -> None:
+        if self._disposed:
             return
-        if not self._process.is_alive():
-            logger.warning(f'Script {self.config_name} is not running')
-            return
-        self._process.terminate()
-        self._process.join(timeout=0.7)
-        if self._process.is_alive():
-            logger.error(f'Script {self.config_name} subprocess terminate failed')
-            self._process.kill()
-            # kill 后补一次 join，避免 SIGKILL 后进程残留成僵尸
-            self._process.join(timeout=2)
-        self._process = None
+        self._disposing = True
+        self._stop_requested = True
+        try:
+            await self._wait_for_cleanup(self._dispose())
+        except Exception:
+            self._disposing = False
+            raise
+
+    async def _dispose(self) -> None:
+        await self.stop_background_tasks()
+        async with self._lifecycle():
+            await self._stop_process(collect_final=True)
+            self._close_ipc()
+            self._disposed = True
+
+    def _close_ipc(self) -> None:
+        for resource in (self.state_queue, self.log_pipe_in, self.log_pipe_out):
+            try:
+                resource.close()
+            except Exception as e:
+                logger.warning(f'Script {self.config_name} IPC close failed: {e}')
 
     async def _collect_final_async(self) -> None:
         """在杀进程前把收尾采样做完，最多等 5 秒。"""
@@ -147,6 +247,57 @@ class ScriptProcess(ScriptWSManager):
         except Exception as e:
             logger.warning(f'[Resource] 通知采集器失败: {e}')
 
+    def ensure_background_tasks(self) -> None:
+        if self._disposing or self._disposed:
+            return
+        with self._tasks_lock:
+            definitions = (
+                ('state', self.coroutine_broadcast_state),
+                ('log', self.coroutine_broadcast_log),
+                ('watchdog', self.coroutine_watchdog),
+            )
+            for name, factory in definitions:
+                task = self._background_tasks.get(name)
+                if task is None or task.done():
+                    self._background_tasks[name] = asyncio.create_task(
+                        factory(), name=f'{name}:{self.config_name}')
+
+    async def stop_background_tasks(self) -> None:
+        with self._tasks_lock:
+            tasks = list(self._background_tasks.values())
+            self._background_tasks.clear()
+        current = asyncio.current_task()
+        await asyncio.gather(*(
+            self._cancel_background_task(task)
+            for task in tasks if task is not current
+        ))
+
+    @staticmethod
+    async def _cancel_background_task(task: asyncio.Task) -> None:
+        if task.done():
+            return
+        task_loop = task.get_loop()
+        running_loop = asyncio.get_running_loop()
+        if task_loop is running_loop:
+            task.cancel()
+        else:
+            task_loop.call_soon_threadsafe(task.cancel)
+        if task_loop is running_loop:
+            try:
+                await task
+            except CancelledError:
+                pass
+            return
+
+        async def wait() -> None:
+            try:
+                await task
+            except CancelledError:
+                pass
+
+        waiter = asyncio.run_coroutine_threadsafe(wait(), task_loop)
+        await asyncio.wrap_future(waiter)
+
     async def coroutine_watchdog(self):
         """脚本子进程看门狗。
 
@@ -184,7 +335,7 @@ class ScriptProcess(ScriptWSManager):
 
                 logger.warning(f'[{self.config_name}] Script process died, restarting automatically')
                 self._watchdog_restarts.append(now)
-                await self.start()
+                await self.start(from_watchdog=True)
             except CancelledError:
                 raise
             except Exception as e:

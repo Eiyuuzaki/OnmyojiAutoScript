@@ -1,21 +1,70 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-import json
-from fastapi import APIRouter, Body
-from pathlib import Path
+import asyncio
+from fastapi import APIRouter, Body, HTTPException
 
-from module.config.utils import write_file
 from module.logger import logger
-from module.ocr.rpc import shutdown_ocr_server
-from module.server.main_manager import MainManager
-from module.server.updater import Updater
+from module.server.main_manager import mm
+from module.server.updater import Updater, UpdateCommandError, UpdateTimeoutError
 from module.server.i18n import I18n
 
 home_app = APIRouter(
     prefix="/home",
     tags=["home"],
 )
+
+
+class UpdateCoordinator:
+    def __init__(self) -> None:
+        self._task: asyncio.Task | None = None
+        self._operation: str | None = None
+        self._closed = False
+
+    async def run(self) -> bool:
+        return await self._run_shared('pull', self._run_update)
+
+    async def info(self) -> dict:
+        return await self._run_shared('info', self._run_info)
+
+    async def _run_shared(self, operation: str, factory):
+        while True:
+            if self._closed:
+                raise RuntimeError('Update service is shutting down')
+            task = self._task
+            if task is None or task.done():
+                task = asyncio.create_task(factory())
+                self._task = task
+                self._operation = operation
+                return await asyncio.shield(task)
+            if self._operation == operation:
+                return await asyncio.shield(task)
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                pass
+
+    @staticmethod
+    async def _run_update() -> bool:
+        return await Updater().execute_pull_async()
+
+    @staticmethod
+    async def _run_info() -> dict:
+        return await Updater().get_update_info_async()
+
+    async def close(self) -> None:
+        self._closed = True
+        task = self._task
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+update_coordinator = UpdateCoordinator()
 
 
 @home_app.get('/test')
@@ -30,53 +79,49 @@ async def home_menu():
 
 
 @home_app.post('/notify_test')
-async def notify_test(setting: str, title: str, content: str):
+def notify_test(setting: str, title: str, content: str) -> bool:
     from module.notify.notify import Notifier
-    try:
-        notifier = Notifier(setting, True)
-        if notifier.push(title=title, content=content):
-            del notifier
-            return True
-        else:
-            del notifier
-            return False
-    except Exception as e:
-        logger.exception(e)
-        return str(e)
+    return Notifier(setting, True).push(title=title, content=content)
 
 
-@home_app.get('/kill_server')
+@home_app.post('/kill_server')
 async def kill_server():
-    shutdown_ocr_server()
-    MainManager.signal_kill_server = True
+    try:
+        mm.request_shutdown()
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
     return 'success'
 
 
 @home_app.get('/update_info')
 async def update_info():
     try:
-        updater = Updater()
-        result = {'is_update': updater.check_update(),
-                  'branch': updater.current_branch(),
-                  'current_commit': updater.current_commit(),
-                  'latest_commit': updater.latest_commit(),
-                  'commit': updater.get_commit(n=15),
-                  }
-        return result
+        return await update_coordinator.info()
+    except UpdateTimeoutError as e:
+        raise HTTPException(status_code=504, detail=f'更新查询超时，子进程已终止: {e}') from e
+    except UpdateCommandError as e:
+        raise HTTPException(status_code=502, detail=f'Git 查询失败: {e}') from e
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
-        logger.error(e)
-        return None
+        logger.exception(f'Update query failed: {e}')
+        raise HTTPException(status_code=500, detail=f'更新查询失败: {e}') from e
 
 
-@home_app.get('/execute_update')
+@home_app.post('/execute_update')
 async def execute_update():
-    # 下拉仓库 -> 关闭所有脚本进程 -> 最后重启oasx
     try:
-        updater = Updater()
-        updater.execute_pull()
+        success = await update_coordinator.run()
+    except UpdateTimeoutError as e:
+        raise HTTPException(status_code=504, detail=f'更新超时，子进程已终止: {e}') from e
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
-        logger.error(e)
-    return '手动更新将会立即结束运行中的脚本服务, 最后你还需重启oasx'
+        logger.exception(f'Update failed: {e}')
+        raise HTTPException(status_code=500, detail=f'更新执行失败: {e}') from e
+    if not success:
+        raise HTTPException(status_code=502, detail='Git pull 连续三次失败')
+    return '手动更新已完成, 最后你还需重启oasx'
 
 
 @home_app.put('/chinese_translate')
