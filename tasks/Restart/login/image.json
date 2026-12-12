@@ -45,13 +45,13 @@
     "description": "description"
   },
   {
-    "itemName": "login_8",
-    "imageName": "login_login_8.png",
-    "roiFront": "178,572,53,60",
+    "itemName": "login_16",
+    "imageName": "login_login_16.png",
+    "roiFront": "8,558,64,80",
     "roiBack": "1,547,241,105",
     "method": "Template matching",
     "threshold": 0.8,
-    "description": "用于判断是否出现登录选区的"
+    "description": "Login server selection screen with the 16+ age rating icon"
   },
   {
     "itemName": "login_specific_serve",
@@ -142,5 +142,23 @@
     "method": "Template matching",
     "threshold": 0.8,
     "description": "庭院卷轴收起状态标志(移植自mine)"
+  },
+  {
+    "itemName": "update_later",
+    "imageName": "login_update_later.png",
+    "roiFront": "449,429,166,56",
+    "roiBack": "419,414,227,86",
+    "method": "Template matching",
+    "threshold": 0.8,
+    "description": "暂不更新"
+  },
+  {
+    "itemName": "update_background",
+    "imageName": "login_update_background.png",
+    "roiFront": "671,430,166,56",
+    "roiBack": "643,415,227,86",
+    "method": "Template matching",
+    "threshold": 0.8,
+    "description": "后台更新"
   }
 ]

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from tasks.ActivityShikigami.assets import ActivityShikigamiAssets
 from tasks.Component.GeneralInvite.assets import GeneralInviteAssets
-from tasks.Component.SwitchAccount.assets import SwitchAccountAssets
 from tasks.Exploration.assets import ExplorationAssets
 from tasks.GameUi.action import conditional_action, sequence
 from tasks.Pets.assets import PetsAssets
@@ -60,7 +59,7 @@ def handle_login_page(task) -> bool:
 
 
 # 登录页。
-page_login = Page(SwitchAccountAssets.I_CHECK_LOGIN_FORM, category="global")
+page_login = Page(RestartAssets.I_LOGIN_16, category="global")
 page_login.add_enter_success_hooks(handle_login_page)
 
 # 庭院主页。主界面可左右滑动，天空模板（I_CHECK_MAIN）会被滑过来的

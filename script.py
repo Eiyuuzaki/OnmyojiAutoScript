@@ -191,23 +191,25 @@ class Script:
 
 
         path = f'{task}.{group}.{argument}'
-        task_object = getattr(self.config.model, task, None)
-        group_object = getattr(task_object, group, None)
-        argument_object = getattr(group_object, argument, None)
-
-        if argument_object is None:
-            logger.error(f'Set arg {task}.{group}.{argument}.{value} failed')
-            return False
-
-        try:
-            setattr(group_object, argument, value)
+        with self.config.transaction():
+            self.config.reload()
+            task_object = getattr(self.config.model, task, None)
+            group_object = getattr(task_object, group, None)
             argument_object = getattr(group_object, argument, None)
-            logger.info(f'Set arg {task}.{group}.{argument}.{argument_object}')
-            self.config.save()  # 我是没有想到什么方法可以使得属性改变自动保存的
-            return True
-        except ValidationError as e:
-            logger.error(e)
-            return False
+
+            if argument_object is None:
+                logger.error(f'Set arg {task}.{group}.{argument}.{value} failed')
+                return False
+
+            try:
+                setattr(group_object, argument, value)
+                argument_object = getattr(group_object, argument, None)
+                logger.info(f'Set arg {task}.{group}.{argument}.{argument_object}')
+                self.config.save()
+                return True
+            except ValidationError as e:
+                logger.error(e)
+                return False
 
     @zerorpc.stream
     def gui_mirror_image(self):
@@ -316,6 +318,13 @@ class Script:
             #         exit(0)
 
             time.sleep(5)
+
+            # task_call 自身写配置不改变 mtime，需要主动刷新调度器。
+            self.config.update_scheduler()
+            pending = min((task.next_run for task in self.config.pending_task), default=None)
+            if pending is not None and pending <= datetime.now():
+                logger.info('Task due while waiting: break wait_until')
+                return False
 
             if self.config.should_reload():
                 return False
