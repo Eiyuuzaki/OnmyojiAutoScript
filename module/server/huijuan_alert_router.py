@@ -65,8 +65,8 @@ def _alert_state() -> dict:
 
 
 def _save_alert_state(alert: dict) -> None:
-    state = _read_state()
     with _lock:
+        state = _read_state()
         state['huijuan_alert'] = alert
         _write_state(state)
 
@@ -202,23 +202,47 @@ def _check_once() -> None:
 
 def _loop() -> None:
     logger.info('[huijuan-alert] 后台轮询线程启动')
-    while True:
+    while not _stop_event.is_set():
         try:
             _check_once()
         except Exception as exc:
             logger.warning(f'[huijuan-alert] 循环异常: {exc}'[:160])
-        time.sleep(TICK_SECONDS)
+        _stop_event.wait(TICK_SECONDS)
 
 
-_started = False
+_stop_event = threading.Event()
 _start_lock = threading.Lock()
+_thread: threading.Thread | None = None
 
 
 def ensure_huijuan_alert_loop() -> None:
-    global _started
+    global _thread
     with _start_lock:
-        if _started:
+        if _thread is not None and _thread.is_alive():
             return
-        _started = True
-    threading.Thread(target=_loop, daemon=True,
-                     name='huijuan-alert').start()
+        _stop_event.clear()
+        thread = threading.Thread(target=_loop, daemon=True,
+                                  name='huijuan-alert')
+        _thread = thread
+        try:
+            thread.start()
+        except Exception:
+            _thread = None
+            _stop_event.set()
+            raise
+
+
+def stop_huijuan_alert_loop(timeout: float = 5) -> bool:
+    global _thread
+    with _start_lock:
+        thread = _thread
+        _stop_event.set()
+        if thread is None:
+            return True
+        if thread is threading.current_thread():
+            return False
+        thread.join(timeout)
+        if thread.is_alive():
+            return False
+        _thread = None
+        return True

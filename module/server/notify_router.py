@@ -19,10 +19,11 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
+from module.config.atomicwrites import atomic_write
 from module.logger import logger
-from module.notify.notify import Notifier
+from module.notify.notify import Notifier, SUPPORTED_PROVIDERS, custom_notifications_enabled
 
 notify_app = APIRouter()
 
@@ -40,8 +41,8 @@ def _read_state() -> dict:
 
 def _write_state(data: dict) -> None:
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    STATE_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2),
-                          encoding='utf-8')
+    with atomic_write(STATE_PATH, overwrite=True, encoding='utf-8') as stream:
+        json.dump(data, stream, ensure_ascii=False, indent=2)
 
 
 def _config_wrapper(script_name: str):
@@ -74,7 +75,7 @@ def read_config(script: str = 'oas1') -> dict:
 class NotifyConfigBody(BaseModel):
     notify_enable: bool = False
     provider: str = 'null'
-    params: dict[str, Any] = {}
+    params: dict[str, Any] | None = None
     cycle_hours: int = 6
     manual_card_type: str | None = None
 
@@ -83,26 +84,32 @@ class NotifyConfigBody(BaseModel):
 def write_config(script: str = 'oas1', body: NotifyConfigBody = None) -> dict:
     if body is None:
         return {'success': False, 'error': '缺少请求体'}
+    params = body.params or {}
+    if 'provider' in params:
+        raise HTTPException(400, '通知参数不能指定渠道')
     if body.provider in ('', 'null'):
         config_yaml = 'provider: null'
     else:
+        if body.provider not in SUPPORTED_PROVIDERS:
+            raise HTTPException(400, '不支持的通知渠道')
+        if body.notify_enable and body.provider == 'custom' and not custom_notifications_enabled():
+            raise HTTPException(403, '后端未开启自定义通知')
         cfg = {'provider': body.provider}
-        cfg.update({k: v for k, v in (body.params or {}).items() if v not in (None, '')})
+        cfg.update({k: v for k, v in params.items() if v not in (None, '')})
         config_yaml = yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False)
-    try:
-        yaml.safe_load_all(config_yaml).__next__()
-    except Exception as exc:
-        return {'success': False, 'error': f'YAML 无效：{exc}'[:160]}
     wrapper = _config_wrapper(script)
-    error = wrapper.model.script.error
-    error.notify_enable = body.notify_enable
-    error.notify_config = config_yaml
-    wrapper.save()
-    state = _read_state()
-    state['cycle_hours'] = body.cycle_hours
-    if body.manual_card_type is not None:
-        state['manual_card_type'] = body.manual_card_type
-    _write_state(state)
+    with wrapper.transaction():
+        wrapper.reload()
+        error = wrapper.model.script.error
+        error.notify_enable = body.notify_enable
+        error.notify_config = config_yaml
+        wrapper.save()
+    with _lock:
+        state = _read_state()
+        state['cycle_hours'] = body.cycle_hours
+        if body.manual_card_type is not None:
+            state['manual_card_type'] = body.manual_card_type
+        _write_state(state)
     logger.info(f'[notify] 配置已更新 enable={body.notify_enable} '
                 f'provider={body.provider}')
     return {'success': True}
@@ -132,10 +139,10 @@ def list_providers() -> dict:
 def test_notify() -> dict:
     notifier = _notifier_of('oas1')
     if not notifier.enable:
-        return {'success': True, 'result': '通知未启用（notify_enable=false）'}
+        return {'success': False, 'result': '通知未启用（notify_enable=false）'}
     ok = notifier.push(title='【OASX】通知测试',
                        content='如果你看到这条消息，说明通知渠道配置成功。')
-    return {'success': True, 'result': '已发送' if ok else '发送失败，详见后端日志'}
+    return {'success': bool(ok), 'result': '已发送' if ok else '发送失败，详见后端日志'}
 
 
 _FOSTER_SCRIPT = """
@@ -303,35 +310,62 @@ def _foster_check_once() -> None:
             content=f'调度器 {cfg_script} 的结界卡（{card_type or "结界卡"}）已到 '
                     f'{datetime.fromtimestamp(harvest):%H:%M}，快去收取！')
         logger.info(f'[notify] 寄养成熟推送 {cfg_script}: {ok}')
-        state['notified'] = key
-        state['notified_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        if not ok:
+            return
         with _lock:
+            state = _read_state()
+            state['notified'] = key
+            state['notified_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             _write_state(state)
     except Exception as exc:
         logger.warning(f'[notify] 寄养检查失败: {exc}'[:160])
 
 
 def _foster_loop() -> None:
-    while True:
+    while not _stop_event.is_set():
         try:
             _foster_check_once()
         except Exception as exc:
             logger.warning(f'[notify] 循环异常: {exc}'[:160])
-        time.sleep(60)
+        _stop_event.wait(60)
 
 
-_started = False
+_stop_event = threading.Event()
 _start_lock = threading.Lock()
+_thread: threading.Thread | None = None
 
 
 def ensure_foster_loop() -> None:
-    global _started
+    global _thread
     with _start_lock:
-        if _started:
+        if _thread is not None and _thread.is_alive():
             return
-        _started = True
-    threading.Thread(target=_foster_loop, daemon=True,
-                     name='foster-notify').start()
+        _stop_event.clear()
+        thread = threading.Thread(target=_foster_loop, daemon=True,
+                                  name='foster-notify')
+        _thread = thread
+        try:
+            thread.start()
+        except Exception:
+            _thread = None
+            _stop_event.set()
+            raise
+
+
+def stop_foster_loop(timeout: float = 5) -> bool:
+    global _thread
+    with _start_lock:
+        thread = _thread
+        _stop_event.set()
+        if thread is None:
+            return True
+        if thread is threading.current_thread():
+            return False
+        thread.join(timeout)
+        if thread.is_alive():
+            return False
+        _thread = None
+        return True
 
 
 @notify_app.api_route('/notify/foster/refresh', methods=['GET', 'POST'])
