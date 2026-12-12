@@ -7,8 +7,9 @@ from typing import Callable
 from module.atom.click import RuleClick
 
 from module.logger import logger
-from module.exception import TaskEnd
+from module.exception import TaskEnd, ScriptError
 from module.base.timer import Timer
+from module.base.retry import retry
 
 import tasks.GameUi.page as pages
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
@@ -229,7 +230,16 @@ class ScriptTask(GameUi, GeneralBattle, HeroTestAssets, SwitchSoul):
         return True
 
     def check_art_war_card(self) -> bool:
-        """兵藏秘境/梦虚秘境 看看门票是否足够"""
+        """门票单帧 OCR 可能误读，最多尝试三次。"""
+        try:
+            return self._check_art_war_card_once()
+        except ScriptError:
+            logger.warning("Art war card is not enough")
+            return False
+
+    @retry(exceptions=ScriptError, tries=3, delay=1, logger=None)
+    def _check_art_war_card_once(self) -> bool:
+        """单次截图识别门票，没识别到票数则抛异常交给 retry 重试"""
         self.screenshot()
         cu = self.O_ART_WAR_CARD.ocr(image=self.device.image)
         if cu[0] >= 1:
@@ -239,8 +249,8 @@ class ScriptTask(GameUi, GeneralBattle, HeroTestAssets, SwitchSoul):
         if cu >= 1:
             logger.info("Art war card is not enough, but plus card is enough")
             return True
-        logger.warning("Art war card is not enough")
-        return False
+        logger.warning("Art war card is not enough or ocr failed")
+        raise ScriptError('Art war card is not enough')
 
     def check_level_max(self):
         """检查御灵等级是否已经满级"""

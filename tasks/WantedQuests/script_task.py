@@ -94,7 +94,7 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
             cu, re, total, area = self.find_wq(self.device.image)
             logger.info(f"find_wq result: current {cu} remain {re} total {total} area {area}")
             if re == -2:
-                logger.info("only completed wanted quests remained")
+                logger.info("no actionable wanted quests remained")
                 break
             if re == -1:
                 error_count += 1
@@ -663,11 +663,14 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
         reg_fengyin = re.compile(r'.*[封|野]印.*')
         # 由于斜杠'/'经常被误识别为'7',且悬赏封印悬赏怪物总数没有与‘7’相关的数字
         reg_progress = re.compile(r'^(\d+)([7/])(\d+)$')
+        reg_mystery_monster = re.compile(r'^[?？]+$')
         # 没有检测到斜杠，符合格式：前N位与后N位相同,表示已完成
         reg_XX = re.compile(r'^(\d+)\1$')
         # 过滤掉协或者未知悬赏等其他无用字符
         reg_other = re.compile(r'[?？协边]')
         completed_only = False
+        mystery_monster_remained = False
+        fallback_area = None
         for index, res in enumerate(res_list):
             if reg_fengyin.match(res.ocr_text):
                 continue
@@ -676,6 +679,10 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
             if reg_other.search(res.ocr_text):
                 continue
             if (match := reg_progress.match(res.ocr_text)):
+                if index > 0 and reg_mystery_monster.fullmatch(res_list[index - 1].ocr_text.strip()):
+                    logger.info('Skip wanted quest for mystery monster')
+                    mystery_monster_remained = True
+                    continue
                 spliter_index = match.start(2)
                 xywh = calc_xywh(res.box)
                 self.O_WQ_TEXT_ALL.area = xywh
@@ -699,8 +706,14 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
             # 什么都没匹配上，判断上一个识别结果如果为悬赏封印，那么认为该识别结果错误，尝试执行一次
             last_index = (index - 1) if index > 0 else 0
             if reg_fengyin.match(res_list[last_index].ocr_text):
-                return 0, 1, 3, calc_xywh(res_list[last_index].box)
+                if fallback_area is None:
+                    fallback_area = calc_xywh(res_list[last_index].box)
 
+        if mystery_monster_remained:
+            logger.info('No actionable wanted quests remain; skip mystery monster')
+            return -2, -2, -2, [0, 0, 0, 0]
+        if fallback_area is not None:
+            return 0, 1, 3, fallback_area
         if completed_only:
             return -2, -2, -2, [0, 0, 0, 0]
         return -1, -1, -1, [0, 0, 0, 0]

@@ -7,7 +7,6 @@ from datetime import time, datetime, timedelta
 
 from exceptiongroup import catch
 from tasks.DailyTrifles.page import page_store_gift_room
-from winerror import NOERROR
 
 from tasks.GameUi.game_ui import GameUi
 from tasks.GameUi.page import page_main, page_summon, page_guild, page_mall, page_friends
@@ -222,8 +221,12 @@ class ScriptTask(GameUi, Summon, DailyTriflesAssets):
     def run_store_sign(self):
 
         self.goto_page(page_store_gift_room)
-        self.screenshot()
-        self.appear_then_click(self.I_GIFT_RECOMMEND, interval=1)
+
+        for _ in range(4):
+            self.screenshot()
+            if self.appear(self.I_GIFT_SIGN):
+                break
+            self.appear_then_click(self.I_GIFT_RECOMMEND, interval=1)
         logger.info('Enter store sign')
         sleep(1)  # 等个动画
         self.screenshot()
