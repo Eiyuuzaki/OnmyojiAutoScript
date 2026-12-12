@@ -30,6 +30,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from module.base.path_safety import safe_config_file_path
+from module.config.utils import shared_file_lock, write_file
 from module.logger import logger
 from module.server.api_logger import ApiLoggingRoute
 from module.server.adb_util import adb_try_connect as _adb_try_connect
@@ -268,7 +270,7 @@ async def list_instances():
 
 
 def _read_config_device(config_name: str) -> dict[str, Any]:
-    path = CONFIG_ROOT / f"{config_name}.json"
+    path = safe_config_file_path(config_name, root=CONFIG_ROOT, allow_template=False)
     if not path.exists():
         raise HTTPException(status_code=404, detail=f"配置不存在: {config_name}")
     try:
@@ -300,34 +302,27 @@ async def switch_device(payload: SwitchDeviceRequest):
     只改配置文件，**不重启正在运行的脚本**——避免选错实例时中断当前任务。
     脚本下次启动时生效。
     """
-    path = CONFIG_ROOT / f"{payload.config_name}.json"
-    if not path.exists():
-        raise HTTPException(status_code=404, detail=f"配置不存在: {payload.config_name}")
+    path = safe_config_file_path(payload.config_name, root=CONFIG_ROOT, allow_template=False)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="配置不存在")
 
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"读取配置失败: {exc}")
-
-    device = data.setdefault("script", {}).setdefault("device", {})
-    old_serial = device.get("serial", "")
-    device["serial"] = payload.serial
-
-    # 同步 emulatorinfo_name（若能在实例列表里匹配到）
     adb_online = _adb_devices()
-    for inst in _enumerate_mumu(adb_online):
-        if inst.serial == payload.serial:
-            device["emulatorinfo_name"] = inst.instance_name
-            device["emulatorinfo_type"] = "MuMuPlayer12"
-            break
-
-    try:
-        path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"写入配置失败: {exc}")
+    instances = _enumerate_mumu(adb_online)
+    with shared_file_lock(path):
+        path = safe_config_file_path(payload.config_name, root=CONFIG_ROOT, allow_template=False)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            device = data.setdefault("script", {}).setdefault("device", {})
+            old_serial = device.get("serial", "")
+            device["serial"] = payload.serial
+            for inst in instances:
+                if inst.serial == payload.serial:
+                    device["emulatorinfo_name"] = inst.instance_name
+                    device["emulatorinfo_type"] = "MuMuPlayer12"
+                    break
+            write_file(path, data)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=500, detail="更新设备配置失败") from exc
 
     logger.info(
         f"[Device] {payload.config_name}: serial {old_serial!r} → {payload.serial!r}"

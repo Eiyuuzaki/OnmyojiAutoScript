@@ -18,6 +18,11 @@
 import json
 import re
 from pathlib import Path
+from urllib.parse import quote
+
+from module.base.path_safety import PathSafetyError, config_files, safe_config_file_path, validate_component
+from module.config.atomicwrites import atomic_write
+from module.config.utils import shared_file_lock
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
@@ -59,15 +64,14 @@ def _config_dir() -> Path:
 
 
 def _normalize_name(raw: str) -> str:
-    name = (raw or "").strip()
-    if name.lower().endswith(".json"):
-        name = name[:-5]
-    return name
+    if not isinstance(raw, str):
+        raise HTTPException(status_code=400, detail="配置名必须是字符串")
+    return raw[:-5] if raw.lower().endswith(".json") else raw
 
 
 def _validate_name(name: str) -> str:
     """校验并返回规范名；非法时抛 400。"""
-    if not _NAME_RE.match(name):
+    if not _NAME_RE.fullmatch(name):
         raise HTTPException(
             status_code=400,
             detail="名称需为 1–64 位中文、字母、数字、下划线或短横线。",
@@ -75,25 +79,33 @@ def _validate_name(name: str) -> str:
     lower = name.lower()
     if lower in _RESERVED_NAMES or _RESERVED_DEVICE.match(lower):
         raise HTTPException(status_code=400, detail="该名称不可用于配置。")
+    _transfer_path(name)
     return name
 
 
+def _transfer_path(name: str) -> Path:
+    try:
+        return safe_config_file_path(name, root=_config_dir(), allow_template=False)
+    except PathSafetyError as exc:
+        raise HTTPException(status_code=400, detail="该名称不可用于配置。") from exc
+
+
 def _existing_names() -> set[str]:
-    return {p.stem.lower() for p in _config_dir().glob("*.json")}
+    return {p.stem.lower() for p in config_files(_config_dir())}
 
 
-def _atomic_write_json(path: Path, data: dict) -> None:
-    """先写临时文件再替换，避免写一半崩掉留下坏档。"""
+def _atomic_write_json(name: str, data: dict, *, overwrite: bool) -> None:
+    path = _transfer_path(name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-        f.flush()
-    tmp.replace(path)
+    try:
+        with atomic_write(path, overwrite=overwrite, encoding="utf-8", newline="\n") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail="配置已存在") from exc
 
 
 def _read_config(name: str) -> dict:
-    path = _config_dir() / f"{name}.json"
+    path = _transfer_path(name)
     if not path.exists():
         raise HTTPException(status_code=404, detail=f"配置 {name} 不存在")
     try:
@@ -129,7 +141,7 @@ def _task_key(config_name: str, task_name: str) -> str:
     这里只做基础校验，真实存在性交给调用方判断。
     """
     from module.config.utils import convert_to_underscore
-    return convert_to_underscore(task_name)
+    return convert_to_underscore(validate_component(task_name, field='任务名'))
 
 
 # ------------------------------------------------------------------ 能力探测
@@ -147,6 +159,13 @@ async def transfer_capabilities():
         "task_import": True,
         "max_bytes": MAX_IMPORT_BYTES,
     }
+
+
+def _attachment(filename: str) -> str:
+    name = validate_component(filename, field='附件名')
+    if name.isascii():
+        return f'attachment; filename="{name}"'
+    return "attachment; filename*=UTF-8''" + quote(name, safe='')
 
 
 # ------------------------------------------------------------------ 导出
@@ -180,7 +199,7 @@ async def config_export(
     return Response(
         content=body,
         media_type="application/json; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": _attachment(filename)},
     )
 
 
@@ -222,7 +241,7 @@ async def task_export(
     return Response(
         content=body,
         media_type="application/json; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": _attachment(filename)},
     )
 
 
@@ -244,7 +263,10 @@ def _extract_config(document: dict) -> dict:
 async def config_import(request: Request):
     """导入一份配置为新配置（只新建，不覆盖）。"""
     document = await _read_document(request)
-    raw_name = document["name"] or (document["payload"].get("_transfer") or {}).get("source", "")
+    metadata = document["payload"].get("_transfer") or {}
+    if not isinstance(metadata, dict):
+        raise HTTPException(status_code=400, detail="导入信息格式无效")
+    raw_name = document["name"] or metadata.get("source", "")
     name = _validate_name(_normalize_name(raw_name))
 
     if name.lower() in _existing_names():
@@ -258,7 +280,7 @@ async def config_import(request: Request):
         raise HTTPException(status_code=400, detail="配置内容为空或不是 JSON 对象")
 
     warnings = _sanitize_config(config, name)
-    _atomic_write_json(_config_dir() / f"{name}.json", config)
+    _atomic_write_json(name, config, overwrite=False)
 
     # 让主管理器把新配置纳入管理（否则 /script_menu 之类看不到它）
     try:
@@ -293,10 +315,11 @@ async def task_import(request: Request):
     if not isinstance(task_data, dict) or not task_data:
         raise HTTPException(status_code=400, detail="任务参数为空或不是 JSON 对象")
 
-    config = _read_config(config_name)
-    existed = key in config
-    config[key] = task_data
-    _atomic_write_json(_config_dir() / f"{config_name}.json", config)
+    with shared_file_lock(_transfer_path(config_name)):
+        config = _read_config(config_name)
+        existed = key in config
+        config[key] = task_data
+        _atomic_write_json(config_name, config, overwrite=True)
 
     logger.info(f"[ConfigTransfer] 已导入任务参数 {config_name}/{task_name}")
     warnings = []

@@ -27,9 +27,10 @@ def _project_adb_binary() -> str:
 def preheat_configured_serials() -> None:
     """预热所有配置里用到的 TCP serial，避免 adb server 重启后设备掉线。"""
     import json
+    from module.base.path_safety import config_files
 
     serials = set()
-    for path in (Path.cwd() / 'config').glob('*.json'):
+    for path in config_files():
         try:
             data = json.loads(path.read_text(encoding='utf-8'))
             serial = str(data.get('script', {}).get('device', {}).get('serial', '') or '')

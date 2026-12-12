@@ -9,6 +9,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
+from module.base.path_safety import safe_config_file_path
 from module.config.utils import read_file, deep_get
 from module.server.config_manager import ConfigManager
 from module.logger import logger
@@ -46,7 +47,7 @@ def _scrub(text: str) -> str:
 
 
 def _config_summary(name: str) -> dict:
-    data = read_file(str(PROJECT_ROOT / 'config' / f'{name}.json'))
+    data = read_file(safe_config_file_path(name, root=PROJECT_ROOT / 'config', allow_template=False))
     if not isinstance(data, dict):
         return {'instance': name, 'error': 'config unreadable'}
     device = {k: deep_get(data, f'script.device.{k}') for k in _DEVICE_FIELDS}
@@ -84,12 +85,14 @@ def build_diagnostic_zip(config_name: str = '') -> Path:
     """config_name 为空或 'Home' 时导出全部实例。"""
     # 只接受已存在的实例名, 防止 config_name 带 ../ 造成路径穿越
     valid = ConfigManager.all_script_files()
-    if config_name and config_name in valid:
-        instances = [config_name]
-        tag = config_name
-    else:
+    if not config_name or config_name == 'Home':
         instances = valid
         tag = 'all'
+    else:
+        if config_name not in valid:
+            raise ValueError('指定实例不存在，未导出诊断包')
+        instances = [config_name]
+        tag = config_name
 
     summary = {
         'generated_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),

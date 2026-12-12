@@ -11,7 +11,6 @@ from module.config.utils import convert_to_underscore
 
 from module.logger import logger
 from module.server.main_manager import mm
-from module.server.script_process import ScriptProcess, ScriptState
 
 from tasks.Component.config_base import TimeDelta
 
@@ -34,7 +33,7 @@ def _schedule_payload(script_name: str) -> dict:
     config = mm.config_cache(script_name)
     config.get_next()
     data = config.get_schedule_data()
-    proc = mm.script_process.get(script_name)
+    proc = mm.get_script(script_name)
     if proc is None or proc.state != ScriptState.RUNNING:
         data['running'] = None
     return data
@@ -51,6 +50,7 @@ async def config_list():
 @script_app.post('/config_copy')
 async def config_copy(file: str, template: str = 'template'):
     mm.copy(file, template)
+    mm.add_script_file(file)
     return mm.all_script_files()
 
 @script_app.get('/config_new_name')
@@ -72,12 +72,7 @@ async def config_rename(old_name: str = '', new_name: str = ''):
     """
     if old_name == new_name or new_name == '':
         return False
-    if old_name in mm.script_process:
-        if mm.script_process[old_name].state != ScriptState.INACTIVE:
-            # stop() 是协程，必须 await，否则旧进程不会被终止
-            await mm.script_process[old_name].stop()
-        del mm.script_process[old_name]
-    if not mm.rename(old_name, new_name):
+    if not await mm.rename_config(old_name, new_name):
         raise HTTPException(status_code=400, detail='Rename failed')
     return True
 
@@ -91,12 +86,7 @@ async def config_delete(name: str = ''):
     """
     if name == '' or name == 'template':
         raise HTTPException(status_code=400, detail='Delete failed')
-    if name in mm.script_process:
-        if mm.script_process[name].state != ScriptState.INACTIVE:
-            # stop() 是协程，必须 await，否则旧进程不会被终止
-            await mm.script_process[name].stop()
-        del mm.script_process[name]
-    if not mm.delete(name):
+    if not await mm.delete_config(name):
         raise HTTPException(status_code=400, detail='Delete failed')
     return True
 
@@ -108,7 +98,10 @@ async def task_copy(task_name: str, dest_config_name: str, source_config_name: s
     source_task = getattr(mm.config_cache(source_config_name).model, convert_to_underscore(task_name), None)
     if source_task is None:
         return False
-    return mm.config_cache(dest_config_name).model.copy_script_task(task_name, source_task)
+    config = mm.config_cache(dest_config_name)
+    with config.transaction():
+        config.reload()
+        return config.model.copy_script_task(task_name, source_task)
 
 
 @script_app.put('/config/task/group/copy')
@@ -118,23 +111,22 @@ async def task_group_copy(task_name: str, group_name: str, dest_config_name: str
     source_task = getattr(mm.config_cache(source_config_name).model, convert_to_underscore(task_name), None)
     if source_task is None:
         return False
-    return mm.config_cache(dest_config_name).model.copy_task_group(task_name, group_name, source_task)
+    config = mm.config_cache(dest_config_name)
+    with config.transaction():
+        config.reload()
+        return config.model.copy_task_group(task_name, group_name, source_task)
 
 
 # ---------------------------------   脚本实例管理   ----------------------------------
-@script_app.get('/{script_name}/start')
+@script_app.post('/{script_name}/start')
 async def script_start(script_name: str):
-    if script_name not in mm.script_process:
-        mm.script_process[script_name] = ScriptProcess(script_name)
-    await mm.script_process[script_name].start()
+    await mm.start_script(script_name)
     return
 
-@script_app.get('/{script_name}/stop')
+@script_app.post('/{script_name}/stop')
 async def script_stop(script_name: str):
-    if script_name not in mm.script_process:
+    if not await mm.stop_script(script_name):
         logger.warning(f'[{script_name}] script process does not exist')
-        return
-    await mm.script_process[script_name].stop()
     return
 
 @script_app.get('/{script_name}/{task}/args')
@@ -144,7 +136,7 @@ async def script_task(script_name: str, task: str):
 @script_app.put('/{script_name}/{task}/{group}/{argument}/value')
 async def script_task(script_name: str, task: str, group: str, argument: str, types: str, value):
     from module.logger import logger as _lg
-    _lg.info(f'[args-put] {script_name}/{task}/{group}/{argument} types={types} value={value!r}')
+    _lg.info(f'[args-put] {script_name}/{task}/{group}/{argument} types={types}')
     try:
         match types:
             case 'integer':
@@ -184,17 +176,20 @@ async def script_task(script_name: str, task: str, group: str, argument: str, ty
     except Exception as e:
         # 类型不正确
         raise HTTPException(status_code=400, detail=f'Argument type error: {e}')
-    return mm.config_cache(script_name).model.script_set_arg(task, group, argument, value)
+    config = mm.config_cache(script_name)
+    with config.transaction():
+        config.reload()
+        return config.model.script_set_arg(task, group, argument, value)
 
 
 @script_app.put('/{script_name}/{task}/sync_next_run')
 async def sync_next_run(script_name: str, task: str, target_dt: str):
-    if script_name not in mm.script_process:
+    script_process = mm.get_script(script_name)
+    if script_process is None:
         return False
     config = mm.config_cache(script_name)
     target = datetime.strptime(target_dt, '%Y-%m-%d %H:%M:%S') if target_dt else None
     config.task_delay(task=task, success=True, target=target)
-    script_process = mm.script_process[script_name]
     await script_process.broadcast_state({"schedule": _schedule_payload(script_name)})
     return True
 
@@ -211,7 +206,7 @@ async def script_task_state(script_name: str):
     """
     from datetime import datetime
 
-    proc = mm.script_process.get(script_name)
+    proc = mm.get_script(script_name)
     if proc is None:
         return {'state': 'INACTIVE', 'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
     state = proc.state
@@ -240,9 +235,7 @@ async def script_task_log(script_name: str):
 
 @script_app.websocket("/ws/{script_name}")
 async def websocket_endpoint(websocket: WebSocket, script_name: str):
-    if script_name not in mm.script_process:
-        mm.script_process[script_name] = ScriptProcess(script_name)
-    script_process = mm.script_process[script_name]
+    script_process = mm.get_or_create_script(script_name)
     await script_process.connect(websocket)
 
     try:
@@ -269,13 +262,9 @@ async def websocket_endpoint(websocket: WebSocket, script_name: str):
 
     except WebSocketDisconnect:
         logger.warning(f'[{script_name}] websocket disconnect')
-        await script_process.disconnect(websocket)
     except (RuntimeError, ConnectionError) as e:
-        # 前端关页面 / 鉴权失败时 socket 已断，广播或发送会抛
-        # "WebSocket is not connected. Need to call accept first."。
-        # 属正常断连，降到 warning，不打整段栈。
         logger.warning(f'[{script_name}] websocket closed: {e}')
-        await script_process.disconnect(websocket)
     except Exception as e:
         logger.exception(f'[{script_name}] websocket error: {e}')
+    finally:
         await script_process.disconnect(websocket)
