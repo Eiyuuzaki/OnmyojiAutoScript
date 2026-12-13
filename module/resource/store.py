@@ -512,6 +512,39 @@ def history_span(config_name: str, role_key: str) -> dict:
 # 存储与写入不动（role_key 隔离保持），旧按 config 端点保留兼容。
 
 
+def list_roles_across_configs() -> list[dict]:
+    """跨全部目录（含采集器的 device 目录）枚举角色，按身份去重合并。
+
+    账号枚举的最终口径：资产属于角色而非调度器。同一角色在多个
+    config（oas1/御灵/device/…）下各有条目，合并规则：
+    - dates 取并集倒序（游戏跑哪个调度器都有今天的采样）；
+    - role 信息取数据最新的那份（各份内容相同）；
+    - configs 列出该角色出现过的全部目录名。
+    """
+    merged: dict[str, dict] = {}
+    for config in all_configs():
+        for role in list_roles(config):
+            key = role["role_key"]
+            if key in merged:
+                entry = merged[key]
+                entry["dates"] = sorted(set(entry["dates"]) | set(role["dates"]),
+                                        reverse=True)
+                entry["configs"].append(config)
+                if role["last_updated"] > entry["last_updated"]:
+                    entry["role"] = role["role"]
+                    entry["last_updated"] = role["last_updated"]
+            else:
+                merged[key] = {
+                    "role_key": key,
+                    "role": role["role"],
+                    "dates": list(role["dates"]),
+                    "last_updated": role["last_updated"],
+                    "configs": [config],
+                }
+    out = sorted(merged.values(), key=lambda x: x["last_updated"], reverse=True)
+    return out
+
+
 def all_configs() -> list[str]:
     """列出 log/resource 下出现过采集数据的全部配置名（排序）。"""
     root = RESOURCE_ROOT

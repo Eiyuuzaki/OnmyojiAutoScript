@@ -172,6 +172,27 @@ class ResourceRoleDatesResponse(BaseModel):
     dates: list[str] = Field(default_factory=list)
 
 
+@resource_app.get('/accounts')
+async def resource_accounts():
+    """跨全部目录（含 device）枚举角色，按身份去重合并。
+
+    账号枚举的最终口径：采集按设备挂载后采样可能落在 "device" 这类
+    非 config 目录，按调度器枚举会漏掉今天的数据。
+    """
+    roles = store.list_roles_across_configs()
+    return [
+        {
+            "config_name": r["configs"][0] if r["configs"] else "",
+            "role_key": r["role_key"],
+            "role": r["role"],
+            "dates": r["dates"],
+            "configs": r["configs"],
+            "last_updated": r["last_updated"],
+        }
+        for r in roles
+    ]
+
+
 @resource_app.get('/role/{role_key}/dates')
 async def resource_role_dates(role_key: str):
     """某角色跨配置的日期覆盖（dates 为并集倒序）。"""
