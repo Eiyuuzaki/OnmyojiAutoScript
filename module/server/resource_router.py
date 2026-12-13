@@ -388,14 +388,20 @@ def _config_device_serial(config_name: str) -> str:
     """config 名 → 该 config 绑定的设备 serial（采集控制端点用）。
 
     采集器按设备挂载：操作某 config 的采集 = 操作它设备上的采集器。
+    config 自己的 Emulator.Serial 优先，缺省回退 deploy 的
+    ResourceDeviceSerial（全局默认设备，正是它的语义）。
     """
     try:
         from module.server.main_manager import mm
+        from module.server.setting import State
         cfg = mm.config_cache(config_name)
         serial = getattr(getattr(cfg, 'Emulator', None), 'Serial', None)
         if serial:
             # "auto" 交给采集器的现有解析链（多模拟器时报"无法唯一确定"）
             return serial
+        fallback = getattr(State.deploy_config, 'ResourceDeviceSerial', None)
+        if fallback:
+            return fallback
     except PathSafetyError:
         raise
     except Exception as e:
