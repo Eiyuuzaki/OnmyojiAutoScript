@@ -37,6 +37,7 @@ from module.server.log_router import log_app
 from module.server.transfer_router import transfer_app
 from module.server.setting import State
 from module.server.main_manager import mm
+from module.server.script_process import ScriptState
 from starlette.staticfiles import StaticFiles
 
 
@@ -131,7 +132,13 @@ async def on_startup():
 
 
 def _start_resource_collectors() -> None:
-    """按配置启动资源采集器。"""
+    """按设备启动资源采集器。
+
+    资产采集跟设备上的游戏进程走，不跟调度器走：设备清单 =
+    deploy 明确配置的 ResourceDeviceSerial（优先）∪ 各 config JSON 里
+    的 Emulator.Serial（去重）。写入目录名在采集时动态解析为
+    "活跃调度器名"（_active_resource_config），无运行中的调度器用 "device"。
+    """
     from module.resource.collector import collector_registry
 
     try:
@@ -140,10 +147,6 @@ def _start_resource_collectors() -> None:
             logger.info('[Resource] 采集器未启用（deploy.yaml → Resource.Enable）')
             return
 
-        names = getattr(deploy, 'ResourceConfigs', None) or []
-        if isinstance(names, str):
-            names = [n.strip(" ['\"]") for n in names.split(',') if n.strip()]
-
         interval = int(getattr(deploy, 'ResourceInterval', 0) or 0)
         daily_at = getattr(deploy, 'ResourceDailyAt', None) or None
         heartbeat = int(getattr(deploy, 'ResourceHeartbeat', 21600) or 0)
@@ -151,19 +154,50 @@ def _start_resource_collectors() -> None:
         package = getattr(deploy, 'ResourcePackage', None) or None
         frida_local = getattr(deploy, 'ResourceFridaServer', None) or None
 
-        for name in names:
+        serials = []
+        if serial:
+            serials.append(serial)
+        else:
+            # 未明确配置设备时，收集各 config 声明的模拟器 serial（去重保序）
+            for name in mm.all_script_files():
+                try:
+                    cfg = mm.config_cache(name)
+                    s = getattr(getattr(cfg, 'Emulator', None), 'Serial', None)
+                    if s and s not in serials:
+                        serials.append(s)
+                except Exception as e:
+                    logger.warning(f'[Resource] 读取 {name} 的设备配置失败: {e}')
+        if not serials:
+            logger.warning('[Resource] 未配置 ResourceDeviceSerial 且各 config '
+                           '无 Emulator.Serial，采集器无法启动')
+
+        for s in serials:
             collector_registry.start(
-                name,
-                device_serial=serial,
+                s,
+                device_serial=s,
                 interval=interval,
                 daily_at=daily_at,
                 heartbeat_seconds=heartbeat,
                 package=package,
                 frida_server_local=frida_local,
+                active_config_fn=_active_resource_config,
             )
-            logger.info(f'[Resource] 采集器已启动: {name}')
+            logger.info(f'[Resource] 采集器已启动: {s}')
     except Exception as e:
         logger.exception(f'[Resource] 启动采集器失败: {e}')
+
+
+def _active_resource_config() -> str:
+    """当前运行中的调度器名（写入资产时用作目录名）；无则返回空串。"""
+    try:
+        running = sorted(
+            name for name, process in mm._process_snapshot()
+            if process.state == ScriptState.RUNNING
+        )
+        return running[0] if running else ''
+    except Exception as e:
+        logger.warning(f'[Resource] 活跃调度器查询失败: {e}')
+        return ''
 
 
 async def _stop_notify_loops() -> None:

@@ -205,21 +205,31 @@ class ScriptProcess(ScriptWSManager):
                 logger.warning(f'Script {self.config_name} IPC close failed: {e}')
 
     async def _collect_final_async(self) -> None:
-        """在杀进程前把收尾采样做完，最多等 5 秒。"""
+        """在杀进程前把收尾采样做完，最多等 5 秒。
+
+        资产采集跟设备走（不跟调度器）：广播给全部采集器——本调度器
+        跑在哪个设备上，那个设备的游戏进程就会被收尾采样。
+        """
         try:
             from module.resource.collector import collector_registry
 
-            collector = collector_registry.get(self.config_name)
-            if collector is None:
+            collectors = [c for c in collector_registry.all().values() if c.running]
+            if not collectors:
                 return
         except Exception as e:
             logger.warning(f'[Resource] 通知采集器失败: {e}')
             return
 
         loop = asyncio.get_running_loop()
+
+        def collect_one(collector) -> None:
+            collector.collect_final_once()
+
         try:
             await asyncio.wait_for(
-                loop.run_in_executor(None, collector.collect_final_once),
+                asyncio.gather(*[
+                    loop.run_in_executor(None, collect_one, c) for c in collectors
+                ]),
                 timeout=5.0,
             )
             logger.info(f'[Resource] {self.config_name} 收尾采集完成')
@@ -229,21 +239,20 @@ class ScriptProcess(ScriptWSManager):
             logger.warning(f'[Resource] {self.config_name} 收尾采集失败: {e}')
 
     def _notify_resource(self, event: str) -> None:
-        """把脚本启停事件转给资源采集器，触发一次采集。
+        """把脚本启停事件广播给资源采集器，触发一次采集。
 
-        采集器在自己的线程里跑，这里只是打个标记，
-        不阻塞启停流程（attach 要 0.5~1.3s，不能卡在这里）。
+        采集跟设备走：不再按 config 名找采集器（御灵跑起来时 oas1 的
+        采集器永远不会被触发）。采集器在自己的线程里跑，这里只是打
+        标记，不阻塞启停流程（attach 要 0.5~1.3s，不能卡在这里）。
         """
         try:
             from module.resource.collector import collector_registry
 
-            collector = collector_registry.get(self.config_name)
-            if collector is None:
-                return
-            handler = getattr(collector, event, None)
-            if callable(handler):
-                handler()
-                logger.info(f'[Resource] {self.config_name} {event} → 已请求采集')
+            if event == 'on_task_start':
+                collector_registry.notify_task_start()
+                logger.info(f'[Resource] {self.config_name} {event} → 已广播采集')
+            else:
+                collector_registry.notify_task_stop()
         except Exception as e:
             logger.warning(f'[Resource] 通知采集器失败: {e}')
 

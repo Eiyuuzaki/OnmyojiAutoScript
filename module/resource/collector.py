@@ -19,7 +19,14 @@ from module.resource.schedule import CollectSchedule, build_plan
 
 
 class ResourceCollector:
-    """单个配置的资源采集线程。
+    """单个设备的资源采集线程。
+
+    资产属于设备上的游戏进程（和角色），不属于调度器：同一台模拟器
+    无论跑哪个调度器，游戏内存里的资产都是同一个角色的。采集器以
+    `device_serial` 为身份；写入目录名在采集时动态解析——活跃调度器名
+    （`active_config_fn`，由 app.py 注入），没有运行中的调度器时用
+    "device"。读取侧的按角色聚合（store.build_*_across_configs）会
+    抹平目录名差异。
 
     采集时机由 `CollectSchedule` 决定（启动/结束/每日固定时刻/心跳兜底），
     不再按固定短间隔轮询——实测 attach 要 0.5~1.3s，比采集本身贵 20 倍。
@@ -27,17 +34,19 @@ class ResourceCollector:
     """
 
     STOP_TIMEOUT_SECONDS = 10.0
+    DEFAULT_CONFIG_DIR = "device"
 
-    def __init__(self, config_name: str, device_serial: str = None,
+    def __init__(self, device_serial: str = None,
                  interval: int = 0, package: str = None,
                  frida_server_local: str = None,
                  exclude_ids: frozenset[int] = None,
                  daily_at=None,
-                 heartbeat_seconds: int = 6 * 3600) -> None:
-        self.config_name = validate_component(config_name, field="配置名")
+                 heartbeat_seconds: int = 6 * 3600,
+                 active_config_fn=None) -> None:
         self.device_serial = device_serial
         self.package = package
         self.frida_server_local = frida_server_local
+        self.active_config_fn = active_config_fn
 
         # 采集计划：interval 是旧配置项，作为心跳下限兼容
         self.schedule = CollectSchedule(
@@ -68,12 +77,36 @@ class ResourceCollector:
         # 串行化采集：后台线程与手动 POST /collect 不能同时进游戏解释器
         self._collect_lock = threading.Lock()
 
+    # ------------------------------------------------------------------ 身份
+    @property
+    def collector_id(self) -> str:
+        """采集器身份（注册表键）：设备 serial；未解析时用占位。"""
+        return self.device_serial or "<auto>"
+
+    def _write_config_dir(self) -> str:
+        """本次采样的写入目录名：活跃调度器名，无运行中的调度器用 "device"。
+
+        动态解析而非构造时固定：同一设备先后跑不同调度器，资产应落进
+        当时的调度器目录（与历史数据连续），聚合读已抹平差异。
+        """
+        try:
+            name = (self.active_config_fn() or "").strip() if self.active_config_fn else ""
+        except Exception as e:
+            logger.warning(f"[ResourceCollector] 活跃调度器查询失败: {e}")
+            name = ""
+        if name:
+            try:
+                return validate_component(name, field="配置名")
+            except Exception as e:
+                logger.warning(f"[ResourceCollector] 活跃调度器名不可用（{name}）: {e}")
+        return self.DEFAULT_CONFIG_DIR
+
     # ------------------------------------------------------------------ 控制
     def start(self) -> None:
         with self._lifecycle_lock:
             if self._stop.is_set():
                 raise RuntimeError(
-                    f"采集器 {self.config_name} 正在停止或已经停止，请创建新实例"
+                    f"采集器 {self.collector_id} 正在停止或已经停止，请创建新实例"
                 )
             if self._thread is not None and self._thread.is_alive():
                 return
@@ -81,14 +114,14 @@ class ResourceCollector:
             self._close_error = None
             self._thread = threading.Thread(
                 target=self._loop,
-                name=f"ResourceCollector-{self.config_name}",
+                name=f"ResourceCollector-{self.collector_id}",
                 daemon=True,
             )
             self._thread.start()
             daily = (self.schedule.plan.daily_at.strftime('%H:%M')
                      if self.schedule.plan.daily_at else 'off')
             logger.info(
-                f"[ResourceCollector] {self.config_name} started "
+                f"[ResourceCollector] {self.collector_id} started "
                 f"(daily={daily}, heartbeat={self.schedule.plan.heartbeat_seconds}s)"
             )
 
@@ -112,14 +145,14 @@ class ResourceCollector:
             except TimeoutError as e:
                 self._stop_error = f"停止超时: {e}"
                 logger.error(
-                    f"[ResourceCollector] {self.config_name} {self._stop_error}"
+                    f"[ResourceCollector] {self.collector_id} {self._stop_error}"
                 )
                 raise TimeoutError(self._stop_error) from e
 
             if self._close_error is not None:
                 raise RuntimeError(self._close_error)
             self._thread = None
-            logger.info(f"[ResourceCollector] {self.config_name} stopped")
+            logger.info(f"[ResourceCollector] {self.collector_id} stopped")
 
     @property
     def running(self) -> bool:
@@ -137,7 +170,7 @@ class ResourceCollector:
     def on_task_start(self) -> None:
         """脚本启动：标记下次检查时立刻采一次。"""
         self.schedule.on_task_start()
-        logger.info(f"[ResourceCollector] {self.config_name} 脚本启动，将采集一次")
+        logger.info(f"[ResourceCollector] {self.collector_id} 脚本启动，将采集一次")
 
     def collect_final_once(self) -> None:
         """同步执行一次收尾采集（供 `script_process.stop()` 在线程池里调用）。
@@ -150,7 +183,7 @@ class ResourceCollector:
         调用方用 `run_in_executor` + 超时包住，不阻塞事件循环。
         """
         self.schedule.on_task_end()
-        logger.info(f"[ResourceCollector] {self.config_name} 脚本结束，收尾采集中")
+        logger.info(f"[ResourceCollector] {self.collector_id} 脚本结束，收尾采集中")
         self._collect_once("脚本结束", schedule.KIND_FIRST)
 
     # ------------------------------------------------------------------ 主循环
@@ -177,7 +210,7 @@ class ResourceCollector:
                     self._close_bridge()
             except Exception as e:
                 logger.error(
-                    f"[ResourceCollector] {self.config_name} 桥接关闭失败: {e}"
+                    f"[ResourceCollector] {self.collector_id} 桥接关闭失败: {e}"
                 )
 
     def _collect_once(self, reason: str = "手动", kind: str = "") -> None:
@@ -190,7 +223,7 @@ class ResourceCollector:
                     self._close_bridge()
                 except Exception as close_error:
                     logger.error(
-                        f"[ResourceCollector] {self.config_name} "
+                        f"[ResourceCollector] {self.collector_id} "
                         f"异常后的桥接清理失败: {close_error}"
                     )
                 raise
@@ -245,7 +278,7 @@ class ResourceCollector:
             return
 
         self._last_signature = signature
-        store.append_sample(self.config_name, role_key, snapshot)
+        store.append_sample(self._write_config_dir(), role_key, snapshot)
         self.schedule.mark_collected()
         # 每日采集成功后才记账（失败允许下个 tick 重试）
         if kind == schedule.KIND_DAILY:
@@ -328,17 +361,27 @@ class ResourceCollector:
 
 
 class CollectorRegistry:
-    """全局采集器注册表，供 FastAPI 生命周期与路由共用。"""
+    """全局采集器注册表，供 FastAPI 生命周期与路由共用。
+
+    键 = 设备 serial：资产采集跟设备上的游戏进程走，不跟调度器走。
+    脚本启停事件用 `notify_task_start/notify_task_stop` **广播**给全部
+    采集器——单设备只有一个实例；多设备时各采各的游戏进程，
+    attach 不到自然跳过。
+    """
 
     def __init__(self) -> None:
         self._collectors: dict[str, ResourceCollector] = {}
         self._lock = threading.Lock()
 
-    def get(self, config_name: str) -> ResourceCollector:
+    def get(self, device_serial: str) -> ResourceCollector:
         with self._lock:
-            return self._collectors.get(config_name)
+            return self._collectors.get(device_serial)
 
-    def start(self, config_name: str, **kwargs) -> ResourceCollector:
+    def all(self) -> dict[str, ResourceCollector]:
+        with self._lock:
+            return dict(self._collectors)
+
+    def start(self, device_serial: str, **kwargs) -> ResourceCollector:
         # 未显式传 exclude_ids 时，从 deploy.yaml 读（含默认值 + 配置追加）
         if "exclude_ids" not in kwargs:
             try:
@@ -348,23 +391,23 @@ class CollectorRegistry:
                 kwargs["exclude_ids"] = filters.excluded_ids()
 
         with self._lock:
-            c = self._collectors.get(config_name)
+            c = self._collectors.get(device_serial)
             if c is None:
-                c = ResourceCollector(config_name, **kwargs)
-                self._collectors[config_name] = c
+                c = ResourceCollector(device_serial=device_serial, **kwargs)
+                self._collectors[device_serial] = c
             if not c.running:
                 c.start()
             return c
 
-    def stop(self, config_name: str) -> None:
+    def stop(self, device_serial: str) -> None:
         with self._lock:
-            c = self._collectors.get(config_name)
+            c = self._collectors.get(device_serial)
         if c is None:
             return
         c.stop()
         with self._lock:
-            if self._collectors.get(config_name) is c and not c.running:
-                self._collectors.pop(config_name, None)
+            if self._collectors.get(device_serial) is c and not c.running:
+                self._collectors.pop(device_serial, None)
 
     def stop_all(self) -> None:
         with self._lock:
@@ -383,20 +426,41 @@ class CollectorRegistry:
         if errors:
             raise RuntimeError("部分采集器停止失败: " + "; ".join(errors))
 
+    def notify_task_start(self) -> None:
+        """脚本启动事件广播：全部采集器标记下次检查立刻采一次。"""
+        for c in self.all().values():
+            if c.running:
+                c.on_task_start()
+
+    def notify_task_stop(self, collect_final_fn=None) -> None:
+        """脚本结束事件广播：全部采集器执行收尾采集。
+
+        collect_final_fn(c) 由调用方提供（线程池 + 超时包装同步采集），
+        未提供时只做标记（后台线程下轮 60s 内采）——收尾采集是同步
+        attach，不该在注册表里裸跑。
+        """
+        for c in self.all().values():
+            if not c.running:
+                continue
+            if collect_final_fn is not None:
+                collect_final_fn(c)
+            else:
+                c.schedule.on_task_end()
+
     def status(self) -> dict[str, bool]:
         with self._lock:
             return {k: v.running for k, v in self._collectors.items()}
 
-    def collect_once(self, config_name: str) -> ResourceCollector:
+    def collect_once(self, device_serial: str) -> ResourceCollector:
         """做一次**一次性**采集，不启动常驻调度线程。
 
         `POST /collect` 用它：原先调 `start()`，会给任何 config 建一个
         常驻采集器（默认 04:00 + 6h 心跳），绕过 `ResourceEnable` 开关，
         状态还永远是 running。手动「立即采集」不该有这种副作用。
         """
-        existing = self.get(config_name)
+        existing = self.get(device_serial)
         if existing is not None and existing.stopping:
-            raise RuntimeError(f"采集器 {config_name} 正在停止，不能开始手动采集")
+            raise RuntimeError(f"采集器 {device_serial} 正在停止，不能开始手动采集")
         if existing is not None and existing.running:
             # 已有常驻采集器：借它采一次即可。**不要关它的桥**——那条
             # 连接是后台线程正在用的，关掉会让它下一轮重新 attach。
@@ -409,7 +473,7 @@ class CollectorRegistry:
         except Exception:
             exclude = filters.excluded_ids()
 
-        temp = ResourceCollector(config_name, exclude_ids=exclude)
+        temp = ResourceCollector(device_serial=device_serial, exclude_ids=exclude)
         try:
             temp._collect_once("手动", schedule.KIND_FIRST)
         finally:

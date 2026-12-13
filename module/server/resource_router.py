@@ -374,20 +374,58 @@ async def resource_ledger(
     return view
 
 
+@resource_app.get("/collectors")
+async def resource_collectors():
+    """列出全部采集器（按设备挂载），诊断用。"""
+    return [
+        {"device_serial": serial, "running": c.running,
+         "last_role_key": c._last_role_key or ""}
+        for serial, c in collector_registry.all().items()
+    ]
+
+
+def _config_device_serial(config_name: str) -> str:
+    """config 名 → 该 config 绑定的设备 serial（采集控制端点用）。
+
+    采集器按设备挂载：操作某 config 的采集 = 操作它设备上的采集器。
+    """
+    try:
+        from module.server.main_manager import mm
+        cfg = mm.config_cache(config_name)
+        serial = getattr(getattr(cfg, 'Emulator', None), 'Serial', None)
+        if serial:
+            # "auto" 交给采集器的现有解析链（多模拟器时报"无法唯一确定"）
+            return serial
+    except PathSafetyError:
+        raise
+    except Exception as e:
+        logger.warning(f'[Resource] 读取 {config_name} 的设备配置失败: {e}')
+    raise HTTPException(
+        status_code=404,
+        detail=f"配置 {config_name} 未绑定设备（Emulator.Serial 缺失），"
+               f"且未配置全局 ResourceDeviceSerial")
+
+
 @resource_app.get("/{config_name}/status", response_model=CollectorStatusResponse)
 async def resource_status(config_name: str):
-    """查询采集器是否在跑。"""
+    """查询采集器是否在跑（按该 config 绑定的设备）。"""
     name = _normalize_config(config_name)
-    collector = collector_registry.get(name)
+    serial = _config_device_serial(name)
+    collector = collector_registry.get(serial)
     return CollectorStatusResponse(config_name=name, running=bool(collector and collector.running))
 
 
 @resource_app.post("/{config_name}/start", response_model=CollectorStatusResponse)
 async def resource_start(config_name: str, interval: int = Query(default=300, ge=30, le=86400)):
-    """启动该配置的资源采集器。"""
+    """启动该配置绑定设备的资源采集器。"""
     name = _normalize_config(config_name)
+    serial = _config_device_serial(name)
     try:
-        collector_registry.start(name, interval=interval)
+        from module.server.app import _active_resource_config
+        collector_registry.start(serial, interval=interval,
+                                 active_config_fn=_active_resource_config)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception(e)
         raise HTTPException(status_code=500, detail=f"启动失败: {e}") from e
@@ -405,9 +443,10 @@ async def resource_stop(config_name: str):
     立即返回。
     """
     name = _normalize_config(config_name)
+    serial = _config_device_serial(name)
     loop = asyncio.get_running_loop()
     try:
-        await loop.run_in_executor(None, collector_registry.stop, name)
+        await loop.run_in_executor(None, collector_registry.stop, serial)
     except Exception as e:
         logger.exception(e)
         raise HTTPException(status_code=500, detail=f"停止失败: {e}") from e
@@ -423,11 +462,12 @@ async def resource_collect(config_name: str):
     状态还永远显示 running。手动采一次就只采一次。
     """
     name = _normalize_config(config_name)
+    serial = _config_device_serial(name)
 
     loop = asyncio.get_running_loop()
     try:
         collector = await loop.run_in_executor(
-            None, collector_registry.collect_once, name
+            None, collector_registry.collect_once, serial
         )
     except Exception as e:
         logger.exception(e)
