@@ -172,9 +172,9 @@ def _start_resource_collectors() -> None:
                            '无 Emulator.Serial，采集器无法启动')
 
         for s in serials:
+            # start 的第一个参数就是 device_serial，不能重复传
             collector_registry.start(
                 s,
-                device_serial=s,
                 interval=interval,
                 daily_at=daily_at,
                 heartbeat_seconds=heartbeat,
