@@ -240,8 +240,7 @@ async def websocket_endpoint(websocket: WebSocket, script_name: str):
 
     try:
         state = script_process.state
-        state_name = (getattr(state, 'name', None) or 'inactive').lower()
-        await script_process.send_json(websocket, {"state": state_name})
+        await script_process.send_json(websocket, script_process.state_payload(state))
         config = mm.config_cache(script_name)
         await script_process.send_json(websocket, {"schedule": _schedule_payload(script_name)})
 
@@ -250,8 +249,7 @@ async def websocket_endpoint(websocket: WebSocket, script_name: str):
             data = await websocket.receive_text()
             if data == 'get_state':
                 state = script_process.state
-                state_name = (getattr(state, 'name', None) or 'inactive').lower()
-                await script_process.broadcast_state({"state": state_name})
+                await script_process.broadcast_state(script_process.state_payload(state))
             elif data == 'get_schedule':
                 config = mm.config_cache(script_name)
                 await script_process.broadcast_state({"schedule": _schedule_payload(script_name)})

@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from enum import Enum
 
 from module.logger import logger
+from module.config.config import Config
 from module.config.instance_guard import InstanceGuard
 from module.server.config_manager import ConfigManager
 from module.server.script_websocket import ScriptWSManager
@@ -54,6 +55,25 @@ class ScriptProcess(ScriptWSManager):
         self._disposing = False
         self._disposed = False
         self._stop_requested = False
+
+    @property
+    def device_serial(self) -> str | None:
+        """返回固定设备 serial；auto/HTTP 配置无法安全参与互斥。"""
+        try:
+            serial = str(Config(self.config_name, task=None).script.device.serial).strip()
+        except Exception:
+            return None
+        if not serial or serial.lower() in {'auto', 'none', 'null'} or '://' in serial:
+            return None
+        return serial.replace('：', ':')
+
+    def state_payload(self, state: ScriptState | None = None) -> dict:
+        payload = {'state': _state_text(self.state if state is None else state)}
+        serial = self.device_serial
+        if serial is not None:
+            payload['config'] = self.config_name
+            payload['serial'] = serial
+        return payload
 
     @asynccontextmanager
     async def _lifecycle(self):
@@ -120,13 +140,13 @@ class ScriptProcess(ScriptWSManager):
                 self._process = None
                 self.state = ScriptState.INACTIVE
                 self._close_process(process)
-                await self.broadcast_state({'state': _state_text(self.state)})
+                await self.broadcast_state(self.state_payload())
                 raise
 
             self._process = process
             self.state = ScriptState.RUNNING
             self._notify_resource('on_task_start')
-            await self.broadcast_state({'state': _state_text(self.state)})
+            await self.broadcast_state(self.state_payload())
 
     async def stop(self, collect_final: bool = True):
         self._stop_requested = True
@@ -165,10 +185,10 @@ class ScriptProcess(ScriptWSManager):
                     await asyncio.to_thread(self._remove_from_instance_queue)
                 finally:
                     self.state = ScriptState.INACTIVE
-                    await self.broadcast_state({'state': _state_text(self.state)})
+                    await self.broadcast_state(self.state_payload())
             else:
                 self.state = ScriptState.WARNING
-                await self.broadcast_state({'state': _state_text(self.state)})
+                await self.broadcast_state(self.state_payload())
 
     def _close_process(self, process) -> None:
         try:
@@ -370,7 +390,7 @@ class ScriptProcess(ScriptWSManager):
                         self.state = ScriptState.WARNING
                     # 统一状态格式：IntEnum → 小写字符串（与 REST /state 一致）
                     if 'state' in data:
-                        data = {'state': _state_text(data['state'])}
+                        data = self.state_payload(data['state'])
                     await self.broadcast_state(data)
                 except QueueEmpty as e:
                     logger.warning(f'QueueEmpty: {e}')

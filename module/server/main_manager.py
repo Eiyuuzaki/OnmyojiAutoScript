@@ -23,6 +23,7 @@ class MainManager(ConfigManager):
         self._shutdown_event = threading.Event()
         self._uvicorn_server = None
         self._changing_configs: set[str] = set()
+        self._start_lock = asyncio.Lock()
         self.script_process: dict[str: ScriptProcess] = {}
         self._all_script_files = self.all_script_files()
         for script_name in self._all_script_files:
@@ -94,7 +95,21 @@ class MainManager(ConfigManager):
         return self.get_or_create_script(file_name)
 
     async def start_script(self, name: str) -> None:
-        await self.get_or_create_script(name).start()
+        async with self._start_lock:
+            target = self.get_or_create_script(name)
+            serial = target.device_serial
+            if serial is not None:
+                for other_name, process in self._process_snapshot():
+                    if other_name == name or process.state == ScriptState.INACTIVE:
+                        continue
+                    if process.device_serial != serial:
+                        continue
+                    logger.warning(
+                        f'[DeviceGuard] stop {other_name} before starting {name} '
+                        f'on serial {serial}'
+                    )
+                    await process.stop()
+            await target.start()
 
     async def stop_script(self, name: str) -> bool:
         process = self.get_script(name)
