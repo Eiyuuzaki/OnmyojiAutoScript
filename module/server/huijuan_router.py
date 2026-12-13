@@ -33,14 +33,34 @@ _refreshing: set[str] = set()
 
 
 def _resolve_device(config_name: str) -> tuple[str | None, str | None]:
-    """从配置里取 (serial, package)；auto/空 → None（由桥自动探测）。"""
-    device = _read_config_device(config_name)
-    serial = str(device.get('serial', '') or '')
-    package = str(device.get('package_name', '') or '')
+    """从配置里取 (serial, package)；auto/空 → None（由桥自动探测）。
+
+    config_name 可能不是调度器（采集器按设备挂载后资产目录会出现
+    "device" 这类非 config 目录名，canonical 会指过去）——读取设备
+    配置失败时回落：deploy 的 ResourceDeviceSerial（本机显式配置的
+    游戏设备）→ 全自动探测（多 adb 通道指向同一模拟器时会因
+    "无法唯一确定"失败）。
+    """
+    serial: str | None = None
+    package: str | None = None
+    try:
+        device = _read_config_device(config_name)
+        serial = str(device.get('serial', '') or '')
+        package = str(device.get('package_name', '') or '')
+    except HTTPException:
+        logger.warning(f'[huijuan] {config_name} 不是有效调度器，设备走全局配置')
     if serial in ('', 'auto'):
         serial = None
     if package in ('', 'auto'):
         package = None
+    if serial is None:
+        try:
+            from module.server.setting import State
+            global_serial = getattr(State.deploy_config, 'ResourceDeviceSerial', None)
+            if global_serial:
+                serial = str(global_serial)
+        except Exception as e:
+            logger.warning(f'[huijuan] 读取全局设备配置失败: {e}')
     return serial, package
 
 
