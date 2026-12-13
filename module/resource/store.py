@@ -541,7 +541,14 @@ def list_roles_across_configs() -> list[dict]:
                     "last_updated": role["last_updated"],
                     "configs": [config],
                 }
-    out = sorted(merged.values(), key=lambda x: x["last_updated"], reverse=True)
+    # 真实调度器在前（字母序），采集目录（device 等）排最后——
+    # 前端用它选 canonical/绑 WS，第一个必须是真调度器。
+    out = []
+    for entry in merged.values():
+        entry["configs"] = sorted(
+            entry["configs"], key=lambda c: (c == "device", c))
+        out.append(entry)
+    out.sort(key=lambda x: x["last_updated"], reverse=True)
     return out
 
 
