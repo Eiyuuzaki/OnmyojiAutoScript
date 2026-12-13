@@ -29,6 +29,8 @@ main_costume_model = {
         'I_PET_HOUSE': f'I_PET_HOUSE_{i}'
     } for i in range(1, 17)
 }
+# 狐栖归处当前沿用通用探索入口；专用模板与实际庭院布局不匹配。
+del main_costume_model[MainType.COSTUME_MAIN_16]['I_MAIN_GOTO_EXPLORATION']
 # 玉岚狐庭（issue #1824）
 main_costume_model[getattr(MainType, "COSTUME_MAIN_17")] = {
     'I_CHECK_MAIN': ['I_CHECK_MAIN_17_A', 'I_CHECK_MAIN_17_B', 'I_CHECK_MAIN_17_C'],
