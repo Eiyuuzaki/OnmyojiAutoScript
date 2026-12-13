@@ -24,6 +24,7 @@ from module.server.device_router import _read_config_device
 huijuan_app = APIRouter()
 
 CACHE_TTL = 20.0
+FAILURE_TTL = 3.0   # 读取失败的缓存时长：游戏恢复可读后尽快重试
 
 _lock = threading.RLock()
 _bridges: dict[str, MemoryBridge] = {}
@@ -124,7 +125,11 @@ def huijuan_board(config_name: str, force: bool = False) -> dict[str, Any]:
         }
 
     with _lock:
-        _cache[config_name] = (time.time(), result)
+        # 失败结果只缓存 3 秒：游戏从"不可读"（战斗/读条）恢复到主界面后，
+        # 下一次请求应尽快重试——缓存整个 TTL 会让前端多等 20 秒才看到新进度。
+        # 成功值维持 CACHE_TTL + stale-while-revalidate 不变。
+        failure = not result.get('success')
+        _cache[config_name] = (time.time() - (CACHE_TTL - FAILURE_TTL if failure else 0), result)
     return result
 
 
