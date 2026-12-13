@@ -505,6 +505,130 @@ def history_span(config_name: str, role_key: str) -> dict:
     }
 
 
+# ---------------------------------------------------------------- 跨配置聚合
+# 同一角色可能被多个调度器（config）采集（同一设备不同任务组合），
+# 采样内容相同、只是各 config 覆盖的日期段不同。资产属于**角色**而非
+# 调度器：读取按 role_key 扫全部 config，选覆盖最全的那份作为数据源。
+# 存储与写入不动（role_key 隔离保持），旧按 config 端点保留兼容。
+
+
+def all_configs() -> list[str]:
+    """列出 log/resource 下出现过采集数据的全部配置名（排序）。"""
+    root = RESOURCE_ROOT
+    if not root.exists():
+        return []
+    out = []
+    for entry in sorted(root.iterdir()):
+        if entry.is_dir() and not entry.name.startswith('.'):
+            out.append(entry.name)
+    return out
+
+
+def configs_with_role(role_key: str) -> list[str]:
+    """列出某角色有采样数据出现的全部配置名（按最近日期倒序）。"""
+    key = sanitize_role_key(role_key)
+    if key == "_unknown":
+        return []
+    out = []
+    for config in all_configs():
+        if _dir_of(config, key).exists() and list_dates(config, key):
+            out.append(config)
+    return out
+
+
+def dates_across_configs(role_key: str) -> dict:
+    """跨配置读取某角色的日期覆盖。
+
+    Returns:
+        {"configs": [...], "dates": [...]}   dates 为并集倒序。
+    """
+    merged: set[str] = set()
+    configs = configs_with_role(role_key)
+    for config in configs:
+        merged.update(list_dates(config, role_key))
+    return {"configs": configs, "dates": sorted(merged, reverse=True)}
+
+
+def _richest_config(role_key: str) -> str:
+    """选「日期覆盖最全」的 config 作为数据源（并列取名字序第一个）。
+
+    同一时刻各 config 的采样内容相同，数据源选择不影响数值口径。
+    """
+    configs = configs_with_role(role_key)
+    if not configs:
+        return ""
+    best, best_dates = "", -1
+    for config in configs:
+        n = len(list_dates(config, role_key))
+        if n > best_dates:
+            best, best_dates = config, n
+    return best
+
+
+def build_day_view_across_configs(role_key: str, day: str,
+                                  excluded: frozenset = frozenset(),
+                                  drop_zero: bool = True) -> dict:
+    """按角色读取单日视图：在全部 config 中选有该日数据（或覆盖最全）的源。"""
+    key = sanitize_role_key(role_key)
+    source = ""
+    for config in configs_with_role(key):
+        if load_day(config, key, day):
+            source = config
+            break
+    if not source:
+        source = _richest_config(key)
+    if not source:
+        return {
+            "config_name": "", "role_key": key, "role": {}, "date": day,
+            "updated_at": "", "items": [], "sample_count": 0, "configs": [],
+        }
+    view = build_day_view(source, key, day, excluded, drop_zero)
+    view["configs"] = configs_with_role(key)
+    return view
+
+
+def build_ledger_across_configs(role_key: str, days: int = 7,
+                                excluded: frozenset = frozenset()) -> dict:
+    """按角色读取区间账本：选日期覆盖最全的 config 作为数据源。"""
+    key = sanitize_role_key(role_key)
+    source = _richest_config(key)
+    if not source:
+        return {
+            "config_name": "", "role_key": key, "first_date": "",
+            "last_date": "", "base_date": "", "days": 0, "items": [],
+            "configs": [],
+        }
+    ledger = build_ledger(source, key, days, excluded)
+    ledger["configs"] = configs_with_role(key)
+    return ledger
+
+
+def build_history_across_configs(role_key: str, item_id: str = "",
+                                 limit: int = 30, days: int = 0,
+                                 start: str = "", end: str = "",
+                                 item_name: str = "") -> list[dict]:
+    """按角色读取历史序列：选日期覆盖最全的 config 作为数据源。"""
+    key = sanitize_role_key(role_key)
+    source = _richest_config(key)
+    if not source:
+        return []
+    return build_history(source, key, item_id, limit, days, start, end, item_name)
+
+
+def history_span_across_configs(role_key: str) -> dict:
+    """按角色读取日期跨度（跨 config 并集）。"""
+    merged = dates_across_configs(role_key)
+    dates = merged["dates"]
+    if not dates:
+        return {"total_days": 0, "first": "", "last": "", "can_pick_range": False}
+    return {
+        "total_days": len(dates),
+        "first": dates[-1],
+        "last": dates[0],
+        "can_pick_range": len(dates) > 7,
+    }
+
+
 # ---------------------------------------------------------------------- 迁移
 def migrate_legacy(config_name: str, role_key: str) -> int:
     """把旧版 `log/resource/<config>/<date>.json` 迁移到角色目录下。

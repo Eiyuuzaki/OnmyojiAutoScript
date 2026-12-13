@@ -162,6 +162,102 @@ def _resolve_role(config_name: str, role_key: str) -> str:
 
 
 # ---------------------------------------------------------------------- 路由
+# ---------------------------------------------- 按角色端点（跨配置聚合）
+# 资产属于角色而非调度器：同一角色在多个 config（oas1/御灵/…）下各有
+# 采样（同一设备不同任务组合），这些端点按 role_key 扫全部 config 合并读取。
+# 与现有 /{config}/... 端点并存，旧端点保留兼容（采集控制仍按 config）。
+class ResourceRoleDatesResponse(BaseModel):
+    role_key: str
+    configs: list[str] = Field(default_factory=list)
+    dates: list[str] = Field(default_factory=list)
+
+
+@resource_app.get('/role/{role_key}/dates')
+async def resource_role_dates(role_key: str):
+    """某角色跨配置的日期覆盖（dates 为并集倒序）。"""
+    try:
+        key = validate_component(role_key, field="role_key")
+    except PathSafetyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    merged = store.dates_across_configs(key)
+    return ResourceRoleDatesResponse(
+        role_key=key, configs=merged["configs"], dates=merged["dates"])
+
+
+@resource_app.get('/role/{role_key}')
+async def resource_role_day(
+    role_key: str,
+    date_param: str = Query(default="", alias="date", description="YYYY-MM-DD，缺省用最新有数据的一天"),
+):
+    """某角色跨配置的单日资源视图。config_name 为实际数据来源。"""
+    try:
+        key = validate_component(role_key, field="role_key")
+    except PathSafetyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    day = date_param.strip()
+    if not day:
+        merged = store.dates_across_configs(key)
+        if not merged["dates"]:
+            return ResourceDayResponse(config_name="", role_key=key, date="")
+        day = merged["dates"][0]
+    else:
+        _parse_date(day)
+    view = store.build_day_view_across_configs(key, day, excluded=_excluded())
+    return view
+
+
+@resource_app.get('/role/{role_key}/history')
+async def resource_role_history(
+    role_key: str,
+    item_id: str = Query(default=""),
+    item_name: str = Query(default=""),
+    limit: int = Query(default=30, ge=1, le=400),
+    days: int = Query(default=0, ge=0, le=4000),
+    start: str = Query(default=""),
+    end: str = Query(default=""),
+):
+    """某角色跨配置的资源历史序列（同现有 /{config}/history 参数）。"""
+    try:
+        key = validate_component(role_key, field="role_key")
+    except PathSafetyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not item_id and not item_name:
+        raise HTTPException(status_code=422, detail="item_id 与 item_name 至少提供一个")
+    points = store.build_history_across_configs(
+        key, item_id=item_id, limit=limit, days=days,
+        start=start, end=end, item_name=item_name)
+    return {
+        "config_name": "",
+        "role_key": key,
+        "item_id": item_id or item_name,
+        "points": points,
+    }
+
+
+@resource_app.get('/role/{role_key}/history/span')
+async def resource_role_history_span(role_key: str):
+    """某角色跨配置的数据日期跨度。"""
+    try:
+        key = validate_component(role_key, field="role_key")
+    except PathSafetyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    span = store.history_span_across_configs(key)
+    return {"config_name": "", "role_key": key, **span}
+
+
+@resource_app.get('/role/{role_key}/ledger')
+async def resource_role_ledger(
+    role_key: str,
+    days: int = Query(default=7, ge=1, le=90),
+):
+    """某角色跨配置的区间账本（选日期覆盖最全的 config 为数据源）。"""
+    try:
+        key = validate_component(role_key, field="role_key")
+    except PathSafetyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return store.build_ledger_across_configs(key, days, excluded=_excluded())
+
+
 @resource_app.get("/{config_name}/roles", response_model=ResourceRolesResponse)
 async def resource_roles(config_name: str):
     """列出该配置下出现过的角色（按最后更新时间倒序）。"""
