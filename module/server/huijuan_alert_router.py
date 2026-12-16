@@ -23,6 +23,7 @@ from typing import Any
 
 from fastapi import APIRouter
 from pydantic import BaseModel
+from module.base.path_safety import validate_component
 from module.logger import logger
 
 from module.server.huijuan_router import huijuan_board
@@ -71,6 +72,22 @@ def _save_alert_state(alert: dict) -> None:
         _write_state(state)
 
 
+def _update_alert_runtime(**runtime_fields) -> None:
+    """只合并后台轮询运行时状态，避免覆盖并发提交的用户配置变更。"""
+    with _lock:
+        state = _read_state()
+        current = state.get('huijuan_alert') or {}
+        current.setdefault('script', DEFAULT_SCRIPT)
+        current.setdefault('enabled', False)
+        current.setdefault('threshold', DEFAULT_THRESHOLD)
+        current.setdefault('interval_seconds', DEFAULT_INTERVAL)
+        current.setdefault('notified', {})
+        for key, value in runtime_fields.items():
+            current[key] = value
+        state['huijuan_alert'] = current
+        _write_state(state)
+
+
 @alert_app.get('/huijuan/alert/config')
 def read_alert_config() -> dict:
     alert = _alert_state()
@@ -97,11 +114,14 @@ class AlertConfigBody(BaseModel):
 def write_alert_config(body: AlertConfigBody) -> dict:
     threshold = min(99, max(50, int(body.threshold)))
     interval = min(3600, max(MIN_INTERVAL, int(body.interval_seconds)))
-    script = (body.script or DEFAULT_SCRIPT).strip() or DEFAULT_SCRIPT
-    alert = _alert_state()
-    alert.update(enabled=bool(body.enabled), threshold=threshold,
-                 interval_seconds=interval, script=script)
-    _save_alert_state(alert)
+    script = validate_component((body.script or DEFAULT_SCRIPT).strip() or DEFAULT_SCRIPT, field='script')
+    with _lock:
+        alert = _alert_state()
+        alert.update(enabled=bool(body.enabled), threshold=threshold,
+                     interval_seconds=interval, script=script)
+        state = _read_state()
+        state['huijuan_alert'] = alert
+        _write_state(state)
     logger.info(f'[huijuan-alert] 配置更新 enabled={alert["enabled"]} '
                 f'threshold={threshold} interval={interval}s script={script}')
     return read_alert_config()
@@ -160,19 +180,18 @@ def _check_once() -> None:
         board = huijuan_board(script, force=False)
     except Exception as exc:
         logger.warning(f'[huijuan-alert] 读板失败: {exc}'[:160])
-        alert['last_poll'] = time.time()          # 失败也计一次，避免密集重试
-        _save_alert_state(alert)
+        _update_alert_runtime(last_poll=time.time())  # 失败也计一次，避免密集重试
         return
-    alert['last_poll'] = time.time()
+    poll_ts = time.time()
 
     if not board.get('success'):
         # 游戏没开/桥接失败：如实记录，等下一轮（轮询而已，不打扰）
         logger.info(f'[huijuan-alert] 棋盘不可读: {board.get("error")}'[:160])
-        _save_alert_state(alert)
+        _update_alert_runtime(last_poll=poll_ts)
         return
 
     issue = int(board.get('issue') or 0)
-    notified: dict[str, float] = alert['notified']
+    notified: dict[str, float] = dict(alert['notified'])
     # 换期 → 清掉上期的去重 key（键以 "issue:" 开头）
     stale = [k for k in notified if not k.startswith(f'{issue}:')]
     for k in stale:
@@ -195,9 +214,10 @@ def _check_once() -> None:
             notified[key] = time.time()
             fired = True
 
+    updates: dict[str, Any] = {'last_poll': poll_ts, 'notified': notified}
     if fired:
-        alert['last_alert'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    _save_alert_state(alert)
+        updates['last_alert'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    _update_alert_runtime(**updates)
 
 
 def _loop() -> None:

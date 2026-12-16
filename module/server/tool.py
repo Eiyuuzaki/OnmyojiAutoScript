@@ -43,6 +43,11 @@ ALLOWED_OCR_MODE = set(field_options("ocr", "mode"))
 ALLOWED_LIST_DIRECTION = set(field_options("list", "direction"))
 ALLOWED_LIST_MODE = set(field_options("list", "type"))
 ALLOWED_SWIPE_MODE = set(field_options("swipe", "mode"))
+ALLOWED_IMAGE_METHOD = set(field_options("image", "method"))
+ALLOWED_OCR_METHOD = set(field_options("ocr", "method"))
+_RULE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_]+$")
+MAX_UPLOAD_IMAGE_BYTES = 16 * 1024 * 1024
+MAX_UPLOAD_IMAGES_PER_REQUEST = 20
 
 SESSION_IDLE_TIMEOUT_SECONDS = 10 * 60
 SESSION_SWEEP_INTERVAL_SECONDS = 30
@@ -91,6 +96,7 @@ class EmulatorCaptureSession:
         self._latest_frame = None
         self._latest_jpeg: bytes | None = None
         self._updated_at = 0.0
+        self._frame_seq = 0
         self._retry_count = 0
         self._max_retries = EMULATOR_CAPTURE_MAX_RETRIES
         self._last_error_at = 0.0
@@ -117,6 +123,7 @@ class EmulatorCaptureSession:
             self.state = "starting"
             self.error = ""
             self._updated_at = 0.0
+            self._frame_seq = 0
             self._retry_count = 0
             self._last_error_at = 0.0
             self._latest_frame = None
@@ -224,6 +231,7 @@ class EmulatorCaptureSession:
                         self._latest_frame = frame_bgr.copy()
                         self._latest_jpeg = buf.tobytes()
                         self._updated_at = time.time()
+                        self._frame_seq += 1
                         self._retry_count = 0
                         self.error = ""
                         self.state = "running"
@@ -248,6 +256,14 @@ class EmulatorCaptureSession:
             if self.state != "running" or self._latest_jpeg is None:
                 return None
             return bytes(self._latest_jpeg)
+
+    def latest_jpeg_if_newer(self, last_seq: int) -> tuple[bytes | None, int]:
+        with self._frame_lock:
+            if self.state != "running" or self._latest_jpeg is None:
+                return None, last_seq
+            if self._frame_seq <= last_seq:
+                return None, self._frame_seq
+            return bytes(self._latest_jpeg), self._frame_seq
 
     def capture_latest_frame(self, output_file: Path) -> None:
         with self._frame_lock:
@@ -295,6 +311,10 @@ class AnnotatorSession:
     def get_last_active_at(self) -> float:
         with self.lock:
             return self.last_active_at
+
+    def get_image(self, image_id: str) -> SessionImage | None:
+        with self.lock:
+            return self.images.get(image_id)
 
     def shutdown(self) -> None:
         self.capture_session.stop(clear_error=True)
@@ -371,6 +391,18 @@ class AnnotatorManager:
         )
         ANNOTATOR_ROOT.mkdir(parents=True, exist_ok=True)
         self._cleanup_thread.start()
+
+    def shutdown(self) -> None:
+        self._cleanup_stop.set()
+        with self._lock:
+            session_ids = list(self._sessions.keys())
+        for session_id in session_ids:
+            try:
+                self.close_session(session_id, reason="shutdown")
+            except Exception:
+                logger.exception(f"[annotator] shutdown close failed, session={session_id}")
+        if self._cleanup_thread.is_alive() and self._cleanup_thread is not threading.current_thread():
+            self._cleanup_thread.join(timeout=2.0)
 
     def _session_cleanup_loop(self) -> None:
         while not self._cleanup_stop.wait(self._session_sweep_interval):
@@ -540,6 +572,8 @@ class AnnotatorManager:
 
     def save_uploaded_images_base64(self, session_id: str, images_payload: list[dict[str, Any]]) -> list[dict[str, Any]]:
         session = self._get_session(session_id)
+        if len(images_payload) > MAX_UPLOAD_IMAGES_PER_REQUEST:
+            raise AnnotatorError("too_many_images", f"单次最多上传 {MAX_UPLOAD_IMAGES_PER_REQUEST} 张图片", 400)
         results: list[dict[str, Any]] = []
         for payload in images_payload:
             filename = str(payload.get("name", "")).strip()
@@ -557,10 +591,15 @@ class AnnotatorManager:
             target = session.upload_dir / image_name
             if "," in content_base64:
                 content_base64 = content_base64.split(",", 1)[1]
+            # Base64 编码后长度约为原字节 4/3，解码前即限制以防 OOM。
+            if len(content_base64) > (MAX_UPLOAD_IMAGE_BYTES * 4 // 3) + 16:
+                raise AnnotatorError("image_too_large", f"图片超过大小上限: {filename}", 413)
             try:
-                content = base64.b64decode(content_base64)
+                content = base64.b64decode(content_base64, validate=True)
             except Exception as e:
                 raise AnnotatorError("invalid_image_data", f"图片编码解析失败: {filename}", 400) from e
+            if len(content) > MAX_UPLOAD_IMAGE_BYTES:
+                raise AnnotatorError("image_too_large", f"图片超过大小上限: {filename}", 413)
             target.write_bytes(content)
             image = session.add_image(target, "upload", filename)
             results.append(image.to_dict(session_id))
@@ -575,7 +614,7 @@ class AnnotatorManager:
 
     def get_image_file(self, session_id: str, image_id: str) -> Path:
         session = self._get_session(session_id)
-        image = session.images.get(image_id)
+        image = session.get_image(image_id)
         if image is None:
             raise AnnotatorError("image_not_found", f"图片不存在: {image_id}", 404)
         return image.path
@@ -644,6 +683,10 @@ class AnnotatorManager:
         session = self._get_session(session_id)
         return session.capture_session.latest_jpeg()
 
+    def latest_emulator_frame_if_newer(self, session_id: str, last_seq: int) -> tuple[bytes | None, int]:
+        session = self._get_session(session_id)
+        return session.capture_session.latest_jpeg_if_newer(last_seq)
+
     def capture_from_emulator(self, session_id: str) -> dict[str, Any]:
         session = self._get_session(session_id)
         target = session.capture_dir / f"capture_{int(time.time() * 1000)}.png"
@@ -671,6 +714,8 @@ class AnnotatorManager:
             x, y, w, h = [float(p) for p in parts]
         except ValueError as e:
             raise AnnotatorError("invalid_roi", "ROI 必须是数字", 400) from e
+        if not all(np.isfinite(v) for v in (x, y, w, h)):
+            raise AnnotatorError("invalid_roi", "ROI 必须为有限数值", 400)
         if w <= 0 or h <= 0:
             raise AnnotatorError("invalid_roi", "ROI 的宽高必须大于 0", 400)
         return ",".join(
@@ -682,29 +727,46 @@ class AnnotatorManager:
             ]
         )
 
+    @staticmethod
+    def _validate_rule_identifier(value: Any, field: str) -> str:
+        text = str(value or "").strip()
+        if not text:
+            raise AnnotatorError("invalid_rule", f"{field} 不能为空", 400)
+        if not _RULE_IDENTIFIER_RE.fullmatch(text):
+            raise AnnotatorError("invalid_rule", f"{field} 只能包含字母、数字和下划线", 400)
+        return text
+
+    @staticmethod
+    def _sanitize_description(value: Any) -> str:
+        text = str(value or "").replace("\r", " ").replace("\n", " ").replace("\u2028", " ").replace("\u2029", " ")
+        return text.strip()
+
     def _normalize_image_rules(self, rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
         normalized: list[dict[str, Any]] = []
         for index, rule in enumerate(rules):
-            item_name = str(rule.get("itemName", "")).strip()
-            if not item_name:
-                raise AnnotatorError("invalid_rule", f"第 {index + 1} 条规则缺少 itemName", 400)
+            item_name = self._validate_rule_identifier(rule.get("itemName", ""), f"第 {index + 1} 条规则 itemName")
             image_name = str(rule.get("imageName", "")).strip() or f"{item_name}.png"
+            if Path(image_name).is_absolute() or ".." in Path(image_name).parts or any(c in "\r\n\"'\\:" for c in image_name):
+                raise AnnotatorError("invalid_rule", f"第 {index + 1} 条规则 imageName 非法", 400)
             threshold_value = rule.get("threshold", 0.8)
             try:
                 threshold = float(threshold_value)
             except (TypeError, ValueError) as e:
                 raise AnnotatorError("invalid_rule", f"第 {index + 1} 条规则 threshold 非法", 400) from e
-            if threshold < 0 or threshold > 1:
+            if not np.isfinite(threshold) or threshold < 0 or threshold > 1:
                 raise AnnotatorError("invalid_rule", f"第 {index + 1} 条规则 threshold 必须在 0-1", 400)
+            method = str(rule.get("method", field_default("image", "method", "Template matching"))).strip() or field_default("image", "method", "Template matching")
+            if ALLOWED_IMAGE_METHOD and method not in ALLOWED_IMAGE_METHOD:
+                raise AnnotatorError("invalid_rule", f"第 {index + 1} 条规则 method 不支持: {method}", 400)
             normalized.append(
                 {
                     "itemName": item_name,
                     "imageName": image_name,
                     "roiFront": self._parse_roi(str(rule.get("roiFront", ""))),
                     "roiBack": self._parse_roi(str(rule.get("roiBack", ""))),
-                    "method": str(rule.get("method", field_default("image", "method", "Template matching"))).strip() or field_default("image", "method", "Template matching"),
+                    "method": method,
                     "threshold": threshold,
-                    "description": str(rule.get("description", "")).strip(),
+                    "description": self._sanitize_description(rule.get("description", "")),
                 }
             )
         return normalized
@@ -712,21 +774,22 @@ class AnnotatorManager:
     def _normalize_ocr_rules(self, rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
         normalized: list[dict[str, Any]] = []
         for index, rule in enumerate(rules):
-            item_name = str(rule.get("itemName", "")).strip()
-            if not item_name:
-                raise AnnotatorError("invalid_rule", f"第 {index + 1} 条规则缺少 itemName", 400)
+            item_name = self._validate_rule_identifier(rule.get("itemName", ""), f"第 {index + 1} 条规则 itemName")
             mode = str(rule.get("mode", field_default("ocr", "mode", "Single"))).strip() or field_default("ocr", "mode", "Single")
             if mode not in ALLOWED_OCR_MODE:
                 raise AnnotatorError("invalid_rule", f"第 {index + 1} 条规则 mode 不支持: {mode}", 400)
+            method = str(rule.get("method", field_default("ocr", "method", "Default"))).strip() or field_default("ocr", "method", "Default")
+            if ALLOWED_OCR_METHOD and method not in ALLOWED_OCR_METHOD:
+                raise AnnotatorError("invalid_rule", f"第 {index + 1} 条规则 method 不支持: {method}", 400)
             normalized.append(
                 {
                     "itemName": item_name,
                     "roiFront": self._parse_roi(str(rule.get("roiFront", ""))),
                     "roiBack": self._parse_roi(str(rule.get("roiBack", ""))),
                     "mode": mode,
-                    "method": str(rule.get("method", field_default("ocr", "method", "Default"))).strip() or field_default("ocr", "method", "Default"),
+                    "method": method,
                     "keyword": str(rule.get("keyword", "")).strip(),
-                    "description": str(rule.get("description", "")).strip(),
+                    "description": self._sanitize_description(rule.get("description", "")),
                 }
             )
         return normalized
@@ -734,15 +797,13 @@ class AnnotatorManager:
     def _normalize_click_rules(self, rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
         normalized: list[dict[str, Any]] = []
         for index, rule in enumerate(rules):
-            item_name = str(rule.get("itemName", "")).strip()
-            if not item_name:
-                raise AnnotatorError("invalid_rule", f"第 {index + 1} 条点击规则缺少 itemName", 400)
+            item_name = self._validate_rule_identifier(rule.get("itemName", ""), f"第 {index + 1} 条点击规则 itemName")
             normalized.append(
                 {
                     "itemName": item_name,
                     "roiFront": self._parse_roi(str(rule.get("roiFront", ""))),
                     "roiBack": self._parse_roi(str(rule.get("roiBack", ""))),
-                    "description": str(rule.get("description", "")).strip(),
+                    "description": self._sanitize_description(rule.get("description", "")),
                 }
             )
         return normalized
@@ -750,9 +811,7 @@ class AnnotatorManager:
     def _normalize_swipe_rules(self, rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
         normalized: list[dict[str, Any]] = []
         for index, rule in enumerate(rules):
-            item_name = str(rule.get("itemName", "")).strip()
-            if not item_name:
-                raise AnnotatorError("invalid_rule", f"第 {index + 1} 条滑动规则缺少 itemName", 400)
+            item_name = self._validate_rule_identifier(rule.get("itemName", ""), f"第 {index + 1} 条滑动规则 itemName")
             mode = str(rule.get("mode", field_default("swipe", "mode", "default"))).strip() or field_default("swipe", "mode", "default")
             if mode not in ALLOWED_SWIPE_MODE:
                 raise AnnotatorError("invalid_rule", f"第 {index + 1} 条滑动规则 mode 不支持: {mode}", 400)
@@ -762,7 +821,7 @@ class AnnotatorManager:
                     "roiFront": self._parse_roi(str(rule.get("roiFront", ""))),
                     "roiBack": self._parse_roi(str(rule.get("roiBack", ""))),
                     "mode": mode,
-                    "description": str(rule.get("description", "")).strip(),
+                    "description": self._sanitize_description(rule.get("description", "")),
                 }
             )
         return normalized
@@ -770,9 +829,7 @@ class AnnotatorManager:
     def _normalize_long_click_rules(self, rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
         normalized: list[dict[str, Any]] = []
         for index, rule in enumerate(rules):
-            item_name = str(rule.get("itemName", "")).strip()
-            if not item_name:
-                raise AnnotatorError("invalid_rule", f"第 {index + 1} 条长按规则缺少 itemName", 400)
+            item_name = self._validate_rule_identifier(rule.get("itemName", ""), f"第 {index + 1} 条长按规则 itemName")
             try:
                 duration = int(rule.get("duration", field_default("long_click", "duration", 1000)))
             except (TypeError, ValueError) as e:
@@ -785,7 +842,7 @@ class AnnotatorManager:
                     "roiFront": self._parse_roi(str(rule.get("roiFront", ""))),
                     "roiBack": self._parse_roi(str(rule.get("roiBack", ""))),
                     "duration": duration,
-                    "description": str(rule.get("description", "")).strip(),
+                    "description": self._sanitize_description(rule.get("description", "")),
                 }
             )
         return normalized
@@ -794,9 +851,7 @@ class AnnotatorManager:
         if not list_meta:
             raise AnnotatorError("invalid_rule", "list 规则缺少 list_meta", 400)
 
-        list_name = str(list_meta.get("name", "")).strip()
-        if not list_name:
-            raise AnnotatorError("invalid_rule", "list_meta.name 不能为空", 400)
+        list_name = self._validate_rule_identifier(list_meta.get("name", ""), "list_meta.name")
 
         direction = str(list_meta.get("direction", field_default("list", "direction", "vertical"))).strip() or field_default("list", "direction", "vertical")
         if direction not in ALLOWED_LIST_DIRECTION:
@@ -825,7 +880,7 @@ class AnnotatorManager:
             "direction": direction,
             "type": list_type,
             "roiBack": roi_back,
-            "description": str(list_meta.get("description", "")).strip(),
+            "description": self._sanitize_description(list_meta.get("description", "")),
             "list": normalized_items,
         }
 
@@ -1153,7 +1208,7 @@ class AnnotatorManager:
 
     @staticmethod
     def _load_session_bgr_image(session: AnnotatorSession, image_id: str) -> tuple[np.ndarray, Path]:
-        image = session.images.get(image_id)
+        image = session.get_image(image_id)
         if image is None:
             raise AnnotatorError("image_not_found", f"图片不存在: {image_id}", 404)
         if not image.path.exists():
@@ -1387,7 +1442,7 @@ class AnnotatorManager:
         roi: str,
     ) -> dict[str, Any]:
         session = self._get_session(session_id)
-        image = session.images.get(image_id)
+        image = session.get_image(image_id)
         if image is None:
             raise AnnotatorError("image_not_found", f"图片不存在: {image_id}", 404)
 
@@ -1439,8 +1494,6 @@ class AnnotatorManager:
 
 
 annotator_manager = AnnotatorManager()
-
-
 
 
 

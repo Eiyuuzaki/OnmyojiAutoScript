@@ -30,6 +30,7 @@ class CustomNotificationTests(unittest.TestCase):
     def setUp(self):
         self.env = {notify.CUSTOM_ENABLED_ENV: 'true', notify.CUSTOM_ALLOWED_HOSTS_ENV: ''}
         self.add_patch(patch.dict(os.environ, self.env))
+        self.add_patch(patch('module.server.config_manager.ConfigManager.all_script_files', return_value=['oas1']))
         self.dns = self.add_patch(patch.object(notify.socket, 'getaddrinfo', return_value=records(PUBLIC)))
         self.tls = self.add_patch(patch.object(notify, 'HTTPSConnection'))
         self.http = self.add_patch(patch.object(notify, 'HTTPConnection'))
@@ -261,6 +262,36 @@ class CustomNotificationTests(unittest.TestCase):
 
 
 class NotificationStateTests(unittest.TestCase):
+    def test_saved_script_drives_notifications_unless_explicitly_overridden(self):
+        with TemporaryDirectory() as root, patch.object(notify_router, 'STATE_PATH', Path(root) / 'state.json'), \
+                patch.object(notify_router, '_config_wrapper'), \
+                patch.object(notify_router, '_notifier_of') as provider:
+            body = notify_router.NotifyConfigBody(cycle_hours=72)
+            notify_router.write_config(script='secondary', body=body)
+            self.assertEqual(notify_router._read_state()['cycle_hours'], 48)
+            notify_router.test_notify()
+            provider.assert_called_once_with('secondary')
+            notify_router.test_notify(script='other')
+            provider.assert_called_with('other')
+            self.assertEqual(notify_router._read_state()['script'], 'secondary')
+
+    def test_alert_poll_keeps_settings_saved_while_reading_board(self):
+        from module.server import huijuan_alert_router as alerts
+
+        def read_board(script, force):
+            alerts.write_alert_config(alerts.AlertConfigBody(enabled=False, threshold=95, script='new'))
+            return {'success': True, 'issue': 7, 'scrolls': []}
+
+        with TemporaryDirectory() as root, patch.object(notify_router, 'STATE_PATH', Path(root) / 'state.json'), \
+                patch.object(alerts, 'huijuan_board', side_effect=read_board):
+            alerts.write_alert_config(alerts.AlertConfigBody(enabled=True, threshold=70, script='old'))
+            alerts._check_once()
+            saved = alerts.read_alert_config()
+            self.assertFalse(saved['enabled'])
+            self.assertEqual(saved['threshold'], 95)
+            self.assertEqual(saved['script'], 'new')
+            self.assertIsNotNone(saved['last_poll'])
+
     def test_interrupted_save_preserves_previous_state(self):
         with TemporaryDirectory() as root, patch.object(notify_router, 'STATE_PATH', Path(root) / 'state.json'):
             previous = {'notified': 'test:1', 'cycle_hours': 8}

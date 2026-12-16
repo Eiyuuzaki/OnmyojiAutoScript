@@ -2,6 +2,7 @@
 import inspect
 import json
 import logging
+import threading
 import time
 from datetime import date
 from pathlib import Path
@@ -21,6 +22,11 @@ API_LOGGER_NAME = "oas.api"
 _TEXT_PREVIEW_LIMIT = 240
 _LIST_PREVIEW_LIMIT = 20
 _DICT_PREVIEW_LIMIT = 200
+_SENSITIVE_KEY_TOKENS = (
+    "password", "token", "secret", "authorization",
+    "notify_config", "api_key", "next_hash", "keyfile", "certfile",
+)
+_handler_lock = threading.Lock()
 
 
 api_logger = logging.getLogger(API_LOGGER_NAME)
@@ -37,27 +43,28 @@ def _build_api_file_handler(log_file: str) -> logging.FileHandler:
 
 
 def ensure_api_logger() -> logging.Logger:
-    log_dir = Path("./log")
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_file = str(log_dir / f"{date.today().isoformat()}_api.txt")
+    with _handler_lock:
+        log_dir = Path("./log")
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = str(log_dir / f"{date.today().isoformat()}_api.txt")
 
-    current_handler = None
-    for handler in list(api_logger.handlers):
-        if getattr(handler, "_oas_api_handler", False):
-            if getattr(handler, "_oas_api_log_file", "") == log_file:
-                current_handler = handler
-                continue
-            api_logger.removeHandler(handler)
-            try:
-                handler.close()
-            except Exception:
-                pass
+        current_handler = None
+        for handler in list(api_logger.handlers):
+            if getattr(handler, "_oas_api_handler", False):
+                if getattr(handler, "_oas_api_log_file", "") == log_file:
+                    current_handler = handler
+                    continue
+                api_logger.removeHandler(handler)
+                try:
+                    handler.close()
+                except Exception:
+                    pass
 
-    if current_handler is None:
-        api_logger.addHandler(_build_api_file_handler(log_file))
+        if current_handler is None:
+            api_logger.addHandler(_build_api_file_handler(log_file))
 
-    api_logger.log_file = log_file
-    return api_logger
+        api_logger.log_file = log_file
+        return api_logger
 
 
 def _summarize_text(text: str) -> str | dict[str, Any]:
@@ -75,7 +82,14 @@ def _is_large_text_key(key: str) -> bool:
     return "base64" in lowered or "content" in lowered and "image" in lowered
 
 
+def _is_sensitive_key(key: str) -> bool:
+    lowered = str(key).lower()
+    return any(tok in lowered for tok in _SENSITIVE_KEY_TOKENS)
+
+
 def summarize_data(value: Any, *, key: str = "", depth: int = 0) -> Any:
+    if key and _is_sensitive_key(key):
+        return "***"
     if depth > 4:
         return "<max_depth>"
     if value is None or isinstance(value, (bool, int, float)):

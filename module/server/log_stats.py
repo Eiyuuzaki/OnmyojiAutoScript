@@ -5,10 +5,13 @@ import asyncio
 import copy
 import json
 import re
+import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from module.base.path_safety import PathSafetyError, safe_child_path, validate_component
 
 PROJECT_ROOT = Path.cwd().resolve()
 LOG_ROOT = (PROJECT_ROOT / "log").resolve()
@@ -449,12 +452,13 @@ class TodayLogCache:
 
 class LogStatsService:
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._today_cache: dict[str, TodayLogCache] = {}
         self._historical_cache: dict[tuple[str, str], HistoricalStatsCacheEntry] = {}
 
     @staticmethod
     def _normalize_script_name(script_name: str) -> str:
-        return str(script_name or "").strip()
+        return validate_component(str(script_name or "").strip(), field="script_name")
 
     @staticmethod
     def _resolve_log_script_name(script_name: str) -> str:
@@ -465,8 +469,11 @@ class LogStatsService:
         统计侧定位文件必须用同一规则，否则带下划线的配置永远找不到日志，
         表现为前端「暂无可选的历史统计日期」。
         """
+        script_name = validate_component(script_name, field="script_name")
         if '_' in script_name:
-            return script_name.split('_', 1)[0]
+            prefix = script_name.split('_', 1)[0]
+            if prefix:
+                return validate_component(prefix, field="script_name")
         return script_name
 
     def build_stats(self, script_name: str, target_day: date) -> dict[str, Any]:
@@ -478,13 +485,18 @@ class LogStatsService:
     def list_available_dates(self, script_name: str) -> dict[str, Any]:
         normalized = self._normalize_script_name(script_name)
         log_name = self._resolve_log_script_name(normalized)
+        accepted = {normalized, log_name}
         dates: set[str] = set()
         if LOG_ROOT.exists():
             for path in LOG_ROOT.iterdir():
-                if not path.is_file():
+                try:
+                    checked = safe_child_path(LOG_ROOT, path.name)
+                except PathSafetyError:
+                    continue
+                if not checked.is_file():
                     continue
 
-                matched = _LOG_FILE_RE.match(path.name)
+                matched = _LOG_FILE_RE.match(checked.name)
                 if not matched:
                     continue
 
@@ -494,7 +506,7 @@ class LogStatsService:
                 except ValueError:
                     continue
 
-                if matched.group("script") != log_name:
+                if matched.group("script") not in accepted:
                     continue
                 dates.add(day_text)
 
@@ -505,18 +517,18 @@ class LogStatsService:
 
     async def stream_events(self, script_name: str, target_day: date):
         normalized = self._normalize_script_name(script_name)
-        snapshot = self.build_stats(normalized, target_day)
+        snapshot = await asyncio.to_thread(self.build_stats, normalized, target_day)
         yield self._encode_sse("snapshot", snapshot)
 
-        last_signature = self._today_log_signature(normalized)
+        last_signature = await asyncio.to_thread(self._today_log_signature, normalized)
         last_snapshot = copy.deepcopy(snapshot)
         while True:
             await asyncio.sleep(POLL_INTERVAL_SECONDS)
-            current_signature = self._today_log_signature(normalized)
+            current_signature = await asyncio.to_thread(self._today_log_signature, normalized)
             if current_signature == last_signature:
                 continue
             last_signature = current_signature
-            current_snapshot = self.build_stats(normalized, target_day)
+            current_snapshot = await asyncio.to_thread(self.build_stats, normalized, target_day)
             payload = self._build_update_payload(normalized, last_snapshot, current_snapshot)
             if payload is None:
                 continue
@@ -524,22 +536,24 @@ class LogStatsService:
             yield self._encode_sse("update", payload)
 
     def _build_historical_stats(self, script_name: str, target_day: date) -> dict[str, Any]:
-        self._cleanup_historical_cache()
-        cache_key = (script_name, target_day.isoformat())
-        cached = self._historical_cache.get(cache_key)
-        if cached is not None and cached.expires_at > datetime.now():
-            return copy.deepcopy(cached.payload)
+        with self._lock:
+            self._cleanup_historical_cache()
+            cache_key = (script_name, target_day.isoformat())
+            cached = self._historical_cache.get(cache_key)
+            if cached is not None and cached.expires_at > datetime.now():
+                return copy.deepcopy(cached.payload)
 
-        payload = self._parse_log_file(self._log_path(script_name, target_day))
-        self._historical_cache[cache_key] = HistoricalStatsCacheEntry(
-            expires_at=datetime.now() + HISTORICAL_CACHE_TTL,
-            payload=copy.deepcopy(payload),
-        )
-        return payload
+            payload = self._parse_log_file(self._log_path(script_name, target_day))
+            self._historical_cache[cache_key] = HistoricalStatsCacheEntry(
+                expires_at=datetime.now() + HISTORICAL_CACHE_TTL,
+                payload=copy.deepcopy(payload),
+            )
+            return payload
 
     def _build_today_stats(self, script_name: str) -> dict[str, Any]:
-        cache = self._refresh_today_cache(script_name)
-        return copy.deepcopy(cache.snapshot)
+        with self._lock:
+            cache = self._refresh_today_cache(script_name)
+            return copy.deepcopy(cache.snapshot)
 
     def _cleanup_historical_cache(self) -> None:
         now = datetime.now()
@@ -616,9 +630,13 @@ class LogStatsService:
 
     @staticmethod
     def _log_path(script_name: str, target_day: date) -> Path:
-        # 日志文件名里的配置名同样在首个 '_' 处被截断（见 set_file_logger）
-        log_name = LogStatsService._resolve_log_script_name(script_name)
-        return LOG_ROOT / f"{target_day.isoformat()}_{log_name}.txt"
+        normalized = LogStatsService._normalize_script_name(script_name)
+        exact = safe_child_path(LOG_ROOT, f"{target_day.isoformat()}_{normalized}.txt")
+        if exact.exists():
+            return exact
+        # 日志文件名里的配置名在首个 '_' 处被截断（见 set_file_logger）
+        log_name = LogStatsService._resolve_log_script_name(normalized)
+        return safe_child_path(LOG_ROOT, f"{target_day.isoformat()}_{log_name}.txt")
 
     def _today_log_path(self, script_name: str) -> Path:
         return self._log_path(script_name, date.today())

@@ -234,7 +234,9 @@ class LogBrowserService:
             按日期从新到旧排序的日志文件索引列表。
         """
         normalized = normalize_script_name(script_name)
+        logger_alias = normalized.split("_", 1)[0] if "_" in normalized and normalized.split("_", 1)[0] else normalized
         files: list[LogFileInfo] = []
+        fallback_files: list[LogFileInfo] = []
         if not LOG_ROOT.exists():
             return files
 
@@ -251,19 +253,20 @@ class LogBrowserService:
             file_script = normalize_script_name(matched.group("script"))
             if file_script in _SYSTEM_LOG_NAMES:
                 continue
-            if file_script != normalized:
-                continue
-            files.append(
-                LogFileInfo(
-                    day=day,
-                    script_name=file_script,
-                    file_name=path.name,
-                    path=path.resolve(),
-                    size=path.stat().st_size,
-                )
+            info = LogFileInfo(
+                day=day,
+                script_name=file_script,
+                file_name=path.name,
+                path=path.resolve(),
+                size=path.stat().st_size,
             )
+            if file_script == normalized:
+                files.append(info)
+            elif logger_alias != normalized and file_script == logger_alias:
+                fallback_files.append(info)
 
-        return sorted(files, key=lambda item: (item.day, item.file_name), reverse=True)
+        chosen = files if files else fallback_files
+        return sorted(chosen, key=lambda item: (item.day, item.file_name), reverse=True)
 
     def read_window(
         self,
@@ -409,7 +412,9 @@ class LogBrowserService:
         while True:
             await asyncio.sleep(POLL_INTERVAL_SECONDS)
             try:
-                append = self._read_live_append(state, limit_lines, limit_bytes, MAX_LINE_BYTES)
+                append = await asyncio.to_thread(
+                    self._read_live_append, state, limit_lines, limit_bytes, MAX_LINE_BYTES
+                )
                 if append["lines"]:
                     state.offset = append["next_offset"]
                     state.line_no = append["next_line_no"]
@@ -431,7 +436,9 @@ class LogBrowserService:
 
                 # 当前 tail 的文件不是今天的文件且旧文件已经没有完整新行时, 切到当天文件。
                 today_file_name = self._today_file_name(normalized)
-                old_file_complete = not state.path.exists() or state.offset >= self._complete_line_offset(state.path)
+                old_file_complete = await asyncio.to_thread(
+                    lambda p=state.path, off=state.offset: (not p.exists()) or off >= self._complete_line_offset(p)
+                )
                 if state.file_name != today_file_name and old_file_complete:
                     new_path = (LOG_ROOT / today_file_name).resolve()
                     state = LiveState(
@@ -1164,7 +1171,14 @@ class LogBrowserService:
         Returns:
             `YYYY-MM-DD_<script>.txt` 格式文件名。
         """
-        return f"{date.today().isoformat()}_{normalize_script_name(script_name)}.txt"
+        normalized = normalize_script_name(script_name)
+        exact = f"{date.today().isoformat()}_{normalized}.txt"
+        if (LOG_ROOT / exact).exists() or "_" not in normalized:
+            return exact
+        prefix = normalized.split("_", 1)[0]
+        if prefix and prefix not in _SYSTEM_LOG_NAMES:
+            return f"{date.today().isoformat()}_{prefix}.txt"
+        return exact
 
     @staticmethod
     def _empty_window(

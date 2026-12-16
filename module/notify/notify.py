@@ -1,6 +1,7 @@
 """通知内容由渠道格式化，网络目的地由本机策略决定。"""
 import ipaddress
 import os
+import smtplib
 import socket
 import ssl
 import threading
@@ -271,6 +272,37 @@ class Notifier:
             port = int(config.get('port') or (465 if config.get('ssl') else 25))
             if (host, port) not in _allowed_custom_hosts():
                 raise CustomNotifyError('SMTP 目标需显式配置 OAS_NOTIFY_ALLOWED_HOSTS')
+            deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
+            _approved_ip(host, port, deadline, trusted=True)
+
+            def _bounded_prepare_url(
+                host: str,
+                user: str,
+                password: str,
+                port: int = 0,
+                ssl_flag: bool = None,
+                starttls: bool = False,
+                **kwargs,
+            ):
+                use_ssl = kwargs.get('ssl', ssl_flag)
+                if use_ssl is None and port == smtplib.SMTP_SSL_PORT:
+                    use_ssl = True
+                timeout = min(CONNECT_TIMEOUT_SECONDS, _remaining(deadline))
+                if use_ssl:
+                    provider._server = smtplib.SMTP_SSL(
+                        host, port, timeout=timeout, context=ssl.create_default_context()
+                    )
+                else:
+                    provider._server = smtplib.SMTP(host, port, timeout=timeout)
+                if starttls:
+                    provider._server.starttls(context=ssl.create_default_context())
+                try:
+                    provider._server.login(user=user, password=password)
+                except smtplib.SMTPException as exc:
+                    provider._server.close()
+                    raise ValueError(exc) from exc
+
+            provider._prepare_url = _bounded_prepare_url
             return provider.notify(**{**config, 'host': host, 'port': port})
         if name == 'gocqhttp' and config.get('access_token'):
             config['token'] = config['access_token']

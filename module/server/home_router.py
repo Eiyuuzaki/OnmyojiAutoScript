@@ -188,7 +188,7 @@ async def task_name_translate() -> dict:
 
 
 @home_app.get('/export_diagnostic')
-async def export_diagnostic(config_name: str = ''):
+def export_diagnostic(config_name: str = ''):
     from module.server.diagnostic import build_diagnostic_zip
     try:
         zip_path = build_diagnostic_zip(config_name)

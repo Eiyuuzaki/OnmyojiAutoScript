@@ -2,11 +2,15 @@
 # @author runhey
 # github https://github.com/runhey
 import json
+import ast
+import math
+import re
 import numpy as np
 
 from tqdm.contrib.concurrent import process_map
 from pathlib import Path
 
+from module.config.atomicwrites import atomic_write
 from module.logger import logger
 
 MODULE_FOLDER = 'tasks'
@@ -27,6 +31,105 @@ from module.atom.list import RuleList
 """
 IMPORT_EXP = IMPORT_EXP.strip().split('MODULE_FOLDER') + ['']
 
+_IDENTIFIER_RE = re.compile(r'^[A-Za-z0-9_]+$')
+_ALLOWED_RULE_CALLS = frozenset({
+    'RuleImage', 'RuleFrame', 'Image', 'Ocr', 'Click',
+    'RuleClick', 'RuleScatter', 'RuleLongClick', 'RuleSwipe',
+    'RuleOcr', 'RuleList',
+})
+
+
+def _safe_identifier(value: object, *, field: str = 'itemName') -> str:
+    text = str(value or '').strip()
+    if not text or not _IDENTIFIER_RE.fullmatch(text):
+        raise ValueError(f'Invalid identifier for {field}: {value!r}')
+    return text
+
+
+def _safe_comment(value: object) -> str:
+    text = str(value or '').replace('\r', ' ').replace('\n', ' ').replace('\u2028', ' ').replace('\u2029', ' ')
+    return text.strip()
+
+
+def _safe_str(value: object) -> str:
+    return json.dumps(str(value if value is not None else ''), ensure_ascii=False)
+
+
+def _safe_roi_tuple(value: object, *, field: str = 'roi') -> str:
+    if not isinstance(value, str):
+        raise ValueError(f'Invalid {field}: {value!r}')
+    parts = [p.strip() for p in value.split(',')]
+    if len(parts) != 4:
+        raise ValueError(f'Invalid {field} tuple length: {value!r}')
+    formatted = []
+    for part in parts:
+        num = float(part)
+        if not math.isfinite(num):
+            raise ValueError(f'Non-finite {field} value: {value!r}')
+        if '.' in part and not num.is_integer():
+            formatted.append(str(num))
+        else:
+            formatted.append(str(int(num)) if '.' not in part else str(num))
+    return ', '.join(formatted)
+
+
+def _safe_float(value: object, *, field: str) -> str:
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f'Non-finite {field}: {value!r}')
+    return repr(num)
+
+
+def _safe_int(value: object, *, field: str) -> str:
+    if isinstance(value, bool):
+        raise ValueError(f'Boolean not allowed for {field}')
+    return str(int(value))
+
+
+def _validate_generated_ast(source: str) -> None:
+    """Verify generated assets.py only contains safe imports and rule assignments."""
+    tree = ast.parse(source)
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            if node.module is None or not node.module.startswith('module.atom.'):
+                raise ValueError(f'Unexpected import module in generated assets: {node.module!r}')
+            continue
+        if isinstance(node, ast.ClassDef):
+            if node.bases or node.keywords or node.decorator_list:
+                raise ValueError('Unexpected class metadata in generated assets')
+            for stmt in node.body:
+                if isinstance(stmt, ast.Pass):
+                    continue
+                if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+                    raise ValueError(f'Disallowed statement in generated assets class: {ast.dump(stmt)}')
+                _validate_value_node(stmt.value)
+            continue
+        raise ValueError(f'Disallowed top-level statement in generated assets: {ast.dump(node)}')
+
+
+def _validate_value_node(node: ast.AST) -> None:
+    if isinstance(node, ast.Constant):
+        return
+    if isinstance(node, ast.Name):
+        return
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)) and isinstance(node.operand, ast.Constant):
+        return
+    if isinstance(node, (ast.Tuple, ast.List)):
+        for elt in node.elts:
+            _validate_value_node(elt)
+        return
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name) or node.func.id not in _ALLOWED_RULE_CALLS:
+            raise ValueError(f'Disallowed call in generated assets: {ast.dump(node)}')
+        for arg in node.args:
+            _validate_value_node(arg)
+        for kw in node.keywords:
+            if kw.arg is None:
+                raise ValueError('Star-kwargs not allowed in generated assets')
+            _validate_value_node(kw.value)
+        return
+    raise ValueError(f'Disallowed expression in generated assets: {ast.dump(node)}')
+
 
 def name_transform(name: str) -> str:
     """
@@ -35,6 +138,7 @@ def name_transform(name: str) -> str:
     :param name: 任务名
     :return: 转换后的名称
     """
+    name = _safe_identifier(name, field='name')
     if name.isupper():
         return name
     if name.islower():
@@ -67,16 +171,18 @@ class ImageExtractor:
         :param item:
         :return:
         """
-        description: str = f'\t# {item["description"]} \n'
+        description: str = f'\t# {_safe_comment(item.get("description", ""))} \n'
         profile = str(item.get("profile", "High"))
-        profile_arg = f'profile="{profile}", ' if profile in ("Default", "High", "More") else ''
-        name: str = f'\tI_{name_transform(item["itemName"])} = RuleImage(' \
-                    f'roi_front=({item["roiFront"]}), ' \
-                    f'roi_back=({item["roiBack"]}), ' \
-                    f'threshold={item["threshold"]}, ' \
-                    f'method="{item["method"]}", ' \
+        profile_arg = f'profile={_safe_str(profile)}, ' if profile in ("Default", "High", "More") else ''
+        item_name = _safe_identifier(item["itemName"], field="itemName")
+        image_file = f'./{self.image_path}/{item["imageName"]}'
+        name: str = f'\tI_{name_transform(item_name)} = RuleImage(' \
+                    f'roi_front=({_safe_roi_tuple(item["roiFront"], field="roiFront")}), ' \
+                    f'roi_back=({_safe_roi_tuple(item["roiBack"], field="roiBack")}), ' \
+                    f'threshold={_safe_float(item["threshold"], field="threshold")}, ' \
+                    f'method={_safe_str(item["method"])}, ' \
                     f'{profile_arg}' \
-                    f'file="./{self.image_path}/{item["imageName"]}")\n'
+                    f'file={_safe_str(image_file)})\n'
         return description + name
 
 
@@ -124,18 +230,19 @@ class ScatterExtractor:
 
     @staticmethod
     def extract_item(item) -> str:
-        description = f'\t# {item["description"]} \n'
+        description = f'\t# {_safe_comment(item.get("description", ""))} \n'
         points = ", ".join(
             f"({int(x)}, {int(y)})"
             for x, y in item["polygon"]
         )
-        name = f'\tC_{name_transform(item["itemName"])} = RuleScatter(' \
-               f'roi_front=({item["roiFront"]}), ' \
-               f'roi_back=({item["roiBack"]}), ' \
+        item_name = _safe_identifier(item["itemName"], field="itemName")
+        name = f'\tC_{name_transform(item_name)} = RuleScatter(' \
+               f'roi_front=({_safe_roi_tuple(item["roiFront"], field="roiFront")}), ' \
+               f'roi_back=({_safe_roi_tuple(item["roiBack"], field="roiBack")}), ' \
                f'polygon=[{points}], ' \
-               f'focus_count={int(item["focusCount"])}, ' \
+               f'focus_count={_safe_int(item["focusCount"], field="focusCount")}, ' \
                f'functional={bool(item.get("functional", False))}, ' \
-               f'name="{item["itemName"]}")\n'
+               f'name={_safe_str(item_name)})\n'
         return description + name
 
 
@@ -160,14 +267,15 @@ class ClickExtractor:
         :param item:
         :return:
         """
-        description: str = f'\t# {item["description"]} \n'
+        description: str = f'\t# {_safe_comment(item.get("description", ""))} \n'
         profile = str(item.get("profile", "Default"))
-        profile_arg = f'profile="{profile}", ' if profile in ("High", "More") else ''
-        name: str = f'\tC_{name_transform(item["itemName"])} = RuleClick(' \
-                    f'roi_front=({item["roiFront"]}), ' \
-                    f'roi_back=({item["roiBack"]}), ' \
+        profile_arg = f'profile={_safe_str(profile)}, ' if profile in ("High", "More") else ''
+        item_name = _safe_identifier(item["itemName"], field="itemName")
+        name: str = f'\tC_{name_transform(item_name)} = RuleClick(' \
+                    f'roi_front=({_safe_roi_tuple(item["roiFront"], field="roiFront")}), ' \
+                    f'roi_back=({_safe_roi_tuple(item["roiBack"], field="roiBack")}), ' \
                     f'{profile_arg}' \
-                    f'name="{item["itemName"]}")\n'
+                    f'name={_safe_str(item_name)})\n'
         return description + name
 
 
@@ -192,12 +300,13 @@ class LongClickExtractor:
         :param item:
         :return:
         """
-        description: str = f'\t# {item["description"]} \n'
-        name: str = f'\tL_{name_transform(item["itemName"])} = RuleLongClick(' \
-                    f'roi_front=({item["roiFront"]}), ' \
-                    f'roi_back=({item["roiBack"]}), ' \
-                    f'duration={item["duration"]}, ' \
-                    f'name="{item["itemName"]}")\n'
+        description: str = f'\t# {_safe_comment(item.get("description", ""))} \n'
+        item_name = _safe_identifier(item["itemName"], field="itemName")
+        name: str = f'\tL_{name_transform(item_name)} = RuleLongClick(' \
+                    f'roi_front=({_safe_roi_tuple(item["roiFront"], field="roiFront")}), ' \
+                    f'roi_back=({_safe_roi_tuple(item["roiBack"], field="roiBack")}), ' \
+                    f'duration={_safe_int(item["duration"], field="duration")}, ' \
+                    f'name={_safe_str(item_name)})\n'
         return description + name
 
 
@@ -222,12 +331,13 @@ class SwipeExtractor:
         :param item:
         :return:
         """
-        description: str = f'\t# {item["description"]} \n'
-        name: str = f'\tS_{name_transform(item["itemName"])} = RuleSwipe(' \
-                    f'roi_front=({item["roiFront"]}), ' \
-                    f'roi_back=({item["roiBack"]}), ' \
-                    f'mode="{item["mode"]}", ' \
-                    f'name="{item["itemName"]}")\n'
+        description: str = f'\t# {_safe_comment(item.get("description", ""))} \n'
+        item_name = _safe_identifier(item["itemName"], field="itemName")
+        name: str = f'\tS_{name_transform(item_name)} = RuleSwipe(' \
+                    f'roi_front=({_safe_roi_tuple(item["roiFront"], field="roiFront")}), ' \
+                    f'roi_back=({_safe_roi_tuple(item["roiBack"], field="roiBack")}), ' \
+                    f'mode={_safe_str(item["mode"])}, ' \
+                    f'name={_safe_str(item_name)})\n'
         return description + name
 
 
@@ -252,14 +362,15 @@ class OcrExtractor:
         :param item:
         :return:
         """
-        description: str = f'\t# {item["description"]} \n'
-        name: str = f'\tO_{name_transform(item["itemName"])} = RuleOcr(' \
-                    f'roi=({item["roiFront"]}), ' \
-                    f'area=({item["roiBack"]}), ' \
-                    f'mode="{item["mode"]}", ' \
-                    f'method="{item["method"]}", ' \
-                    f'keyword="{item["keyword"]}", ' \
-                    f'name="{item["itemName"]}")\n'
+        description: str = f'\t# {_safe_comment(item.get("description", ""))} \n'
+        item_name = _safe_identifier(item["itemName"], field="itemName")
+        name: str = f'\tO_{name_transform(item_name)} = RuleOcr(' \
+                    f'roi=({_safe_roi_tuple(item["roiFront"], field="roiFront")}), ' \
+                    f'area=({_safe_roi_tuple(item["roiBack"], field="roiBack")}), ' \
+                    f'mode={_safe_str(item["mode"])}, ' \
+                    f'method={_safe_str(item["method"])}, ' \
+                    f'keyword={_safe_str(item["keyword"])}, ' \
+                    f'name={_safe_str(item_name)})\n'
         return description + name
 
 
@@ -297,20 +408,23 @@ class ListExtractor:
         width, height = 0, 0
         array: list = []
         for item in items:
-            roi_front = item["roiFront"].split(",")
+            roi_front = [float(p.strip()) for p in str(item["roiFront"]).split(",")]
+            if len(roi_front) != 4 or not all(math.isfinite(v) for v in roi_front):
+                raise ValueError(f'Invalid list item roiFront: {item.get("roiFront")!r}')
             width += int(roi_front[2])
             height += int(roi_front[3])
-            array.append(f'"{item["itemName"]}"')
+            array.append(_safe_str(item["itemName"]))
         width = int(width / len(items))
         height = int(height / len(items))
         array = ', '.join(array)
 
-        description: str = f'\t# {data["description"]} \n'
-        name: str = f'\tL_{name_transform(data["name"])} = RuleList(' \
-                    f'folder="./{str(self.image_path)}", ' \
-                    f'direction="{data["direction"]}", ' \
-                    f'mode="{data["type"]}", ' \
-                    f'roi_back=({data["roiBack"]}), ' \
+        description: str = f'\t# {_safe_comment(data.get("description", ""))} \n'
+        list_name = _safe_identifier(data["name"], field="name")
+        name: str = f'\tL_{name_transform(list_name)} = RuleList(' \
+                    f'folder={_safe_str(f"./{str(self.image_path)}")}, ' \
+                    f'direction={_safe_str(data["direction"])}, ' \
+                    f'mode={_safe_str(data["type"])}, ' \
+                    f'roi_back=({_safe_roi_tuple(data["roiBack"], field="roiBack")}), ' \
                     f'size=({width}, {height}), ' \
                     f'\n\t\t\t\t\t array=[{str(array)}])\n'
         return description + name
@@ -325,7 +439,7 @@ class AssetsExtractor:
         """
 
         self.task_path = Path(task_path)
-        self.task_name = self.task_path.name
+        self.task_name = _safe_identifier(self.task_path.name, field='task_name')
         self.assets_file = self.task_path / ASSETS_FILE
 
         self.class_name = f'\nclass {self.task_name}Assets: \n'
@@ -442,7 +556,8 @@ class AssetsExtractor:
         将自身的_resule写入文件
         :return:
         """
-        with open(self.assets_file, 'w', encoding='utf-8', newline='\n') as f:
+        _validate_generated_ast(self._result)
+        with atomic_write(self.assets_file, overwrite=True, encoding='utf-8', newline='\n') as f:
             f.write(self._result)
 
     def extract(self) -> str:

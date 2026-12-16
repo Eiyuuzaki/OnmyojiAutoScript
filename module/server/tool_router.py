@@ -139,7 +139,7 @@ async def annotator_close_session_beacon(session_id: str, reason: str = "pagehid
         _raise_annotator_error(e)
 
 @tool_app.post('/annotator/api/images/upload')
-async def annotator_upload_images(data: UploadImagesBody):
+def annotator_upload_images(data: UploadImagesBody):
     try:
         images = annotator_manager.save_uploaded_images_base64(
             data.session_id,
@@ -316,7 +316,7 @@ async def annotator_capture_frame(data: SessionBody):
 
 
 @tool_app.post('/annotator/api/rules/test')
-async def annotator_test_rule(data: RuleTestBody):
+def annotator_test_rule(data: RuleTestBody):
     try:
         result = annotator_manager.test_rule(
             session_id=data.session_id,
@@ -333,7 +333,7 @@ async def annotator_test_rule(data: RuleTestBody):
 
 
 @tool_app.post('/annotator/api/rules/save')
-async def annotator_save_rules(data: RuleSaveBody):
+def annotator_save_rules(data: RuleSaveBody):
     try:
         result = annotator_manager.save_rules_and_generate(
             session_id=data.session_id,
@@ -350,7 +350,7 @@ async def annotator_save_rules(data: RuleSaveBody):
 
 
 @tool_app.post('/annotator/api/images/crop-save')
-async def annotator_crop_save(data: CropSaveBody):
+def annotator_crop_save(data: CropSaveBody):
     try:
         result = annotator_manager.save_cropped_image(
             session_id=data.session_id,
@@ -368,12 +368,14 @@ async def annotator_crop_save(data: CropSaveBody):
 @tool_app.websocket('/annotator/ws/{session_id}')
 async def annotator_frame_ws(websocket: WebSocket, session_id: str):
     await websocket.accept()
+    last_seq = 0
     try:
         annotator_manager.get_session_snapshot(session_id)
         while True:
-            frame = annotator_manager.latest_emulator_frame(session_id)
+            frame, last_seq = annotator_manager.latest_emulator_frame_if_newer(session_id, last_seq)
             if frame:
                 await websocket.send_bytes(frame)
+                await asyncio.sleep(0.05)
                 continue
 
             status = annotator_manager.emulator_status(session_id)
@@ -412,5 +414,4 @@ async def annotator_frame_ws(websocket: WebSocket, session_id: str):
             await websocket.close(code=1011)
         except Exception:
             pass
-
 

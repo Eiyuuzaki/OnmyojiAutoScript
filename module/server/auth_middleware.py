@@ -3,6 +3,7 @@ import ipaddress
 import json
 import os
 import socket
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -142,6 +143,7 @@ class _StreamGuard:
         self.loop = asyncio.get_running_loop()
         self.cancel = anyio.CancelScope()
         self.active = self.revoked = self.started = self.closed = False
+        self.watched = self.monitor_started = False
 
     def revoke(self):
         # 写入来自线程池，收发路径必须先看到失效标记，不能等事件循环调度。
@@ -157,7 +159,9 @@ class _StreamGuard:
         self.active = True
         self.service = self.middleware.service or get_auth_service()
         self.service.watch_stream(self.digest, self.revoke)
+        self.watched = True
         self.middleware._start_monitor(self.service)
+        self.monitor_started = True
         # 先订阅再复核，避免握手与首次发送之间漏掉撤销。
         await run_in_threadpool(self.service.refresh_streams)
 
@@ -204,8 +208,12 @@ class _StreamGuard:
             finally:
                 if self.active:
                     self.active = False
-                    self.service.unwatch_stream(self.digest, self.revoke)
-                    self.middleware._stop_monitor()
+                    if self.watched:
+                        self.watched = False
+                        self.service.unwatch_stream(self.digest, self.revoke)
+                    if self.monitor_started:
+                        self.monitor_started = False
+                        self.middleware._stop_monitor()
         if not self.revoked or self.closed:
             return
         self.closed = True
@@ -232,6 +240,7 @@ class AuthMiddleware:
         self.loopback_exempt = self._parse_loopback_exempt(loopback_exempt)
         self.allowed_networks, self.network_config_valid = self._parse_networks(allowed_networks)
         self._interface_names = None
+        self._interface_names_at = 0.0
         self._stream_count = 0
         self._monitor = None
 
@@ -241,8 +250,10 @@ class AuthMiddleware:
             self._monitor = asyncio.create_task(self._monitor_streams(service))
 
     def _stop_monitor(self):
+        if self._stream_count <= 0:
+            return
         self._stream_count -= 1
-        if not self._stream_count:
+        if not self._stream_count and self._monitor is not None:
             self._monitor.cancel()
             self._monitor = None
 
@@ -304,7 +315,8 @@ class AuthMiddleware:
             self.port if self.port is not None else configured.port
 
     def _local_interface_hostnames(self):
-        if self._interface_names is not None:
+        now = time.monotonic()
+        if self._interface_names is not None and now - self._interface_names_at < 60.0:
             return self._interface_names
         names = set()
         try:
@@ -326,6 +338,7 @@ class AuthMiddleware:
             except OSError:
                 pass
         self._interface_names = names
+        self._interface_names_at = now
         return names
 
     def _allowed_hostnames(self):

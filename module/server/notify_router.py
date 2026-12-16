@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import threading
-import uuid
 import time
 from datetime import datetime
 from pathlib import Path
@@ -50,6 +49,25 @@ def _config_wrapper(script_name: str):
     return mm.config_cache(script_name)
 
 
+def _default_script_name(script: str | None = None) -> str:
+    """解析默认脚本名：显式参数 → notify_state 保存的 script → 首个配置 → oas1。"""
+    if script and script.strip():
+        return script.strip()
+    saved = str(_read_state().get('script') or '').strip()
+    if saved:
+        return saved
+    try:
+        from module.server.config_manager import ConfigManager
+        names = ConfigManager.all_script_files()
+        if 'oas1' in names:
+            return 'oas1'
+        if names:
+            return names[0]
+    except Exception:
+        pass
+    return 'oas1'
+
+
 def _notifier_of(script_name: str) -> Notifier:
     """按本家配置构建 Notifier（enable 由 notify_enable 决定）。"""
     wrapper = _config_wrapper(script_name)
@@ -60,15 +78,16 @@ def _notifier_of(script_name: str) -> Notifier:
 
 
 @notify_app.get('/notify/config')
-def read_config(script: str = 'oas1') -> dict:
-    error = _config_wrapper(script).model.script.error
+def read_config(script: str = '') -> dict:
+    target = _default_script_name(script)
+    error = _config_wrapper(target).model.script.error
     return {
         'success': True,
         'notify_enable': error.notify_enable,
         'notify_config': error.notify_config,
         'cycle_hours': int(_read_state().get('cycle_hours') or 6),
         'manual_card_type': _manual_card_type(),
-        'auto_card_type': _read_oas_card_type(script),
+        'auto_card_type': _read_oas_card_type(target),
     }
 
 
@@ -81,9 +100,10 @@ class NotifyConfigBody(BaseModel):
 
 
 @notify_app.put('/notify/config')
-def write_config(script: str = 'oas1', body: NotifyConfigBody = None) -> dict:
+def write_config(script: str = '', body: NotifyConfigBody = None) -> dict:
     if body is None:
         return {'success': False, 'error': '缺少请求体'}
+    target = _default_script_name(script)
     params = body.params or {}
     if 'provider' in params:
         raise HTTPException(400, '通知参数不能指定渠道')
@@ -97,7 +117,7 @@ def write_config(script: str = 'oas1', body: NotifyConfigBody = None) -> dict:
         cfg = {'provider': body.provider}
         cfg.update({k: v for k, v in params.items() if v not in (None, '')})
         config_yaml = yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False)
-    wrapper = _config_wrapper(script)
+    wrapper = _config_wrapper(target)
     with wrapper.transaction():
         wrapper.reload()
         error = wrapper.model.script.error
@@ -106,7 +126,8 @@ def write_config(script: str = 'oas1', body: NotifyConfigBody = None) -> dict:
         wrapper.save()
     with _lock:
         state = _read_state()
-        state['cycle_hours'] = body.cycle_hours
+        state['script'] = target
+        state['cycle_hours'] = max(1, min(48, int(body.cycle_hours or 6)))
         if body.manual_card_type is not None:
             state['manual_card_type'] = body.manual_card_type
         _write_state(state)
@@ -136,8 +157,8 @@ def list_providers() -> dict:
 
 
 @notify_app.post('/notify/test')
-def test_notify() -> dict:
-    notifier = _notifier_of('oas1')
+def test_notify(script: str = '') -> dict:
+    notifier = _notifier_of(_default_script_name(script))
     if not notifier.enable:
         return {'success': False, 'result': '通知未启用（notify_enable=false）'}
     ok = notifier.push(title='【OASX】通知测试',
@@ -145,93 +166,79 @@ def test_notify() -> dict:
     return {'success': bool(ok), 'result': '已发送' if ok else '发送失败，详见后端日志'}
 
 
-_FOSTER_SCRIPT = """
-import base64, json, sys, time
-import datetime as _dt
-_res = {}
-_p = __import__('Globals').player1
-_res['now'] = int(time.time())
-try:
-    _so = getattr(_p, 'set_other', None)
-    if isinstance(_so, dict) and _so:
-        _t = int(float(_so.get('t') or 0))
-        _item = _so.get('card_item')
-        _DC = sys.modules.get('DynamicConfigData')
-        _dcmod = getattr(_DC, 'DATA_CONSTANT', None) if _DC else None
-        _const = (_dcmod.data.get(643) or {}) if _dcmod else {}
-        _hours = (_const.get('value') or [6])[0]
-        try:
-            _hours = int(float(_hours))
-        except Exception:
-            _hours = 6
-        _end = _t + _hours * 3600
-        _res['foster'] = {'t': _t,
-                          'start_text': _dt.datetime.fromtimestamp(_t).strftime('%H:%M:%S'),
-                          'end_text': _dt.datetime.fromtimestamp(_end).strftime('%H:%M:%S'),
-                          'hours': _hours, 'card_item': str(_item),
-                          'remaining': max(0, _end - int(time.time()))}
-    else:
-        _res['foster'] = {'active': False}
-except Exception as e:
-    _res['foster'] = {'error': repr(e)[:150]}
-try:
-    import module.guild.GuildLogic as _GL
-    _lbs = getattr(_GL, 'lbs_info', None)
-    _slots = None
-    if _lbs is not None:
-        _slots = _lbs.get('ls_cards') if hasattr(_lbs, 'get') else getattr(_lbs, 'ls_cards', None)
-    _res['ls_cards'] = str(_slots)[:400]
-    if isinstance(_slots, (list, tuple)) and _slots:
-        _slot = _slots[0]
-        _card_id = _slot[0] if isinstance(_slot, (list, tuple)) and len(_slot) >= 2 else None
-        _start = int(float(_slot[1])) if _card_id is not None and len(_slot) >= 2 else 0
-        _cards = _p.myJiejieCardDataDict or {}
-        _card = _cards.get(_card_id)
-        if _card is not None:
-            _hours = int(float(getattr(_card, 'totalTime', 0) or 0))
-            _item = str(getattr(_card, 'itemid', ''))
-            _end = _start + _hours * 3600
-            _res['own'] = {'itemid': _item, 'hours': _hours,
-                           'start_text': _dt.datetime.fromtimestamp(_start).strftime('%H:%M:%S'),
-                           'end_text': _dt.datetime.fromtimestamp(_end).strftime('%H:%M:%S'),
-                           'remaining': max(0, _end - int(time.time()))}
-        else:
-            _res['own'] = {'unknown': True}
-    elif _slots is not None:
-        _res['own'] = {'empty': True, 'active': False}
-    else:
-        _res['own'] = {'unknown': True}
-except Exception as e:
-    _res['own'] = {'error': repr(e)[:200]}
-try:
-    import com.data.cdata.JJCard as _J
-    _names = {}
-    for _k in list(_J.data.keys()):
-        try:
-            _nm = str(_J.data[_k].get('name') or '')
-            if any(x in _nm for x in ('斗鱼', '太鼓', '太阴', '伞室内')):
-                _names[str(_k)] = _nm + '/' + str(_J.data[_k].get('star') or '') + '星'
-        except Exception:
-            continue
-    _res['card_names'] = _names
-except Exception as e:
-    _res['card_names'] = {}
-__OUT__ = base64.b64encode(json.dumps(_res, ensure_ascii=False, default=str).encode('utf-8', 'surrogatepass')).decode('ascii')
-"""
+_FOSTER_BODY = [
+    "import sys, time",
+    "import datetime as _dt",
+    "_p = __import__('Globals').player1",
+    "_res['now'] = int(time.time())",
+    "try:",
+    "    _so = getattr(_p, 'set_other', None)",
+    "    if isinstance(_so, dict) and _so:",
+    "        _t = int(float(_so.get('t') or 0))",
+    "        _item = _so.get('card_item')",
+    "        _DC = sys.modules.get('DynamicConfigData')",
+    "        _dcmod = getattr(_DC, 'DATA_CONSTANT', None) if _DC else None",
+    "        _const = (_dcmod.data.get(643) or {}) if _dcmod else {}",
+    "        _hours = (_const.get('value') or [6])[0]",
+    "        try:",
+    "            _hours = int(float(_hours))",
+    "        except Exception:",
+    "            _hours = 6",
+    "        _end = _t + _hours * 3600",
+    "        _res['foster'] = {'t': _t, 'start_text': _dt.datetime.fromtimestamp(_t).strftime('%H:%M:%S'), 'end_text': _dt.datetime.fromtimestamp(_end).strftime('%H:%M:%S'), 'hours': _hours, 'card_item': str(_item), 'remaining': max(0, _end - int(time.time()))}",
+    "    else:",
+    "        _res['foster'] = {'active': False}",
+    "except Exception as e:",
+    "    _res['foster'] = {'error': repr(e)[:150]}",
+    "try:",
+    "    import module.guild.GuildLogic as _GL",
+    "    _lbs = getattr(_GL, 'lbs_info', None)",
+    "    _slots = None",
+    "    if _lbs is not None:",
+    "        _slots = _lbs.get('ls_cards') if hasattr(_lbs, 'get') else getattr(_lbs, 'ls_cards', None)",
+    "    _res['ls_cards'] = str(_slots)[:400]",
+    "    if isinstance(_slots, (list, tuple)) and _slots:",
+    "        _slot = _slots[0]",
+    "        _card_id = _slot[0] if isinstance(_slot, (list, tuple)) and len(_slot) >= 2 else None",
+    "        _start = int(float(_slot[1])) if _card_id is not None and len(_slot) >= 2 else 0",
+    "        _cards = _p.myJiejieCardDataDict or {}",
+    "        _card = _cards.get(_card_id)",
+    "        if _card is not None:",
+    "            _hours = int(float(getattr(_card, 'totalTime', 0) or 0))",
+    "            _item = str(getattr(_card, 'itemid', ''))",
+    "            _end = _start + _hours * 3600",
+    "            _res['own'] = {'itemid': _item, 'hours': _hours, 'start_text': _dt.datetime.fromtimestamp(_start).strftime('%H:%M:%S'), 'end_text': _dt.datetime.fromtimestamp(_end).strftime('%H:%M:%S'), 'remaining': max(0, _end - int(time.time()))}",
+    "        else:",
+    "            _res['own'] = {'unknown': True}",
+    "    elif _slots is not None:",
+    "        _res['own'] = {'empty': True, 'active': False}",
+    "    else:",
+    "        _res['own'] = {'unknown': True}",
+    "except Exception as e:",
+    "    _res['own'] = {'error': repr(e)[:200]}",
+    "try:",
+    "    import com.data.cdata.JJCard as _J",
+    "    _names = {}",
+    "    for _k in list(_J.data.keys()):",
+    "        try:",
+    "            _nm = str(_J.data[_k].get('name') or '')",
+    "            if any(x in _nm for x in ('斗鱼', '太鼓', '太阴', '伞室内')):",
+    "                _names[str(_k)] = _nm + '/' + str(_J.data[_k].get('star') or '') + '星'",
+    "        except Exception:",
+    "            continue",
+    "    _res['card_names'] = _names",
+    "except Exception:",
+    "    _res['card_names'] = {}",
+]
 
 
 def _read_foster_full(bridge) -> dict | None:
     """读寄养(set_other+常量643)与自结界卡(GuildLogic.lbs_info)，含卡名映射。"""
-    import base64 as _b64
-    import json as _json
-    var = f'_foster_{uuid.uuid4().hex[:8]}'
-    code = _FOSTER_SCRIPT.replace('__OUT__', var)
     for _ in range(2):
         try:
-            bridge.exec(code)
-            raw = bridge.eval(var)
-            if raw and raw not in ('__ERR__', 'None'):
-                return _json.loads(_b64.b64decode(raw).decode('utf-8', 'replace'))
+            data = bridge.eval_json_block(_FOSTER_BODY, prefix='foster')
+            if isinstance(data, dict):
+                return data
         except Exception as exc:
             logger.warning(f'[notify] 寄养读取失败: {exc}'[:160])
         time.sleep(1)
@@ -286,7 +293,7 @@ def _read_reward_t(bridge) -> int | None:
 
 def _foster_check_once() -> None:
     """单轮检查：到期则用本家 Notifier 推送。"""
-    cfg_script = 'oas1'
+    cfg_script = _default_script_name()
     try:
         from module.server.activity_router import _ensure_bridge
         bridge = _ensure_bridge(cfg_script)
@@ -294,7 +301,7 @@ def _foster_check_once() -> None:
         if not reward_t:
             return
         state = _read_state()
-        cycle_hours = 6  # 寄养周期固定 6h
+        cycle_hours = max(1, min(48, int(state.get('cycle_hours') or 6)))
         harvest = reward_t + cycle_hours * 3600
         if time.time() < harvest:
             return
@@ -369,11 +376,11 @@ def stop_foster_loop(timeout: float = 5) -> bool:
 
 
 @notify_app.api_route('/notify/foster/refresh', methods=['GET', 'POST'])
-def foster_refresh() -> dict:
+def foster_refresh(script: str = '') -> dict:
     """OASX 页面刷新时调用：读一次当前寄养状态（含剩余时间）。"""
     from module.server.activity_router import _ensure_bridge
 
-    config_name = 'oas1'
+    config_name = _default_script_name(script)
     try:
         bridge = _ensure_bridge(config_name)
         data = _read_foster_full(bridge)
