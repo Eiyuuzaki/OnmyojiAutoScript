@@ -14,12 +14,12 @@ import threading
 import time
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
 from module.logger import logger
 
-from module.memory.bridge import FridaServerManager, MemoryBridge
+from module.memory.bridge import MemoryBridge
 from module.memory.huijuan_reader import HuijuanReader
-from module.server.device_router import _read_config_device
+from module.server.bridge_pool import bridge_pool
 
 huijuan_app = APIRouter()
 
@@ -27,68 +27,18 @@ CACHE_TTL = 20.0
 FAILURE_TTL = 3.0   # 读取失败的缓存时长：游戏恢复可读后尽快重试
 
 _lock = threading.RLock()
-_bridges: dict[str, MemoryBridge] = {}
 _cache: dict[str, tuple[float, dict]] = {}
 _refreshing: set[str] = set()
 
 
 def _resolve_device(config_name: str) -> tuple[str | None, str | None]:
-    """从配置里取 (serial, package)；auto/空 → None（由桥自动探测）。
-
-    config_name 可能不是调度器（采集器按设备挂载后资产目录会出现
-    "device" 这类非 config 目录名，canonical 会指过去）——读取设备
-    配置失败时回落：deploy 的 ResourceDeviceSerial（本机显式配置的
-    游戏设备）→ 全自动探测（多 adb 通道指向同一模拟器时会因
-    "无法唯一确定"失败）。
-    """
-    serial: str | None = None
-    package: str | None = None
-    try:
-        device = _read_config_device(config_name)
-        serial = str(device.get('serial', '') or '')
-        package = str(device.get('package_name', '') or '')
-    except HTTPException:
-        logger.warning(f'[huijuan] {config_name} 不是有效调度器，设备走全局配置')
-    if serial in ('', 'auto'):
-        serial = None
-    if package in ('', 'auto'):
-        package = None
-    if serial is None:
-        try:
-            from module.server.setting import State
-            global_serial = getattr(State.deploy_config, 'ResourceDeviceSerial', None)
-            if global_serial:
-                serial = str(global_serial)
-        except Exception as e:
-            logger.warning(f'[huijuan] 读取全局设备配置失败: {e}')
-    return serial, package
+    return bridge_pool.resolve_device(config_name, allow_global_fallback=True)
 
 
 def _ensure_bridge(config_name: str) -> MemoryBridge:
     """拿可用桥接；失效则重建。"""
-    with _lock:
-        old = _bridges.get(config_name)
-        if old is not None:
-            try:
-                if old.eval('1') == '1':
-                    return old
-            except Exception:
-                pass
-            try:
-                old.close()
-            except Exception:
-                pass
-            _bridges.pop(config_name, None)
-
-        serial, package = _resolve_device(config_name)
-        try:
-            FridaServerManager(device_serial=serial).ensure_running()
-        except Exception as exc:
-            logger.warning(f'[huijuan] frida-server 拉起失败（继续尝试连接）: {exc}')
-
-        bridge = MemoryBridge(device_serial=serial, package=package).connect()
-        _bridges[config_name] = bridge
-        return bridge
+    serial, package = _resolve_device(config_name)
+    return bridge_pool.get(config_name, serial=serial, package=package, log_tag='huijuan')
 
 
 @huijuan_app.get('/huijuan/{config_name}')
@@ -108,9 +58,12 @@ def huijuan_board(config_name: str, force: bool = False) -> dict[str, Any]:
     # 过期但有旧值 → 先回旧值，后台线程静默刷新（stale-while-revalidate）。
     # 内存桥一次读取 3.5s+，同步等会让每次进页面都白屏。
     if cached and not force:
-        if config_name not in _refreshing:
-            _refreshing.add(config_name)
-
+        should_spawn = False
+        with _lock:
+            if config_name not in _refreshing:
+                _refreshing.add(config_name)
+                should_spawn = True
+        if should_spawn:
             def _refresh():
                 try:
                     bridge = _ensure_bridge(config_name)
@@ -160,7 +113,7 @@ def huijuan_status(config_name: str) -> dict[str, Any]:
         cached = _cache.get(config_name)
         return {
             'config_name': config_name,
-            'bridge_attached': config_name in _bridges,
+            'bridge_attached': bridge_pool.is_attached(config_name),
             'cache_age_seconds': round(time.time() - cached[0], 1) if cached else None,
             'cache_ttl_seconds': CACHE_TTL,
         }

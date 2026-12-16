@@ -55,6 +55,7 @@ class ScriptProcess(ScriptWSManager):
         self._disposing = False
         self._disposed = False
         self._stop_requested = False
+        self._watchdog_restart_handler = None
 
     @property
     def device_serial(self) -> str | None:
@@ -279,6 +280,7 @@ class ScriptProcess(ScriptWSManager):
     def ensure_background_tasks(self) -> None:
         if self._disposing or self._disposed:
             return
+        running_loop = asyncio.get_running_loop()
         with self._tasks_lock:
             definitions = (
                 ('state', self.coroutine_broadcast_state),
@@ -287,7 +289,7 @@ class ScriptProcess(ScriptWSManager):
             )
             for name, factory in definitions:
                 task = self._background_tasks.get(name)
-                if task is None or task.done():
+                if task is None or task.done() or task.get_loop() is not running_loop:
                     self._background_tasks[name] = asyncio.create_task(
                         factory(), name=f'{name}:{self.config_name}')
 
@@ -360,11 +362,15 @@ class ScriptProcess(ScriptWSManager):
                 if len(self._watchdog_restarts) >= self.WATCHDOG_MAX_RESTART:
                     logger.error(f'[{self.config_name}] Script died too often, give up auto restart')
                     self.state = ScriptState.WARNING
+                    await self.broadcast_state(self.state_payload())
                     continue
 
                 logger.warning(f'[{self.config_name}] Script process died, restarting automatically')
                 self._watchdog_restarts.append(now)
-                await self.start(from_watchdog=True)
+                if self._watchdog_restart_handler is not None:
+                    await self._watchdog_restart_handler(self.config_name)
+                else:
+                    await self.start(from_watchdog=True)
             except CancelledError:
                 raise
             except Exception as e:
@@ -482,6 +488,11 @@ def func(config: str, state_queue: multiprocessing.Queue, log_pipe_in) -> None:
     except Exception as e:
         logger.exception(f'Run script {config} error')
         logger.error(f'Error: {e}')
+        try:
+            state_queue.put({"state": ScriptState.WARNING})
+            time.sleep(0.1)
+        except Exception:
+            pass
         raise
 
 
@@ -491,5 +502,4 @@ if __name__ == '__main__':
     from time import sleep
     sleep(10)
     logger.info(p._process.exitcode)
-
 

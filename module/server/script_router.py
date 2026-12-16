@@ -130,7 +130,7 @@ async def script_stop(script_name: str):
     return
 
 @script_app.get('/{script_name}/{task}/args')
-async def script_task(script_name: str, task: str):
+async def script_task_args(script_name: str, task: str):
     return mm.config_cache(script_name).model.script_task(task)
 
 @script_app.put('/{script_name}/{task}/{group}/{argument}/value')
@@ -188,7 +188,10 @@ async def sync_next_run(script_name: str, task: str, target_dt: str):
     if script_process is None:
         return False
     config = mm.config_cache(script_name)
-    target = datetime.strptime(target_dt, '%Y-%m-%d %H:%M:%S') if target_dt else None
+    try:
+        target = datetime.strptime(target_dt, '%Y-%m-%d %H:%M:%S') if target_dt else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail='target_dt must use YYYY-MM-DD HH:MM:SS') from exc
     config.task_delay(task=task, success=True, target=target)
     await script_process.broadcast_state({"schedule": _schedule_payload(script_name)})
     return True
@@ -208,7 +211,7 @@ async def script_task_state(script_name: str):
 
     proc = mm.get_script(script_name)
     if proc is None:
-        return {'state': 'INACTIVE', 'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+        return {'state': 'inactive', 'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
     state = proc.state
     # ScriptState 是 IntEnum：RUNNING=1 / INACTIVE=0 / WARNING=2 / UPDATING=3
     # 返回小写：前端按 "running" 比较（WebSocket 推送也用小写），
@@ -216,32 +219,17 @@ async def script_task_state(script_name: str):
     name = (getattr(state, 'name', None) or 'inactive').lower()
     return {'state': name, 'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
 
-@script_app.get('/{script_name}/log')
-async def script_task_log(script_name: str):
-    async def log_generate_events():
-        while True:
-            # 生成 SSE 事件数据
-            event_data = "data: log\n"
-            yield event_data
-
-            # 模拟异步操作，可以替换为您的实际处理逻辑
-            await asyncio.sleep(1)
-
-    response = StreamingResponse(log_generate_events(), media_type="text/event-stream")
-    response.headers["Cache-Control"] = "no-cache"
-    return response
-
 # -------------------------------------- websocket --------------------------------------
 
 @script_app.websocket("/ws/{script_name}")
 async def websocket_endpoint(websocket: WebSocket, script_name: str):
+    mm.ensure_background_loop()
     script_process = mm.get_or_create_script(script_name)
     await script_process.connect(websocket)
 
     try:
         state = script_process.state
         await script_process.send_json(websocket, script_process.state_payload(state))
-        config = mm.config_cache(script_name)
         await script_process.send_json(websocket, {"schedule": _schedule_payload(script_name)})
 
         while True:
@@ -251,12 +239,11 @@ async def websocket_endpoint(websocket: WebSocket, script_name: str):
                 state = script_process.state
                 await script_process.broadcast_state(script_process.state_payload(state))
             elif data == 'get_schedule':
-                config = mm.config_cache(script_name)
                 await script_process.broadcast_state({"schedule": _schedule_payload(script_name)})
             elif data == 'start':
-                await script_process.start()
+                await mm.start_script(script_name)
             elif data == 'stop':
-                await script_process.stop()
+                await mm.stop_script(script_name)
 
     except WebSocketDisconnect:
         logger.warning(f'[{script_name}] websocket disconnect')

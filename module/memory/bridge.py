@@ -14,7 +14,9 @@ attach 到游戏进程，借这些导出函数在游戏自带的解释器里执�
 风险：游戏大版本若更换解释器或去掉导出符号，需要重新适配（见 docs）。
 """
 import json
+import shlex
 import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -179,6 +181,40 @@ class MemoryBridge:
             return json.loads(text)
         except json.JSONDecodeError as e:
             raise MemoryBridgeError(f"JSON 解析失败: {e}; text={text[:300]}") from e
+
+    def eval_json_block(self, body_lines: list[str], prefix: str = "q") -> Any:
+        """在独立临时函数闭包内执行语句块并返回 JSON 对象，执行后清理游戏全局符号。
+
+        语句块约定将结果写入局部字典 `_res`。
+        """
+        token = uuid.uuid4().hex[:10]
+        fn_var = f"_{prefix}_fn_{token}"
+        out_var = f"_{prefix}_out_{token}"
+        code = "\n".join([
+            f"def {fn_var}():",
+            "    import base64, json",
+            "    _res = {}",
+            *(f"    {line}" for line in body_lines),
+            "    return base64.b64encode("
+            "json.dumps(_res, ensure_ascii=False, default=str)"
+            ".encode('utf-8', 'surrogatepass')).decode('ascii')",
+            f"{out_var} = {fn_var}()",
+        ])
+
+        def _cleanup() -> None:
+            self.exec(
+                f"for _n in ({out_var!r}, {fn_var!r}): globals().pop(_n, None)\n"
+                "del _n"
+            )
+
+        try:
+            self.exec(code)
+            return self.eval_json(out_var)
+        finally:
+            try:
+                _cleanup()
+            except Exception as cleanup_error:
+                logger.warning(f"[MemoryBridge] 清理临时变量失败: {cleanup_error}")
 
     # ------------------------------------------------------------------ 内部
     @staticmethod
@@ -454,7 +490,7 @@ class FridaServerManager:
             if p.exists():
                 return str(p)
         return None
-    def _adb(self, *args, timeout: int = 20) -> str:
+    def _adb_run(self, *args, timeout: int = 20) -> tuple[int, str]:
         import subprocess
 
         adb = MemoryBridge._adb_executable()
@@ -472,8 +508,12 @@ class FridaServerManager:
                                encoding="utf-8", errors="replace")
         except Exception as e:
             logger.warning(f"[FridaServer] adb 执行失败 {args}: {e}")
-            return ""
-        return (r.stdout or "") + (r.stderr or "")
+            return -1, ""
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+    def _adb(self, *args, timeout: int = 20) -> str:
+        _, out = self._adb_run(*args, timeout=timeout)
+        return out
 
     def ensure_running(self) -> bool:
         """确保 frida-server 在设备上以 root 运行。"""
@@ -489,8 +529,9 @@ class FridaServerManager:
             if not self._push():
                 return False
 
-        self._adb("shell", f"chmod 755 {self.remote_binary}")
-        self._adb("shell", f"nohup {self.remote_binary} -D > /data/local/tmp/frida.log 2>&1 &")
+        quoted = shlex.quote(self.remote_binary)
+        self._adb("shell", f"chmod 755 {quoted}")
+        self._adb("shell", f"nohup {quoted} -D > /data/local/tmp/frida.log 2>&1 &")
 
         import time
         for _ in range(10):
@@ -505,7 +546,9 @@ class FridaServerManager:
         return "frida-server" in self._adb("shell", "ps -A | grep frida-server")
 
     def _is_installed(self) -> bool:
-        return "No such file" not in self._adb("shell", f"ls {self.remote_binary}")
+        quoted = shlex.quote(self.remote_binary)
+        rc, out = self._adb_run("shell", f"ls {quoted}")
+        return rc == 0 and bool(out.strip()) and "No such file" not in out
 
     def _prepare_root(self) -> bool:
         """确保 adb 以 root 身份工作。

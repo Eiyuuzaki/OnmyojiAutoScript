@@ -121,9 +121,10 @@ async def on_startup():
     :return:
     """
     logger.info('OAS web service startup done')
+    mm.ensure_background_loop()
     # adb server 重启会丢失 TCP serial 注册，先预热已配置设备再拉起脚本/采集器
     from module.server.adb_util import preheat_configured_serials
-    preheat_configured_serials()
+    await asyncio.to_thread(preheat_configured_serials)
     if app.state.script_instances:
         await mm.restart_processes(app.state.script_instances)
 
@@ -230,7 +231,11 @@ async def on_shutdown():
     await capture('脚本进程', mm.shutdown())
 
     from module.resource.collector import collector_registry
+    from module.server.bridge_pool import bridge_pool
+    from module.server.tool import annotator_manager
     await capture('资源采集器', asyncio.to_thread(collector_registry.stop_all))
+    await capture('内存桥接池', asyncio.to_thread(bridge_pool.close_all))
+    await capture('标注会话', asyncio.to_thread(annotator_manager.shutdown))
     await capture('OCR 服务', asyncio.to_thread(shutdown_ocr_server))
 
     if errors:

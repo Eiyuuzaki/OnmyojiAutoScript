@@ -4,6 +4,7 @@
 # github https://github.com/runhey
 import asyncio
 import threading
+from contextlib import asynccontextmanager
 from threading import Thread
 
 from module.base.path_safety import safe_config_file_path
@@ -23,14 +24,53 @@ class MainManager(ConfigManager):
         self._shutdown_event = threading.Event()
         self._uvicorn_server = None
         self._changing_configs: set[str] = set()
-        self._start_lock = asyncio.Lock()
+        self._start_thread_lock = threading.Lock()
+        self._reconcile_task: asyncio.Task | None = None
+        self._start_background = start_background
         self.script_process: dict[str: ScriptProcess] = {}
         self._all_script_files = self.all_script_files()
         for script_name in self._all_script_files:
-            self.script_process[script_name] = ScriptProcess(script_name)
-        if start_background:
-            self.push_data_thread = Thread(target=self.start_push_data_thread, daemon=True)
-            self.push_data_thread.start()
+            self.script_process[script_name] = self._attach_process(ScriptProcess(script_name))
+
+    def _attach_process(self, process: ScriptProcess) -> ScriptProcess:
+        process._watchdog_restart_handler = self._watchdog_restart_script
+        return process
+
+    @asynccontextmanager
+    async def _start_guard(self):
+        loop = asyncio.get_running_loop()
+        acquiring = loop.run_in_executor(None, self._start_thread_lock.acquire)
+        try:
+            await asyncio.shield(acquiring)
+        except asyncio.CancelledError:
+            def release_if_acquired(future):
+                if future.cancelled():
+                    return
+                try:
+                    if future.result():
+                        self._start_thread_lock.release()
+                except Exception:
+                    return
+            acquiring.add_done_callback(release_if_acquired)
+            raise
+        try:
+            yield
+        finally:
+            self._start_thread_lock.release()
+
+    def ensure_background_loop(self) -> None:
+        """在当前主事件循环（与 WebSocket 同一循环）中启动状态/日志协调任务。"""
+        if not self._start_background or self._shutdown_event.is_set():
+            return
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = self._reconcile_task
+        if task is None or task.done() or task.get_loop() is not running_loop:
+            self._reconcile_task = asyncio.create_task(
+                self.push_data_handle(), name='main_manager_reconcile'
+            )
 
     @staticmethod
     def config_cache(name: str) -> Config:
@@ -48,6 +88,20 @@ class MainManager(ConfigManager):
     async def shutdown(self) -> None:
         self._shutdown_event.set()
         errors = []
+        reconcile = self._reconcile_task
+        self._reconcile_task = None
+        if reconcile is not None and not reconcile.done():
+            try:
+                if reconcile.get_loop() is asyncio.get_running_loop():
+                    reconcile.cancel()
+                    try:
+                        await reconcile
+                    except asyncio.CancelledError:
+                        pass
+                else:
+                    reconcile.get_loop().call_soon_threadsafe(reconcile.cancel)
+            except Exception as e:
+                errors.append(f'reconcile: {e}')
         for name, process in self._process_snapshot():
             try:
                 await process.dispose()
@@ -77,7 +131,7 @@ class MainManager(ConfigManager):
                 raise RuntimeError(f'Configuration {name} is being changed')
             process = self.script_process.get(name)
             if process is None:
-                process = ScriptProcess(name)
+                process = self._attach_process(ScriptProcess(name))
                 self.script_process[name] = process
                 self._track_name(name)
             return process
@@ -94,9 +148,12 @@ class MainManager(ConfigManager):
     def add_script_file(self, file_name: str) -> ScriptProcess:
         return self.get_or_create_script(file_name)
 
-    async def start_script(self, name: str) -> None:
-        async with self._start_lock:
+    async def start_script(self, name: str, from_watchdog: bool = False) -> None:
+        self.ensure_background_loop()
+        async with self._start_guard():
             target = self.get_or_create_script(name)
+            if from_watchdog and target._stop_requested:
+                return
             serial = target.device_serial
             if serial is not None:
                 for other_name, process in self._process_snapshot():
@@ -104,12 +161,24 @@ class MainManager(ConfigManager):
                         continue
                     if process.device_serial != serial:
                         continue
+                    if from_watchdog:
+                        logger.warning(
+                            f'[DeviceGuard] skip watchdog restart for {name}: '
+                            f'{other_name} is already active on serial {serial}'
+                        )
+                        target.state = ScriptState.INACTIVE
+                        await target.broadcast_state(target.state_payload())
+                        return
                     logger.warning(
                         f'[DeviceGuard] stop {other_name} before starting {name} '
                         f'on serial {serial}'
                     )
                     await process.stop()
-            await target.start()
+            await target.start(from_watchdog=from_watchdog)
+            target.ensure_background_tasks()
+
+    async def _watchdog_restart_script(self, name: str) -> None:
+        await self.start_script(name, from_watchdog=True)
 
     async def stop_script(self, name: str) -> bool:
         process = self.get_script(name)
@@ -141,6 +210,7 @@ class MainManager(ConfigManager):
                         return
                     raise RuntimeError(f'Cannot rollback {name}: configuration file is missing')
                 self.script_process[name] = ScriptProcess(name)
+                self._attach_process(self.script_process[name])
             self._track_name(name)
 
     async def rename_config(self, old_name: str, new_name: str) -> bool:
@@ -161,7 +231,7 @@ class MainManager(ConfigManager):
                 self._restore_process(old_name, process, disposed=False)
                 return False
             renamed = True
-            replacement = process or ScriptProcess(new_name)
+            replacement = process or self._attach_process(ScriptProcess(new_name))
             replacement.config_name = new_name
             with self._registry_lock:
                 self.script_process[new_name] = replacement

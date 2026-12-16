@@ -12,6 +12,12 @@ class ScriptWSManager:
     def __init__(self):
         self.active_connections: list[WebSocket] = []
 
+    def state_payload(self, state=None) -> dict:
+        current = getattr(self, 'state', None) if state is None else state
+        name = getattr(current, 'name', None)
+        text = name.lower() if name else str(current).lower()
+        return {'state': text}
+
     async def connect(self, ws: WebSocket):
         # 等待连接
         await ws.accept()
@@ -78,7 +84,6 @@ class ScriptWSManager:
                 dead_connections.append(connection)
         for connection in dead_connections:
             await self.disconnect(connection)
-
 
 
 

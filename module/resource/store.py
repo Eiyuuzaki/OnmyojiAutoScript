@@ -55,8 +55,8 @@ def sanitize_role_key(role_key: str) -> str:
     if not key:
         return UNKNOWN_ROLE
     key = _SAFE_ROLE.sub("_", key)
-    # 防路径穿越与超长
-    key = key.replace("..", "_")[:96]
+    # 防路径穿越、超长及 Windows 尾部点号/空格（与 path_safety.validate_component 对齐）
+    key = key.replace("..", "_").strip(" .")[:96].rstrip(" .")
     return key or UNKNOWN_ROLE
 
 
@@ -452,30 +452,7 @@ def build_ledger(config_name: str, role_key: str, days: int = 7,
                 break
     last_items = _last_items(load_day(config_name, role_key, last_date))
 
-    items = []
-    for item_id, info in last_items.items():
-        try:
-            if int(item_id) in excluded:
-                continue
-        except (TypeError, ValueError):
-            pass
-        count = int(info.get("count", 0))
-        base = base_items.get(item_id)
-        base_count = int(base.get("count", 0)) if base else None
-        if count == 0 and (base_count is None or base_count == 0):
-            continue
-        delta = (count - base_count) if base_count is not None else None
-        items.append({
-            "id": item_id,
-            "name": info.get("name", ""),
-            "icon": info.get("icon", ""),
-            "count": count,
-            "first_count": base_count,
-            "delta": delta,
-        })
-
-    items.sort(key=lambda x: abs(x["delta"]) if x["delta"] is not None else -1,
-               reverse=True)
+    items = _build_ledger_items(last_items, base_items, excluded)
     return {
         "config_name": config_name,
         "role_key": sanitize_role_key(role_key),
@@ -485,6 +462,34 @@ def build_ledger(config_name: str, role_key: str, days: int = 7,
         "days": len(picked),
         "items": items,
     }
+
+
+def _build_ledger_items(last_items: dict, base_items: dict, excluded: frozenset) -> list[dict]:
+    items = []
+    for item_id in last_items.keys() | base_items.keys():
+        try:
+            if int(item_id) in excluded:
+                continue
+        except (TypeError, ValueError):
+            pass
+        info = last_items.get(item_id) or {}
+        base = base_items.get(item_id)
+        count = int(info.get("count", 0))
+        base_count = int(base.get("count", 0)) if base else None
+        if count == 0 and (base_count is None or base_count == 0):
+            continue
+        meta = info if info else (base or {})
+        delta = (count - base_count) if base_count is not None else None
+        items.append({
+            "id": item_id,
+            "name": meta.get("name", ""),
+            "icon": meta.get("icon", ""),
+            "count": count,
+            "first_count": base_count,
+            "delta": delta,
+        })
+    items.sort(key=lambda x: abs(x["delta"]) if x["delta"] is not None else -1, reverse=True)
+    return items
 
 
 def history_span(config_name: str, role_key: str) -> dict:
@@ -559,8 +564,14 @@ def all_configs() -> list[str]:
         return []
     out = []
     for entry in sorted(root.iterdir()):
-        if entry.is_dir() and not entry.name.startswith('.'):
-            out.append(entry.name)
+        if entry.name.startswith('.'):
+            continue
+        try:
+            checked = safe_child_path(root, entry.name)
+        except PathSafetyError:
+            continue
+        if checked.is_dir():
+            out.append(checked.name)
     return out
 
 
@@ -605,54 +616,189 @@ def _richest_config(role_key: str) -> str:
     return best
 
 
+def _load_merged_day_across_configs(role_key: str, day: str,
+                                    configs: list[str] | None = None) -> tuple[str, dict]:
+    """跨全部配置合并某角色单日采样，按时间戳排序并返回最新采样来源配置名。"""
+    key = sanitize_role_key(role_key)
+    source_configs = configs if configs is not None else configs_with_role(key)
+    merged_samples: list[tuple[str, str, dict, dict]] = []
+    for config in source_configs:
+        day_data = load_day(config, key, day)
+        if not day_data:
+            continue
+        role_info = day_data.get("role") or day_data.get("player") or {}
+        for sample in (day_data.get("samples") or []):
+            ts = str(sample.get("ts") or "")
+            merged_samples.append((ts, config, sample, role_info))
+    if not merged_samples:
+        return "", {}
+    # 按时间戳升序，同秒优先真实调度器（非 device）
+    merged_samples.sort(key=lambda row: (row[0], row[1] == "device", row[1]))
+    latest_ts, latest_cfg, _, latest_role = merged_samples[-1]
+    samples = [row[2] for row in merged_samples]
+    return latest_cfg, {
+        "config_name": latest_cfg,
+        "role_key": key,
+        "role": latest_role,
+        "date": day,
+        "samples": samples,
+        "updated_at": latest_ts,
+    }
+
+
 def build_day_view_across_configs(role_key: str, day: str,
                                   excluded: frozenset = frozenset(),
                                   drop_zero: bool = True) -> dict:
-    """按角色读取单日视图：在全部 config 中选有该日数据（或覆盖最全）的源。"""
+    """按角色读取单日视图：跨全部 config 按时间戳合并当日采样并跨配置查找前一日基线。"""
     key = sanitize_role_key(role_key)
-    source = ""
-    for config in configs_with_role(key):
-        if load_day(config, key, day):
-            source = config
-            break
-    if not source:
-        source = _richest_config(key)
-    if not source:
+    merged_meta = dates_across_configs(key)
+    configs = merged_meta["configs"]
+    all_dates = merged_meta["dates"]
+    source, day_data = _load_merged_day_across_configs(key, day, configs)
+    if not day_data:
         return {
             "config_name": "", "role_key": key, "role": {}, "date": day,
-            "updated_at": "", "items": [], "sample_count": 0, "configs": [],
+            "updated_at": "", "items": [], "sample_count": 0, "configs": configs,
         }
-    view = build_day_view(source, key, day, excluded, drop_zero)
-    view["configs"] = configs_with_role(key)
-    return view
+    samples = day_data.get("samples") or []
+    last = _last_items(day_data)
+    first = _first_items(day_data)
+    baseline_from = "today"
+    if len(samples) <= 1:
+        prev = next((d for d in all_dates if d < day), None)
+        if prev:
+            _, prev_data = _load_merged_day_across_configs(key, prev, configs)
+            first = _last_items(prev_data)
+            baseline_from = "yesterday"
+        else:
+            first = {}
+            baseline_from = ""
+
+    items = []
+    for item_id, info in last.items():
+        try:
+            if int(item_id) in excluded:
+                continue
+        except (TypeError, ValueError):
+            pass
+        count = int(info.get("count", 0))
+        if count == 0 and drop_zero:
+            continue
+        base = first.get(item_id)
+        if base is None:
+            delta = None
+            delta_from = ""
+        else:
+            delta = count - int(base.get("count", 0))
+            delta_from = baseline_from
+        items.append({
+            "id": item_id,
+            "name": info.get("name", ""),
+            "icon": info.get("icon", ""),
+            "count": count,
+            "delta": delta,
+            "delta_from": delta_from,
+        })
+    items.sort(key=lambda x: (-abs(x["delta"] or 0), x["name"]))
+    role_view = dict(day_data.get("role") or {})
+    role_view["server_name"] = server_display_name(role_view.get("server_id", ""))
+    return {
+        "config_name": source,
+        "role_key": key,
+        "role": role_view,
+        "date": day,
+        "updated_at": samples[-1]["ts"] if samples else "",
+        "items": items,
+        "sample_count": len(samples),
+        "configs": configs,
+    }
 
 
 def build_ledger_across_configs(role_key: str, days: int = 7,
                                 excluded: frozenset = frozenset()) -> dict:
-    """按角色读取区间账本：选日期覆盖最全的 config 作为数据源。"""
+    """按角色读取区间账本：基于跨 config 日期并集与按日合并采样计算净增量。"""
     key = sanitize_role_key(role_key)
-    source = _richest_config(key)
-    if not source:
+    merged = dates_across_configs(key)
+    configs = merged["configs"]
+    all_dates = merged["dates"]
+    if not all_dates:
         return {
             "config_name": "", "role_key": key, "first_date": "",
             "last_date": "", "base_date": "", "days": 0, "items": [],
-            "configs": [],
+            "configs": configs,
         }
-    ledger = build_ledger(source, key, days, excluded)
-    ledger["configs"] = configs_with_role(key)
-    return ledger
+    last_date = all_dates[0]
+    cutoff = (date.fromisoformat(last_date) - timedelta(days=days - 1)).isoformat()
+    picked = [d for d in all_dates if d >= cutoff]
+    first_date = picked[-1] if picked else last_date
+    older = [d for d in all_dates if d < cutoff]
+    base_date = older[0] if older else ""
+    base_from = base_date
+    if base_date:
+        _, base_day = _load_merged_day_across_configs(key, base_date, configs)
+        base_items = _last_items(base_day)
+    else:
+        base_items = {}
+        for d in sorted(picked):
+            _, candidate = _load_merged_day_across_configs(key, d, configs)
+            it = _first_items(candidate)
+            if it:
+                base_items = it
+                base_from = f"{d}（首样本）"
+                break
+    source, last_day = _load_merged_day_across_configs(key, last_date, configs)
+    last_items = _last_items(last_day)
+    return {
+        "config_name": source,
+        "role_key": key,
+        "first_date": first_date,
+        "last_date": last_date,
+        "base_date": base_from,
+        "days": len(picked),
+        "items": _build_ledger_items(last_items, base_items, excluded),
+        "configs": configs,
+    }
 
 
 def build_history_across_configs(role_key: str, item_id: str = "",
                                  limit: int = 30, days: int = 0,
                                  start: str = "", end: str = "",
                                  item_name: str = "") -> list[dict]:
-    """按角色读取历史序列：选日期覆盖最全的 config 作为数据源。"""
+    """按角色读取历史序列：跨全部 config 的日期并集取每日最新采样。"""
     key = sanitize_role_key(role_key)
-    source = _richest_config(key)
-    if not source:
+    merged = dates_across_configs(key)
+    configs = merged["configs"]
+    all_dates = sorted(merged["dates"])
+    if not all_dates:
         return []
-    return build_history(source, key, item_id, limit, days, start, end, item_name)
+    if start or end:
+        selected = [d for d in all_dates if (not start or d >= start) and (not end or d <= end)]
+    elif days and days > 0:
+        selected = all_dates[-days:]
+    else:
+        selected = all_dates[-limit:] if limit > 0 else all_dates
+
+    out = []
+    for d in selected:
+        _, day_data = _load_merged_day_across_configs(key, d, configs)
+        last = _last_items(day_data)
+        if item_name:
+            total = 0
+            found = False
+            for _iid, info in last.items():
+                if info.get("name") != item_name:
+                    continue
+                total += int(info.get("count", 0))
+                found = True
+            if not found:
+                continue
+            out.append({"date": d, "count": total})
+        else:
+            info = last.get(item_id)
+            if info is None:
+                continue
+            out.append({"date": d, "count": int(info.get("count", 0))})
+    return out
 
 
 def history_span_across_configs(role_key: str) -> dict:

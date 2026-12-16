@@ -32,18 +32,7 @@ class DailyTaskReader:
         return f'_{prefix}_{uuid.uuid4().hex[:10]}'
 
     def _run_json_block(self, body_lines: list[str], out_var: str) -> Any:
-        head = ['import base64, json', f'{out_var} = None', '_res = {}']
-        tail = [f"{out_var} = base64.b64encode("
-                f"json.dumps(_res, ensure_ascii=False, default=str)"
-                f".encode('utf-8', 'surrogatepass')).decode('ascii')"]
-        self.bridge.exec('\n'.join(head + body_lines + tail))
-        try:
-            return self.bridge.eval_json(out_var)
-        finally:
-            try:
-                self.bridge.exec(f'del {out_var}')
-            except Exception:
-                pass
+        return self.bridge.eval_json_block(body_lines, prefix=out_var.lstrip('_') or 'dt')
 
     def read_tasks(self) -> dict:
         """读取每日任务 + 悬赏封印 + 活动任务。"""

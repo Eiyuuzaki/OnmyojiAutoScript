@@ -13,7 +13,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
-def _project_adb_binary() -> str:
+def project_adb_binary() -> str:
     """项目自带的 adb；PATH 里的第三方 adb 可能连到另一个 server。"""
     from module.server.setting import State
 
@@ -22,6 +22,9 @@ def _project_adb_binary() -> str:
     if not path.is_absolute():
         path = Path.cwd() / path
     return str(path) if path.is_file() else 'adb'
+
+
+_project_adb_binary = project_adb_binary
 
 
 def preheat_configured_serials() -> None:

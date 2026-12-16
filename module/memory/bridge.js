@@ -13,24 +13,46 @@ var MOD = null, E = null;
 function init() {
     if (E) return;
     MOD = Process.getModuleByName("libclient.so");
-    E = {};
-    MOD.enumerateExports().forEach(function (e) { E[e.name] = e.address; });
+    var map = {};
+    MOD.enumerateExports().forEach(function (e) { map[e.name] = e.address; });
+    var required = [
+        "PyGILState_Ensure", "PyGILState_Release", "PyRun_String",
+        "PyObject_Str", "PyUnicode_AsUTF8", "PyErr_Occurred",
+        "PyErr_Print", "PyModule_GetDict", "PyImport_AddModule"
+    ];
+    for (var i = 0; i < required.length; i++) {
+        if (!map[required[i]]) {
+            throw new Error("libclient.so 缺少必需 CPython 导出符号: " + required[i]);
+        }
+    }
 
-    E._ensure  = new NativeFunction(E["PyGILState_Ensure"], "int", []);
-    E._release = new NativeFunction(E["PyGILState_Release"], "void", ["int"]);
-    E._runStr  = new NativeFunction(E["PyRun_String"], "pointer", ["pointer", "int", "pointer", "pointer"]);
-    E._objStr  = new NativeFunction(E["PyObject_Str"], "pointer", ["pointer"]);
-    E._asUtf8  = new NativeFunction(E["PyUnicode_AsUTF8"], "pointer", ["pointer"]);
-    E._errOcc  = new NativeFunction(E["PyErr_Occurred"], "pointer", []);
-    E._errPrt  = new NativeFunction(E["PyErr_Print"], "void", []);
-    E._modDict = new NativeFunction(E["PyModule_GetDict"], "pointer", ["pointer"]);
-    E._impAdd  = new NativeFunction(E["PyImport_AddModule"], "pointer", ["pointer"]);
+    map._ensure  = new NativeFunction(map["PyGILState_Ensure"], "int", []);
+    map._release = new NativeFunction(map["PyGILState_Release"], "void", ["int"]);
+    map._runStr  = new NativeFunction(map["PyRun_String"], "pointer", ["pointer", "int", "pointer", "pointer"]);
+    map._objStr  = new NativeFunction(map["PyObject_Str"], "pointer", ["pointer"]);
+    map._asUtf8  = new NativeFunction(map["PyUnicode_AsUTF8"], "pointer", ["pointer"]);
+    map._errOcc  = new NativeFunction(map["PyErr_Occurred"], "pointer", []);
+    map._errPrt  = new NativeFunction(map["PyErr_Print"], "void", []);
+    map._errClr  = map["PyErr_Clear"] ? new NativeFunction(map["PyErr_Clear"], "void", []) : null;
+    map._modDict = new NativeFunction(map["PyModule_GetDict"], "pointer", ["pointer"]);
+    map._impAdd  = new NativeFunction(map["PyImport_AddModule"], "pointer", ["pointer"]);
     // Py_DecRef 用来释放下面那两个 new reference，否则每次调用都漏一份
     // （长期挂机 + 手动连点采集会在游戏进程里累积到几十 MB）。
-    E._decref  = E["Py_DecRef"] ? new NativeFunction(E["Py_DecRef"], "void", ["pointer"]) : null;
+    map._decref  = map["Py_DecRef"] ? new NativeFunction(map["Py_DecRef"], "void", ["pointer"]) : null;
+    E = map;
 }
 
 var PY_FILE = 257, PY_EVAL = 258;
+
+function clearPyErr() {
+    if (!E._errOcc().isNull()) {
+        if (E._errClr) {
+            E._errClr();
+        } else {
+            E._errPrt();
+        }
+    }
+}
 
 function evalPy(code, mode) {
     init();
@@ -45,11 +67,17 @@ function evalPy(code, mode) {
         }
         var s = E._objStr(r);
         if (s.isNull()) {
+            clearPyErr();
             if (E._decref) E._decref(r);
             return "__NULL__";
         }
         var u = E._asUtf8(s);
-        var out = u.isNull() ? "__NULL__" : u.readUtf8String();
+        var out = "__NULL__";
+        if (u.isNull()) {
+            clearPyErr();
+        } else {
+            out = u.readUtf8String();
+        }
         // 成对释放：PyObject_Str 与 PyRun_String 返回的都是新引用。
         // 注意 u 指向 s 内部缓冲区，必须先读完字符串再 DECREF。
         if (E._decref) {

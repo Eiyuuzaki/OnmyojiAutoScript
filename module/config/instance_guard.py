@@ -13,6 +13,7 @@ from pathlib import Path
 from datetime import datetime
 
 from filelock import FileLock
+from module.config.atomicwrites import atomic_write
 from module.logger import logger
 
 
@@ -60,7 +61,7 @@ class _QueueState:
     def write(self, state: dict) -> None:
         """写入状态文件。调用方需持有 _lock。"""
         self.STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.STATE_FILE, "w", encoding="utf-8") as f:
+        with atomic_write(self.STATE_FILE, overwrite=True, encoding="utf-8") as f:
             json.dump(state, f, indent=2, ensure_ascii=False)
 
     def is_stale(self, state: dict) -> bool:
@@ -106,7 +107,7 @@ class _Heartbeat:
         self._config_name = config_name
         self._state = state
         self._thread: threading.Thread = None
-        self._stop_event: threading.Event = None
+        self._stop_event: threading.Event = threading.Event()
         self._token_lost = threading.Event()
 
     @property
@@ -119,7 +120,7 @@ class _Heartbeat:
         if self._thread and self._thread.is_alive():
             return
         self._token_lost.clear()
-        self._stop_event = threading.Event()
+        self._stop_event.clear()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
         logger.info(
@@ -127,10 +128,8 @@ class _Heartbeat:
 
     def stop(self) -> None:
         """停止心跳线程。"""
-        if self._stop_event:
-            self._stop_event.set()
+        self._stop_event.set()
         self._thread = None
-        self._stop_event = None
 
     def _loop(self) -> None:
         """心跳循环。每 INTERVAL 秒刷新 timestamp。"""

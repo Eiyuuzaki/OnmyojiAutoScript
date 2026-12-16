@@ -34,22 +34,10 @@ from module.base.path_safety import safe_config_file_path
 from module.config.utils import shared_file_lock, write_file
 from module.logger import logger
 from module.server.api_logger import ApiLoggingRoute
-from module.server.adb_util import adb_try_connect as _adb_try_connect
+from module.server.adb_util import adb_try_connect as _adb_try_connect, project_adb_binary as _adb_binary
 
 PROJECT_ROOT = Path.cwd().resolve()
 CONFIG_ROOT = PROJECT_ROOT / "config"
-
-
-def _adb_binary() -> str:
-    """项目自带的 adb；PATH 里的第三方 adb 会连到另一个 server 并报 offline。"""
-    from module.server.setting import State
-
-    configured = getattr(State.deploy_config, 'AdbExecutable', '') or 'adb'
-    path = Path(configured)
-    if not path.is_absolute():
-        path = PROJECT_ROOT / path
-    return str(path) if path.is_file() else 'adb'
-
 
 device_app = APIRouter(
     prefix="/device",
@@ -222,7 +210,7 @@ def _enumerate_mumu(adb_online: dict[str, dict[str, str]]) -> list[DeviceInstanc
 
 
 @device_app.get("/instances", response_model=DeviceInstancesResponse)
-async def list_instances():
+def list_instances():
     """枚举本机可发现的安卓实例。
 
     MuMu 实例有固定 TCP 端口（adb_port），重启后 adb 桥常未注册——
@@ -281,7 +269,7 @@ def _read_config_device(config_name: str) -> dict[str, Any]:
 
 
 @device_app.get("/current", response_model=CurrentDeviceResponse)
-async def get_current_device(config_name: str):
+def get_current_device(config_name: str):
     """查询某个配置当前绑定的设备。"""
     device = _read_config_device(config_name)
     serial = str(device.get("serial", "") or "")
@@ -296,7 +284,7 @@ async def get_current_device(config_name: str):
 
 
 @device_app.put("/current", response_model=CurrentDeviceResponse)
-async def switch_device(payload: SwitchDeviceRequest):
+def switch_device(payload: SwitchDeviceRequest):
     """改写某配置的 device.serial。
 
     只改配置文件，**不重启正在运行的脚本**——避免选错实例时中断当前任务。

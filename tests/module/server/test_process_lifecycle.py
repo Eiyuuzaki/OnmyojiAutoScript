@@ -313,6 +313,50 @@ class ProcessLifecycleTests(unittest.TestCase):
         self.assertFalse(original.state_queue.closed)
         self.assertEqual(manager._changing_configs, set())
 
+    def test_background_reconcile_runs_on_main_event_loop(self):
+        async def scenario():
+            manager = MainManager(start_background=True)
+            for _name, proc in manager._process_snapshot():
+                self._neutralize(proc)
+            try:
+                self.assertIsNone(manager.push_data_thread)
+                manager.ensure_background_loop()
+                self.assertIsNotNone(manager._reconcile_task)
+                self.assertIs(manager._reconcile_task.get_loop(), asyncio.get_running_loop())
+                await manager.start_script('demo')
+                proc = manager.get_script('demo')
+                self.assertEqual(len(proc._background_tasks), 3)
+                for task in proc._background_tasks.values():
+                    self.assertIs(task.get_loop(), asyncio.get_running_loop())
+            finally:
+                await manager.shutdown()
+
+        run_async(scenario())
+
+    def test_same_device_exclusivity_blocks_watchdog_preemption(self):
+        with patch.object(ConfigManager, 'all_script_files', side_effect=lambda: ['a', 'b']):
+            manager = self.make_manager()
+            proc_a = manager.get_script('a')
+            proc_b = manager.get_script('b')
+
+            async def scenario():
+                with patch.object(ScriptProcess, 'device_serial', new_callable=property,
+                                  fget=lambda self: '127.0.0.1:16384'):
+                    await manager.start_script('a')
+                    self.assertEqual(proc_a.state, ScriptState.RUNNING)
+                    # Explicit start of b stops a on the same serial.
+                    await manager.start_script('b')
+                    self.assertEqual(proc_a.state, ScriptState.INACTIVE)
+                    self.assertEqual(proc_b.state, ScriptState.RUNNING)
+                    # Watchdog restart for a must NOT preempt running b on the same serial.
+                    proc_a._stop_requested = False
+                    await manager.start_script('a', from_watchdog=True)
+                    self.assertEqual(proc_a.state, ScriptState.INACTIVE)
+                    self.assertEqual(proc_b.state, ScriptState.RUNNING)
+                await manager.shutdown()
+
+            run_async(scenario())
+
 
 if __name__ == '__main__':
     unittest.main()

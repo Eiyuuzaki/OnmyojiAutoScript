@@ -308,6 +308,73 @@ class StoreRegressionTests(unittest.TestCase):
             finally:
                 store.RESOURCE_ROOT = original_root
 
+    def test_sanitize_role_key_strips_trailing_dot(self):
+        original_root = store.RESOURCE_ROOT
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store.RESOURCE_ROOT = Path(temp_dir)
+            try:
+                self.assertEqual(store.sanitize_role_key("role@1."), "role@1")
+                snap = {"role": {"name": "r"}, "items": {"900001": {"count": 10, "name": "金币", "icon": ""}}}
+                saved = store.append_sample("oas1", "role@1.", snap, datetime(2026, 2, 1, 9, 0, 0))
+                self.assertEqual(saved["role_key"], "role@1")
+            finally:
+                store.RESOURCE_ROOT = original_root
+
+    def test_cross_config_views_merge_all_configs_and_track_vanished_items(self):
+        original_root = store.RESOURCE_ROOT
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store.RESOURCE_ROOT = Path(temp_dir)
+            try:
+                day1_oas1 = {
+                    "role": {"name": "甲", "server_id": "101"},
+                    "items": {
+                        "900001": {"count": 100, "name": "金币", "icon": ""},
+                        "490001": {"count": 5, "name": "神秘的符咒", "icon": ""},
+                    },
+                }
+                day2_oas1_early = {
+                    "role": {"name": "甲", "server_id": "101"},
+                    "items": {"900001": {"count": 120, "name": "金币", "icon": ""}},
+                }
+                day2_device_late = {
+                    "role": {"name": "甲", "server_id": "101"},
+                    "items": {"900001": {"count": 250, "name": "金币", "icon": ""}},
+                }
+                store.append_sample("oas1", "r@101", day1_oas1, datetime(2026, 3, 1, 10, 0, 0))
+                store.append_sample("oas1", "r@101", day2_oas1_early, datetime(2026, 3, 2, 8, 0, 0))
+                store.append_sample("device", "r@101", day2_device_late, datetime(2026, 3, 2, 20, 0, 0))
+                # Day 3 exists ONLY under device (not in oas1)
+                store.append_sample("device", "r@101", {
+                    "role": {"name": "甲", "server_id": "101"},
+                    "items": {"900001": {"count": 300, "name": "金币", "icon": ""}},
+                }, datetime(2026, 3, 3, 12, 0, 0))
+
+                day2 = store.build_day_view_across_configs("r@101", "2026-03-02")
+                gold2 = next(i for i in day2["items"] if i["id"] == "900001")
+                self.assertEqual(gold2["count"], 250)
+                self.assertEqual(gold2["delta"], 130)  # 250 - 120 across merged day2 samples
+
+                hist = store.build_history_across_configs("r@101", item_id="900001")
+                self.assertEqual([p["date"] for p in hist], ["2026-03-01", "2026-03-02", "2026-03-03"])
+                self.assertEqual([p["count"] for p in hist], [100, 250, 300])
+
+                ledger = store.build_ledger_across_configs("r@101", days=7)
+                by_id = {i["id"]: i for i in ledger["items"]}
+                self.assertEqual(by_id["900001"]["delta"], 200)
+                # 490001 disappeared completely from day3 items -> must still appear with delta -5
+                self.assertEqual(by_id["490001"]["count"], 0)
+                self.assertEqual(by_id["490001"]["delta"], -5)
+            finally:
+                store.RESOURCE_ROOT = original_root
+
+    def test_resource_collectors_route_precedes_wildcard_config_route(self):
+        from module.server.resource_router import resource_app
+
+        paths = [r.path for r in resource_app.routes]
+        self.assertIn("/resource/collectors", paths)
+        self.assertIn("/resource/{config_name}", paths)
+        self.assertLess(paths.index("/resource/collectors"), paths.index("/resource/{config_name}"))
+
 
 if __name__ == "__main__":
     unittest.main()

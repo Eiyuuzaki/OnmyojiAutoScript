@@ -173,7 +173,7 @@ class ResourceRoleDatesResponse(BaseModel):
 
 
 @resource_app.get('/accounts')
-async def resource_accounts():
+def resource_accounts():
     """跨全部目录（含 device）枚举角色，按身份去重合并。
 
     账号枚举的最终口径：采集按设备挂载后采样可能落在 "device" 这类
@@ -193,8 +193,18 @@ async def resource_accounts():
     ]
 
 
+@resource_app.get("/collectors")
+def resource_collectors():
+    """列出全部采集器（按设备挂载），诊断用。须注册在 /{config_name} 通配路由之前。"""
+    return [
+        {"device_serial": serial, "running": c.running,
+         "last_role_key": c._last_role_key or ""}
+        for serial, c in collector_registry.all().items()
+    ]
+
+
 @resource_app.get('/role/{role_key}/dates')
-async def resource_role_dates(role_key: str):
+def resource_role_dates(role_key: str):
     """某角色跨配置的日期覆盖（dates 为并集倒序）。"""
     try:
         key = validate_component(role_key, field="role_key")
@@ -206,7 +216,7 @@ async def resource_role_dates(role_key: str):
 
 
 @resource_app.get('/role/{role_key}')
-async def resource_role_day(
+def resource_role_day(
     role_key: str,
     date_param: str = Query(default="", alias="date", description="YYYY-MM-DD，缺省用最新有数据的一天"),
 ):
@@ -228,7 +238,7 @@ async def resource_role_day(
 
 
 @resource_app.get('/role/{role_key}/history')
-async def resource_role_history(
+def resource_role_history(
     role_key: str,
     item_id: str = Query(default=""),
     item_name: str = Query(default=""),
@@ -256,7 +266,7 @@ async def resource_role_history(
 
 
 @resource_app.get('/role/{role_key}/history/span')
-async def resource_role_history_span(role_key: str):
+def resource_role_history_span(role_key: str):
     """某角色跨配置的数据日期跨度。"""
     try:
         key = validate_component(role_key, field="role_key")
@@ -267,7 +277,7 @@ async def resource_role_history_span(role_key: str):
 
 
 @resource_app.get('/role/{role_key}/ledger')
-async def resource_role_ledger(
+def resource_role_ledger(
     role_key: str,
     days: int = Query(default=7, ge=1, le=90),
 ):
@@ -280,7 +290,7 @@ async def resource_role_ledger(
 
 
 @resource_app.get("/{config_name}/roles", response_model=ResourceRolesResponse)
-async def resource_roles(config_name: str):
+def resource_roles(config_name: str):
     """列出该配置下出现过的角色（按最后更新时间倒序）。"""
     name = _normalize_config(config_name)
     roles = []
@@ -301,7 +311,7 @@ async def resource_roles(config_name: str):
 
 
 @resource_app.get("/{config_name}/dates", response_model=ResourceDatesResponse)
-async def resource_dates(
+def resource_dates(
     config_name: str,
     role_key: str = Query(default="", description="角色键；留空用最近更新的角色"),
 ):
@@ -314,7 +324,7 @@ async def resource_dates(
 
 
 @resource_app.get("/{config_name}", response_model=ResourceDayResponse)
-async def resource_day(
+def resource_day(
     config_name: str,
     date_text: str = Query(default="", alias="date", description="YYYY-MM-DD，默认今天"),
     role_key: str = Query(default="", description="角色键；留空用最近更新的角色"),
@@ -329,7 +339,7 @@ async def resource_day(
 
 
 @resource_app.get("/{config_name}/history", response_model=ResourceHistoryResponse)
-async def resource_history(
+def resource_history(
     config_name: str,
     item_id: str = Query(default="", description="资源 ID（精确查询，与 item_name 二选一）"),
     item_name: str = Query(
@@ -371,7 +381,7 @@ async def resource_history(
 
 
 @resource_app.get("/{config_name}/history/span", response_model=ResourceSpanResponse)
-async def resource_history_span(
+def resource_history_span(
     config_name: str,
     role_key: str = Query(default="", description="角色键；留空用最近更新的角色"),
 ):
@@ -383,7 +393,7 @@ async def resource_history_span(
 
 
 @resource_app.get("/{config_name}/ledger")
-async def resource_ledger(
+def resource_ledger(
     config_name: str,
     days: int = Query(default=7, ge=1, le=365, description="区间天数（最近 N 天）"),
     role_key: str = Query(default="", description="角色键；留空用最近更新的角色"),
@@ -393,16 +403,6 @@ async def resource_ledger(
     key = _resolve_role(name, role_key)
     view = store.build_ledger(name, key, days=days, excluded=_excluded())
     return view
-
-
-@resource_app.get("/collectors")
-async def resource_collectors():
-    """列出全部采集器（按设备挂载），诊断用。"""
-    return [
-        {"device_serial": serial, "running": c.running,
-         "last_role_key": c._last_role_key or ""}
-        for serial, c in collector_registry.all().items()
-    ]
 
 
 def _config_device_serial(config_name: str) -> str:
@@ -434,7 +434,7 @@ def _config_device_serial(config_name: str) -> str:
 
 
 @resource_app.get("/{config_name}/status", response_model=CollectorStatusResponse)
-async def resource_status(config_name: str):
+def resource_status(config_name: str):
     """查询采集器是否在跑（按该 config 绑定的设备）。"""
     name = _normalize_config(config_name)
     serial = _config_device_serial(name)
@@ -443,7 +443,7 @@ async def resource_status(config_name: str):
 
 
 @resource_app.post("/{config_name}/start", response_model=CollectorStatusResponse)
-async def resource_start(config_name: str, interval: int = Query(default=300, ge=30, le=86400)):
+def resource_start(config_name: str, interval: int = Query(default=300, ge=30, le=86400)):
     """启动该配置绑定设备的资源采集器。"""
     name = _normalize_config(config_name)
     serial = _config_device_serial(name)
@@ -493,16 +493,22 @@ async def resource_collect(config_name: str):
 
     loop = asyncio.get_running_loop()
     try:
+        from module.server.app import _active_resource_config
+
+        def _write_dir():
+            return _active_resource_config() or name
+
         collector = await loop.run_in_executor(
-            None, collector_registry.collect_once, serial
+            None, lambda: collector_registry.collect_once(serial, active_config_fn=_write_dir)
         )
     except Exception as e:
         logger.exception(e)
         return CollectNowResponse(success=False, message=str(e))
 
     key = collector._last_role_key or _resolve_role(name, "")
+    stored_config = collector._last_write_config or name
     today = date.today().isoformat()
-    day_data = store.load_day(name, key, today)
+    day_data = store.load_day(stored_config, key, today)
     return CollectNowResponse(
         success=True,
         message="已采集",
@@ -512,7 +518,7 @@ async def resource_collect(config_name: str):
 
 
 @resource_app.post("/{config_name}/migrate", response_model=MigrateResponse)
-async def resource_migrate(
+def resource_migrate(
     config_name: str,
     role_key: str = Query(default="", description="把旧版无角色数据迁给哪个角色"),
 ):
@@ -539,16 +545,21 @@ async def resource_stream(
 ):
     """当日资源的 SSE 推送：数值有变化时推一条 `event: snapshot`。"""
     name = _normalize_config(config_name)
-    day = _parse_date(date_text).isoformat() if date_text else date.today().isoformat()
+    fixed_day = _parse_date(date_text).isoformat() if date_text else ""
 
     async def event_stream():
         last_signature = None
         while True:
-            # 每次重新解析角色：切号后会自动跟随到新角色
-            key = _resolve_role(name, role_key)
-            view = store.build_day_view(name, key, day, excluded=_excluded())
+            # 未显式指定日期时按当前日历日动态滚动，避免跨午夜停留在前一天
+            day = fixed_day or date.today().isoformat()
+            # 每次重新解析角色：切号后会自动跟随到新角色（磁盘 I/O 放线程池避免阻塞事件循环）
+            def _read_snapshot():
+                key = _resolve_role(name, role_key)
+                return key, store.build_day_view(name, key, day, excluded=_excluded())
+
+            key, view = await asyncio.to_thread(_read_snapshot)
             signature = json.dumps(
-                [key, [[i["id"], i["count"]] for i in view["items"]]],
+                [day, key, [[i["id"], i["count"]] for i in view["items"]]],
                 ensure_ascii=False,
             )
             if signature != last_signature:

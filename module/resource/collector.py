@@ -74,6 +74,7 @@ class ResourceCollector:
         self._last_signature: str = None
         # 上一次采集到的角色键，用于检测切号
         self._last_role_key: str = None
+        self._last_write_config: str = ""
         # 串行化采集：后台线程与手动 POST /collect 不能同时进游戏解释器
         self._collect_lock = threading.Lock()
 
@@ -278,7 +279,9 @@ class ResourceCollector:
             return
 
         self._last_signature = signature
-        store.append_sample(self._write_config_dir(), role_key, snapshot)
+        write_dir = self._write_config_dir()
+        store.append_sample(write_dir, role_key, snapshot)
+        self._last_write_config = write_dir
         self.schedule.mark_collected()
         # 每日采集成功后才记账（失败允许下个 tick 重试）
         if kind == schedule.KIND_DAILY:
@@ -303,7 +306,8 @@ class ResourceCollector:
             local_binary=self.frida_server_local,
         )
         # frida-server 可能随模拟器重启消失，确保它在跑
-        manager.ensure_running()
+        if not manager.ensure_running():
+            raise MemoryBridgeError("frida-server 启动失败，请确认模拟器 adb root 可用")
         self.device_serial = manager.device_serial
 
         self._bridge = MemoryBridge(
@@ -451,7 +455,7 @@ class CollectorRegistry:
         with self._lock:
             return {k: v.running for k, v in self._collectors.items()}
 
-    def collect_once(self, device_serial: str) -> ResourceCollector:
+    def collect_once(self, device_serial: str, active_config_fn=None) -> ResourceCollector:
         """做一次**一次性**采集，不启动常驻调度线程。
 
         `POST /collect` 用它：原先调 `start()`，会给任何 config 建一个
@@ -473,7 +477,11 @@ class CollectorRegistry:
         except Exception:
             exclude = filters.excluded_ids()
 
-        temp = ResourceCollector(device_serial=device_serial, exclude_ids=exclude)
+        temp = ResourceCollector(
+            device_serial=device_serial,
+            exclude_ids=exclude,
+            active_config_fn=active_config_fn,
+        )
         try:
             temp._collect_once("手动", schedule.KIND_FIRST)
         finally:
