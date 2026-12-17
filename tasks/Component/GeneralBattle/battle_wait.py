@@ -918,8 +918,10 @@ class runtime:
         runtime.pri_ctx['_bw_success_default'].options == OptionSuccessDefault()
         """
         cls._ensure_pub_default()
-        if not isinstance(options, dict):
-            raise
+        if options is None:
+            options = {}
+        elif not isinstance(options, dict):
+            raise TypeError(f'battle wait options must be a dict or None, got {type(options)!r}')
         cls.pub_ctx.options = options
         if plan is not None:
             for hook in [plan.function_setup_name] + plan.sequence_function_names():

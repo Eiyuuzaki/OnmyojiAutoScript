@@ -472,6 +472,52 @@ def test_runtime_update_options_empty_dict_clears_all_slices():
     assert runtime.pri_ctx['_bw_setup_probe'].options == OptionSetupDefault()
 
 
+def test_runtime_update_options_none_clears_all_slices_and_resets_defaults():
+    battle_wait = _make_runtime_probe()
+    getattr(battle_wait, '_bw_setup_probe')()
+    getattr(battle_wait, '_bw_completion_probe')()
+    getattr(battle_wait, '_bw_success_probe')()
+    plan = BattleWaitPlan('setup_probe', 'completion_probe', 'success_probe')
+    runtime.update_options(
+        {
+            'setup': OptionSetupDefault(excludes=['stale']),
+            'completion': OptionCompletionDefault(check_imgs=[]),
+            'success': OptionSuccessDefault(excludes_1=['stale']),
+        },
+        plan=plan,
+    )
+
+    runtime.update_options(None, plan=plan)
+
+    assert runtime.pub_ctx.options == {}
+    assert runtime.pri_ctx['_bw_setup_probe'].options == OptionSetupDefault()
+    assert runtime.pri_ctx['_bw_completion_probe'].options == OptionCompletionDefault()
+    assert runtime.pri_ctx['_bw_success_probe'].options == OptionSuccessDefault()
+
+
+@pytest.mark.parametrize('options', [[], 'invalid', 1])
+def test_runtime_update_options_rejects_non_dict_non_none(options):
+    battle_wait = _make_runtime_probe()
+    getattr(battle_wait, '_bw_setup_probe')()
+
+    with pytest.raises(TypeError, match='dict or None'):
+        runtime.update_options(options, plan=BattleWaitPlan('setup_probe'))
+
+
+def test_strategy_accepts_empty_options_slots():
+    strategy = battle_wait_strategy('success_default')
+
+    @strategy
+    def battle_wait(owner, *, battle_wait_plan, options=None):
+        return runtime.pub_ctx.options
+
+    battle_wait_options.options = None
+    assert battle_wait(object()) == {}
+
+    battle_wait_options.options = {}
+    assert battle_wait(object()) == {}
+
+
 def test_runtime_str_shows_hook_name_and_scope_keys():
     battle_wait = _make_runtime_probe()
     getattr(battle_wait, '_bw_setup_probe')()
