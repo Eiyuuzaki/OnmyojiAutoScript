@@ -1,20 +1,30 @@
 import pytest
+from copy import deepcopy
 
 from tasks.Component.GeneralBattle.battle_wait import (
+    BattleResult,
     BattleWait,
     BattleWaitPlan,
     HookSignal,
+    OptionCompletionDefault,
+    OptionSetupDefault,
+    OptionSuccessDefault,
+    PerBattleSetup,
+    PerBattleState,
+    PerTaskSetup,
     runtime,
     battle_wait_options,
     battle_wait_strategy,
-    _DEFAULT_PER_BATTLE,
 )
+
+
+_DEFAULT_OPTIONS = deepcopy(battle_wait_options.options)
 
 
 @pytest.fixture(autouse=True)
 def reset_battle_wait_plan(monkeypatch):
     monkeypatch.setattr(battle_wait_strategy, 'battle_wait_plan', None)
-    monkeypatch.setattr(battle_wait_options, 'options', None)
+    monkeypatch.setattr(battle_wait_options, 'options', deepcopy(_DEFAULT_OPTIONS))
     runtime.task_owner = None
     runtime.pub_ctx = None
     runtime.pri_ctx = {}
@@ -23,15 +33,8 @@ def reset_battle_wait_plan(monkeypatch):
 def test_default_plan_contains_default_hooks_and_sequence():
     plan = BattleWaitPlan()
 
-    assert tuple(getattr(plan, hook) for hook in BattleWaitPlan.HOOKS_DEFAULT) == (
-        'default',
-        'default',
-        'default',
-        'default',
-        'default',
-        'default',
-    )
-    assert plan.sequence == 'completion>interrupt>success>failure>idle'
+    assert tuple(getattr(plan, hook) for hook in BattleWaitPlan.HOOKS_DEFAULT) == ('default',) * len(BattleWaitPlan.HOOKS_DEFAULT)
+    assert plan.sequence == 'completion>interrupt>prepare>preset>green>red>echo>success>failure>idle'
     assert plan.function_setup_name == '_bw_setup_default'
 
 
@@ -71,7 +74,7 @@ def test_event_and_strategy_can_be_configured_with_both_supported_forms():
 
     assert plan.yyy == 'default'
     assert plan.abcd == 'edf'
-    assert plan.sequence_function_names()[4:6] == [
+    assert plan.sequence_function_names()[-3:-1] == [
         '_bw_yyy_default',
         '_bw_abcd_edf',
     ]
@@ -82,7 +85,6 @@ def test_an_event_cannot_be_configured_with_two_strategies():
         BattleWaitPlan('success_default', success='custom')
 
 
-@pytest.mark.xfail(reason='battle_wait_with_strategy 尚未迁移到 runtime (runtime.current 已移除)', strict=False)
 def test_setup_runs_before_the_wait_loop():
     class OrderedBattleWait(BattleWait):
         def __init__(self):
@@ -97,8 +99,12 @@ def test_setup_runs_before_the_wait_loop():
 
         def _bw_completion_finish(self, pub, pri):
             self.events.append('completion')
-            pub.success = True
+            pub.per_battle.success = BattleResult.SUCCESS
             return HookSignal.DONE
+
+        @classmethod
+        def setup_hook(cls, handlers):
+            runtime.hook_enabled_update(enable=('completion',), disable=())
 
     battle_wait = OrderedBattleWait()
     plan = BattleWaitPlan('setup_record', 'completion_finish')
@@ -107,7 +113,6 @@ def test_setup_runs_before_the_wait_loop():
     assert battle_wait.events == ['setup', 'screenshot', 'completion']
 
 
-@pytest.mark.xfail(reason='battle_wait_with_strategy 尚未迁移到 runtime (runtime.current 已移除)', strict=False)
 def test_custom_hook_is_resolved_and_executed_in_the_configured_sequence():
     class CustomBattleWait(BattleWait):
         def __init__(self):
@@ -122,19 +127,27 @@ def test_custom_hook_is_resolved_and_executed_in_the_configured_sequence():
 
         def _bw_yyy_record(self, pub, pri):
             self.events.append('yyy')
+            pub.per_battle.success = BattleResult.SUCCESS
+            runtime.hook_enabled_update(enable=('completion',), disable=('yyy',))
             return HookSignal.CONTINUE
 
         def _bw_completion_finish(self, pub, pri):
             self.events.append('completion')
-            pub.success = True
             return HookSignal.DONE
+
+        @classmethod
+        def setup_hook(cls, handlers):
+            runtime.hook_enabled_update(
+                enable=('yyy',),
+                disable=('completion', 'interrupt', 'prepare', 'preset', 'green', 'red', 'echo', 'success', 'failure', 'idle'),
+            )
 
     battle_wait = CustomBattleWait()
     plan = BattleWaitPlan(
         'setup_record',
         'yyy_record',
         'completion_finish',
-        sequence='yyy > completion > interrupt > success > failure > idle',
+        sequence='yyy > completion > interrupt > prepare > preset > green > red > echo > success > failure > idle',
     )
 
     assert battle_wait.battle_wait_with_strategy(battle_wait_plan=plan) is True
@@ -144,7 +157,7 @@ def test_custom_hook_is_resolved_and_executed_in_the_configured_sequence():
 def test_custom_sequence_controls_hook_order():
     plan = BattleWaitPlan(
         'yyy_default',
-        sequence='failure > yyy > completion > interrupt > success > idle',
+        sequence='failure > yyy > completion > interrupt > prepare > preset > green > red > echo > success > idle',
     )
 
     assert plan.sequence_function_names() == [
@@ -152,6 +165,11 @@ def test_custom_sequence_controls_hook_order():
         '_bw_yyy_default',
         '_bw_completion_default',
         '_bw_interrupt_default',
+        '_bw_prepare_default',
+        '_bw_preset_default',
+        '_bw_green_default',
+        '_bw_red_default',
+        '_bw_echo_default',
         '_bw_success_default',
         '_bw_idle_default',
     ]
@@ -160,7 +178,7 @@ def test_custom_sequence_controls_hook_order():
 def test_custom_events_without_sequence_are_inserted_before_idle_in_argument_order():
     plan = BattleWaitPlan('yyy_default', 'abcd_edf')
 
-    assert plan.sequence == 'completion>interrupt>success>failure>yyy>abcd>idle'
+    assert plan.sequence == 'completion>interrupt>prepare>preset>green>red>echo>success>failure>yyy>abcd>idle'
 
 
 def test_dynamic_override_does_not_modify_the_default_plan():
@@ -196,15 +214,14 @@ def test_dynamic_override_is_only_valid_for_the_current_call():
 # options 与 plan 同语义: 装饰器覆盖全局, with 临时覆盖并在退出时还原。
 # 本测试锁定新拆分 API —— 策略装饰器只注入 plan, options 由 battle_wait_options
 # 各自负责(装饰器=整份覆盖并跨调用还原, with=进入时 merge、退出还原)。
-@pytest.mark.xfail(reason='battle_wait_with_strategy 尚未迁移到 runtime (runtime.current 已移除)', strict=False)
 def test_options_decorator_and_with_are_scoped_to_the_current_call():
     received = []
     decorator_options = {
-        'completion': {'source': 'decorator'},
-        'success': {'excludes': ['C_REWARD_1']},
+        'completion': {'check_imgs': []},
+        'success': {'excludes_1': ['C_REWARD_1']},
     }
     context_options = {
-        'success': {'excludes': ['C_END_MESSAGE_RIGHT_TOP']},
+        'success': {'excludes_1': ['C_END_MESSAGE_RIGHT_TOP']},
     }
 
     strategy = battle_wait_strategy('setup_record', 'completion_record')
@@ -218,14 +235,18 @@ def test_options_decorator_and_with_are_scoped_to_the_current_call():
 
         def _bw_completion_record(self, pub, pri):
             received.append(pub.options)
-            pub.success = True
+            pub.per_battle.success = BattleResult.SUCCESS
             return HookSignal.DONE
+
+        @classmethod
+        def setup_hook(cls, handlers):
+            runtime.hook_enabled_update(enable=('completion',), disable=())
 
         @strategy
         def battle_wait_plain(self, *args, **kwargs):
             return self.battle_wait_with_strategy(*args, **kwargs)
 
-    battle_wait = object.__new__(OptionBattleWait)
+    battle_wait = BattleWait.__new__(OptionBattleWait)
 
     # ---- 场景 1: 装饰器 = 整份覆盖全局 ---- 
     opts_decorator = battle_wait_options(**decorator_options)
@@ -236,23 +257,24 @@ def test_options_decorator_and_with_are_scoped_to_the_current_call():
         def battle_wait(self, *args, **kwargs):
             return self.battle_wait_with_strategy(*args, **kwargs)
 
-    decorated = object.__new__(Decorated)
+    decorated = BattleWait.__new__(Decorated)
     assert decorated.battle_wait() is True
-    assert received[-1] == decorator_options
+    assert received[-1]['completion'] == OptionCompletionDefault(check_imgs=[])
+    assert received[-1]['success'].excludes_1 == ['C_REWARD_1']
     # 跨调用还原: 槽位回到调用前的状态, 不残留到别处
-    assert battle_wait_options.options is None
+    assert battle_wait_options.options == _DEFAULT_OPTIONS
 
     # ---- 场景 2: with = 临时覆盖, 进入时与当前槽位 merge, 退出还原 ----
     with battle_wait_options(**context_options):
-        assert battle_wait_options.options == context_options
+        assert battle_wait_options.options['success'].excludes_1 == ['C_END_MESSAGE_RIGHT_TOP']
         # 未装饰 options 的入口直接读当前槽位
         assert battle_wait.battle_wait_plain() is True
-        assert received[-1] == context_options
+        assert received[-1]['success'].excludes_1 == ['C_END_MESSAGE_RIGHT_TOP']
 
     # 退出 with 后还原(需要 __exit__ 还原)
-    assert battle_wait_options.options is None
+    assert battle_wait_options.options == _DEFAULT_OPTIONS
     assert battle_wait.battle_wait_plain() is True
-    assert received[-1] is None
+    assert received[-1] == _DEFAULT_OPTIONS
 
 
 # 跨任务(两个任务各自独立声明策略+options)场景。复现 script.py 的调度时序:
@@ -263,7 +285,7 @@ def test_options_decorator_and_with_are_scoped_to_the_current_call():
 def test_cross_task_decorators_switch_plan_and_keep_own_options():
     # 任务 A 的装饰器: 默认 success hook + 自己的 options
     strategy_a = battle_wait_strategy('success_default')
-    opts_a = battle_wait_options(success={'market': 'task_a'})
+    opts_a = battle_wait_options(success={'excludes_1': ['task_a']})
 
     @opts_a
     @strategy_a
@@ -273,13 +295,13 @@ def test_cross_task_decorators_switch_plan_and_keep_own_options():
 
     # 任务 A 运行: 生效的应是它自己的 plan 和 options
     plan_a, options_a = battle_wait_a(object())
-    assert options_a['success']['market'] == 'task_a'
+    assert options_a['success'].excludes_1 == ['task_a']
     # A 装饰(模块加载)后, 全局生效 plan 是 A 的
     assert battle_wait_strategy.battle_wait_plan is plan_a
 
     # 任务 B 后加载并装饰: 不同 success hook + 不同的 options
     strategy_b = battle_wait_strategy(success='activity')
-    opts_b = battle_wait_options(success={'market': 'task_b'})
+    opts_b = battle_wait_options(success={'excludes_1': ['task_b']})
 
     @opts_b
     @strategy_b
@@ -291,8 +313,8 @@ def test_cross_task_decorators_switch_plan_and_keep_own_options():
     plan_b, options_b = battle_wait_b(object())
     assert plan_b.success == 'activity'
     assert battle_wait_strategy.battle_wait_plan is plan_b
-    assert options_b['success']['market'] == 'task_b'
-    assert options_b['success'] == {'market': 'task_b'}
+    assert options_b['success'].excludes_1 == ['task_b']
+    assert options_b['success'] == OptionSuccessDefault(excludes_1=['task_b'])
 
 
 # 未声明 options 的任务不应继承上一个任务的 options —— 后加载者覆盖后,
@@ -301,7 +323,7 @@ def test_cross_task_decorators_switch_plan_and_keep_own_options():
 def test_cross_task_options_do_not_leak_between_tasks():
     # 任务 A: 声明 options → 覆盖全局
     strategy_a = battle_wait_strategy('success_default')
-    opts_a = battle_wait_options(success={'market': 'task_a'})
+    opts_a = battle_wait_options(success={'excludes_1': ['task_a']})
 
     @opts_a
     @strategy_a
@@ -309,11 +331,11 @@ def test_cross_task_options_do_not_leak_between_tasks():
         return battle_wait_plan, options
 
     _, options_a = battle_wait_a(object())
-    assert options_a['success']['market'] == 'task_a'
+    assert options_a['success'].excludes_1 == ['task_a']
 
     # 任务 B: 声明自己的 options → 不残留 A 的任何键
     strategy_b = battle_wait_strategy(success='activity')
-    opts_b = battle_wait_options(success={'market': 'task_b'})
+    opts_b = battle_wait_options(success={'excludes_1': ['task_b']})
 
     @opts_b
     @strategy_b
@@ -322,7 +344,7 @@ def test_cross_task_options_do_not_leak_between_tasks():
 
     plan_b, options_b = battle_wait_b(object())
     assert plan_b.success == 'activity'
-    assert options_b['success'] == {'market': 'task_b'}
+    assert options_b['success'] == OptionSuccessDefault(excludes_1=['task_b'])
 
 
 # ------------------------------------------------------------------------------------------------------------------
@@ -344,6 +366,10 @@ def _make_runtime_probe():
 
         def _bw_success_probe(self, pub, pri):
             self.calls.append(('success', pub, pri))
+            return HookSignal.DONE
+
+        def _bw_randomclick_probe(self, pub, pri):
+            self.calls.append(('randomclick', pub, pri))
             return HookSignal.DONE
 
     return RuntimeProbe()
@@ -377,33 +403,38 @@ def test_runtime_task_owner_switch_resets_per_task():
     battle_wait = _make_runtime_probe()
     getattr(battle_wait, '_bw_setup_probe')()
     runtime.pub_ctx.cross['keep'] = 1
-    runtime.pub_ctx.per_task['drop'] = 1
-    runtime.pri_ctx['_bw_setup_probe'].per_task['drop'] = 1
+    runtime.pub_ctx.per_task.count = 7
+    getattr(battle_wait, '_bw_randomclick_probe')()
+    runtime.pri_ctx['_bw_randomclick_probe'].per_task.last_attempt_time = 12.0
 
     # 换一个 owner 触发 reset_per_task: cross 保留, per_task 清空
     other = _make_runtime_probe()
     getattr(other, '_bw_setup_probe')()
+    getattr(other, '_bw_randomclick_probe')()
 
     assert runtime.pub_ctx.cross == {'keep': 1}
-    assert runtime.pub_ctx.per_task == {}
-    assert runtime.pri_ctx['_bw_setup_probe'].per_task == {}
+    assert runtime.pub_ctx.per_task.count == 0
+    assert runtime.pri_ctx['_bw_setup_probe'].per_task == PerTaskSetup()
+    assert runtime.pri_ctx['_bw_randomclick_probe'].per_task.last_attempt_time == 0.0
 
 
 def test_runtime_reset_per_battle_keeps_cross_and_per_task():
     battle_wait = _make_runtime_probe()
     getattr(battle_wait, '_bw_setup_probe')()
     runtime.pub_ctx.cross['c'] = 1
-    runtime.pub_ctx.per_task['t'] = 1
-    runtime.pub_ctx.per_battle['b'] = 1
-    runtime.pri_ctx['_bw_setup_probe'].per_battle['b'] = 1
+    runtime.pub_ctx.per_task.count = 1
+    runtime.pub_ctx.per_battle.success = BattleResult.SUCCESS
+    runtime.pub_ctx.per_battle.hook_enabled.add('completion')
+    getattr(battle_wait, '_bw_randomclick_probe')()
+    runtime.pri_ctx['_bw_randomclick_probe'].per_battle.execution_count = 5
 
     runtime.reset_per_battle()
 
     assert runtime.pub_ctx.cross == {'c': 1}
-    assert runtime.pub_ctx.per_task == {'t': 1}
-    assert runtime.pub_ctx.per_battle == _DEFAULT_PER_BATTLE()
-    assert 'b' not in runtime.pub_ctx.per_battle
-    assert runtime.pri_ctx['_bw_setup_probe'].per_battle == {}
+    assert runtime.pub_ctx.per_task.count == 1
+    assert runtime.pub_ctx.per_battle == PerBattleState()
+    assert runtime.pri_ctx['_bw_setup_probe'].per_battle == PerBattleSetup()
+    assert runtime.pri_ctx['_bw_randomclick_probe'].per_battle.execution_count == 0
 
 
 def test_runtime_update_options_distributes_by_hook_event_name():
@@ -412,42 +443,48 @@ def test_runtime_update_options_distributes_by_hook_event_name():
     getattr(battle_wait, '_bw_completion_probe')()
     getattr(battle_wait, '_bw_success_probe')()
 
-    runtime.update_options({
-        'setup': {'x': 1},
-        'completion': {'y': 2},
-        'success': {'z': 3},
-    })
+    plan = BattleWaitPlan('setup_probe', 'completion_probe', 'success_probe')
+    options = {
+        'setup': OptionSetupDefault(excludes=['setup-area']),
+        'completion': OptionCompletionDefault(check_imgs=[]),
+        'success': OptionSuccessDefault(excludes_1=['success-area']),
+    }
+    runtime.update_options(options, plan=plan)
 
     # pub 拿整份 options
-    assert runtime.pub_ctx.options['setup'] == {'x': 1}
+    assert runtime.pub_ctx.options == options
     # 每个 hook 的 pri 只拿自己事件名对应的 slice
-    assert runtime.pri_ctx['_bw_setup_probe'].options == {'x': 1}
-    assert runtime.pri_ctx['_bw_completion_probe'].options == {'y': 2}
-    assert runtime.pri_ctx['_bw_success_probe'].options == {'z': 3}
+    assert runtime.pri_ctx['_bw_setup_probe'].options is options['setup']
+    assert runtime.pri_ctx['_bw_completion_probe'].options is options['completion']
+    assert runtime.pri_ctx['_bw_success_probe'].options is options['success']
 
 
-def test_runtime_update_options_none_clears_all_slices():
+def test_runtime_update_options_empty_dict_clears_all_slices():
     battle_wait = _make_runtime_probe()
     getattr(battle_wait, '_bw_setup_probe')()
-    runtime.update_options({'setup': {'x': 1}})
-    assert runtime.pub_ctx.options['setup'] == {'x': 1}
+    plan = BattleWaitPlan('setup_probe')
+    runtime.update_options({'setup': OptionSetupDefault(excludes=['stale'])}, plan=plan)
+    assert runtime.pub_ctx.options['setup'].excludes == ['stale']
 
-    runtime.update_options(None)
+    runtime.update_options({}, plan=plan)
 
     assert runtime.pub_ctx.options == {}
-    assert runtime.pri_ctx['_bw_setup_probe'].options == {}
+    assert runtime.pri_ctx['_bw_setup_probe'].options == OptionSetupDefault()
 
 
 def test_runtime_str_shows_hook_name_and_scope_keys():
     battle_wait = _make_runtime_probe()
     getattr(battle_wait, '_bw_setup_probe')()
-    runtime.pub_ctx.per_task['stage'] = 1
-    runtime.pri_ctx['_bw_setup_probe'].per_battle['clicked'] = True
-    runtime.update_options({'setup': {'x': 1}})
+    runtime.pub_ctx.per_task.count = 1
+    runtime.pri_ctx['_bw_setup_probe'].cross['clicked'] = True
+    runtime.update_options(
+        {'setup': OptionSetupDefault(excludes=['x'])},
+        plan=BattleWaitPlan('setup_probe'),
+    )
 
     text = str(battle_wait.__class__._bw_setup_probe)
 
     assert '_bw_setup_probe' in text
-    assert 'stage' in text
+    assert 'count' in text
     assert 'clicked' in text
     assert 'setup' in text
