@@ -8,7 +8,8 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from module.atom.image import RuleImage, set_roi_match_padding
+from module.atom.image import ROI_BACK_EXPAND, RuleImage
+from module.base.utils.utils import expand_roi
 from tasks.Component.Costume.config import CarpBannerType
 from tasks.Component.Costume.costume_base import CostumeBase
 from tasks.Component.CostumeCarpBanner.assets import CostumeCarpBannerAssets
@@ -66,16 +67,18 @@ def configured_rules():
     return {name: getattr(probe, name) for name in TARGETS}
 
 
-class RealmMultiScaleTests(unittest.TestCase):
-    def setUp(self):
-        # padding 无 getter，0 是其默认值；用 addCleanup 注册还原，
-        # setUp 中途失败时也保证全局 padding 不残留到后续用例
-        self.addCleanup(set_roi_match_padding, 0)
+def apply_padding(rules: dict, padding):
+    # 资产规则 roi_back 构造期已外扩 ROI_BACK_EXPAND；padding 语义为
+    # 相对 JSON 原始 roi 的外扩量，按差值调整（0 回到原始 roi）
+    for rule in rules.values():
+        rule.roi_back = expand_roi(rule.roi_back, padding - ROI_BACK_EXPAND)
+    return rules
 
+
+class RealmMultiScaleTests(unittest.TestCase):
     def test_all_seven_visible_elements_match_at_correct_locations(self):
         for padding in (0, 2):
-            set_roi_match_padding(padding)
-            for name, rule in configured_rules().items():
+            for name, rule in apply_padding(configured_rules(), padding).items():
                 with self.subTest(padding=padding, name=name):
                     self.assertTrue(rule.match(screenshot(), threshold=0.6 if name == 'I_BOX_EXP' else None))
                     x, y, w, h = rule.roi_front
@@ -87,8 +90,7 @@ class RealmMultiScaleTests(unittest.TestCase):
 
     def test_missing_target_is_not_accepted(self):
         for padding in (0, 2):
-            set_roi_match_padding(padding)
-            for name, rule in configured_rules().items():
+            for name, rule in apply_padding(configured_rules(), padding).items():
                 with self.subTest(padding=padding, name=name):
                     image = screenshot()
                     x, y, w, h = TARGETS[name]
@@ -126,11 +128,10 @@ class RealmMultiScaleTests(unittest.TestCase):
         image = np.zeros((720, 1280, 3), dtype=np.uint8)
         image[280:640, 790:1150] = crop
         for padding in (0, 2):
-            set_roi_match_padding(padding)
             for name in ('I_BOX_EXP', 'I_BOX_EXP_MAX'):
                 for roi in ((875, 285, 255, 240), (790, 480, 350, 150)):
                     rule = deepcopy(getattr(KekkaiUtilizeAssets, name))
-                    rule.roi_back = roi
+                    rule.roi_back = expand_roi(roi, padding)
                     self.assertFalse(rule.match(image, threshold=0.6),
                                      (name, roi, rule.last_score))
 
