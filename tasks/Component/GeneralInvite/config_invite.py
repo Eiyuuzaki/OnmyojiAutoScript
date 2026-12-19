@@ -2,8 +2,8 @@
 # @author runhey
 # github https://github.com/runhey
 from enum import Enum
-from datetime import datetime, time
-from pydantic import BaseModel, ValidationError, validator, Field
+from datetime import time
+from pydantic import BaseModel, Field
 
 from tasks.Component.config_base import Time
 

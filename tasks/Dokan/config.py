@@ -62,7 +62,12 @@ class AttackAccountConfig(BaseModel):
     # remain_attack_count 值记录的时间,不用配置
     attack_date: str = Field(default='2023-01-01', description='attack_date_help')
     # 每日最大攻击次数(1-2,默认2次),建议:僵尸寮配置2,其他寮配置1
-    daily_attack_count: int = Field(default=2, description='daily_attack_count_help')
+    daily_attack_count: int = Field(default=2, ge=1, le=2, description='daily_attack_count_help')
+    # 当前道馆上下文：序号(0=第一个,1=第二个,-1=无当前道馆)、是否已扣减、所属日期。
+    # 馆主次数按上下文序号取，不再仅凭 remain_attack_count 猜测（remain=1 有歧义）
+    current_dokan_index: int = Field(default=-1, description='current_dokan_index_help')
+    current_dokan_debited: bool = Field(default=False, description='current_dokan_debited_help')
+    current_dokan_day: str = Field(default='', description='current_dokan_day_help')
     # 攻击馆主配置,格式:ATTACK_X_Y          X:  第一个道馆,只打馆主一阵/两阵都打
     #                                    Y:  第二个道馆,只打馆主一阵/两阵都打
     # 建议普通寮配置ATTACK_TWO_TWO,僵尸寮看自己喜好
@@ -74,9 +79,48 @@ class AttackAccountConfig(BaseModel):
         if today != self.attack_date:
             self.attack_date = today
             self.remain_attack_count = 2
+            # 跨天同时清理当前道馆上下文
+            self.current_dokan_index = -1
+            self.current_dokan_debited = False
+            self.current_dokan_day = ''
         if not callback:
             return
         callback()
+
+    def _context_valid(self) -> bool:
+        today = datetime.now().strftime("%Y-%m-%d")
+        return self.current_dokan_day == today and self.current_dokan_index in (0, 1)
+
+    def ensure_dokan_context(self, callback=None):
+        """
+        确保当前道馆上下文已建立（集结等直接进入道馆的场景调用）。
+        已有当日上下文则保持不变；否则按剩余次数推断：
+        remain>=2 为第一个道馆（未扣减），remain==1 为第二个道馆（未扣减），
+        remain==0 为第二个道馆（已扣减）。
+        """
+        if self._context_valid():
+            return
+        today = datetime.now().strftime("%Y-%m-%d")
+        if self.daily_attack_count == 1 or self.remain_attack_count >= 2:
+            self.current_dokan_index = 0
+            self.current_dokan_debited = False
+        elif self.remain_attack_count == 1:
+            self.current_dokan_index = 1
+            self.current_dokan_debited = False
+        else:
+            self.current_dokan_index = 1
+            self.current_dokan_debited = True
+        self.current_dokan_day = today
+        if callback:
+            callback()
+
+    def finish_dokan(self, callback=None):
+        """当前道馆流程结束：清理上下文（剩余次数由 UI 同步单独维护）。"""
+        self.current_dokan_index = -1
+        self.current_dokan_debited = False
+        self.current_dokan_day = ''
+        if callback:
+            callback()
 
     def attack_dokan_master_count(self) -> int:
         """
@@ -88,17 +132,23 @@ class AttackAccountConfig(BaseModel):
             return 0
         if self.attack_dokan_master == AttackDokanMasterType.ATTACK_TWO_TWO:
             return 2
-        # 只攻击一次
-        # 或者
-        # 还有一次选择寮的机会,即,在打第一个寮的过程中
-        if self.daily_attack_count == 1 or self.remain_attack_count >= 1:
+        # 每日只打一次：取第一个道馆的编码部分
+        if self.daily_attack_count == 1:
             return int(self.attack_dokan_master) // 3
-        # 攻击两次 且 在打第二个寮的过程中
+        # 优先按已建立的当前道馆上下文取序号，避免 remain=1 的歧义
+        if self._context_valid():
+            if self.current_dokan_index == 0:
+                return int(self.attack_dokan_master) // 3
+            return int(self.attack_dokan_master) % 3
+        # 无上下文时按剩余次数推断：>=2 第一个，<=1 第二个
+        if self.remain_attack_count >= 2:
+            return int(self.attack_dokan_master) // 3
         return int(self.attack_dokan_master) % 3
 
     def set_attack_count(self, count=2, callback=None):
         if count < 0:
             return
+        # 只同步剩余次数，不清理当前道馆上下文（UI 同步不等于当前道馆结束）
         self.attack_date = datetime.now().strftime("%Y-%m-%d")
         self.remain_attack_count = count
         if not callback:
@@ -110,7 +160,18 @@ class AttackAccountConfig(BaseModel):
         if today != self.attack_date:
             self.attack_date = today
             self.remain_attack_count = 2
-        self.remain_attack_count -= count
+            self.current_dokan_index = -1
+            self.current_dokan_debited = False
+            self.current_dokan_day = ''
+        # 选中道馆时建立上下文并幂等扣减：同一道馆重复识别不重复扣
+        if not self._context_valid():
+            self.current_dokan_index = 0 if (self.daily_attack_count == 1
+                                              or self.remain_attack_count >= 2) else 1
+            self.current_dokan_day = today
+            self.current_dokan_debited = False
+        if not self.current_dokan_debited:
+            self.remain_attack_count -= count
+            self.current_dokan_debited = True
         if not callback:
             return
         callback()
@@ -122,8 +183,8 @@ class DokanConfig(BaseModel):
     # # 选择哪一个竂
     # dokan_declear_war_priority: int = Field(default=0, description='dokan_declear_war_priority_help')
 
-    # 攻击优先顺序: 见习=0,初级=1...
-    dokan_attack_priority: int = Field(default=0, description='dokan_attack_priority_help')
+    # 攻击优先顺序: 见习=0,初级=1...（共 5 档，与 _attack_priorities 长度一致）
+    dokan_attack_priority: int = Field(default=0, ge=0, le=4, description='dokan_attack_priority_help')
 
     # 失败CD后自动加油
     dokan_auto_cheering_while_cd: bool = Field(default=False, description='dokan_auto_cheering_while_cd_help')
