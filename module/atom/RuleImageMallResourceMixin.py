@@ -38,6 +38,7 @@ class RuleImageMallResourceMixin:
 
             return (x, y, int(w), int(h))
         except Exception:
+            logger.exception('match_and_get_roi failed')
             return None
 
     def get_mall_resource_text_roi(self, image, threshold=None):
@@ -63,6 +64,7 @@ class RuleImageMallResourceMixin:
 
             return (x, y, w, h)
         except Exception:
+            logger.exception('get_mall_resource_text_roi failed')
             return None
 
     def build_mall_resource_ocr(self, image, threshold=None, name="mall_resource"):
@@ -88,4 +90,5 @@ class RuleImageMallResourceMixin:
                 name=name
             )
         except Exception:
+            logger.exception('build_mall_resource_ocr failed')
             return None

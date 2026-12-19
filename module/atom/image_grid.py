@@ -24,11 +24,11 @@ class ImageGrid:
                 return image
         return None
 
-    def find_everyone(self, img: np.array) -> list or None:
+    def find_everyone(self, img: np.array) -> list:
         """
         自下而上查找所有匹配项，返回带对应image对象的排序结果
         :param img: 待匹配图像
-        :return: 排序后的列表，每个元素为(image对象, (x, y, w, h))，无匹配返回None
+        :return: 排序后的列表，每个元素为(image对象, score, (x, y, w, h))，无匹配返回空列表
         """
         matched = []
         # 收集匹配结果时保留来源image
@@ -37,10 +37,10 @@ class ImageGrid:
             for (score, x, y, w, h) in matches:
                 matched.append( (image, score, (x, y, w, h)) )
 
-        # 按y坐标升序排列（屏幕坐标系从上到下）
+        # 先按y坐标升序排列，再按x坐标升序排列（屏幕坐标系从上到下、从左到右）
         sorted_results = sorted(
             matched,
-            key=lambda item: item[2][1]  # item[1]是坐标元组，取y值
+            key=lambda item: (item[2][1], item[2][0])  # item[2]是坐标元组，依次取y、x值
         )
 
-        return sorted_results if sorted_results else None
+        return sorted_results

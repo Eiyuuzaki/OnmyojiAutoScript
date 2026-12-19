@@ -15,13 +15,17 @@ class BezierTrajectory:
     @classmethod
     def _bztsg(cls, dataTrajectory):
         lengthOfdata = len(dataTrajectory)
+        coefficients = [
+            math.factorial(lengthOfdata - 1) / (math.factorial(s) * math.factorial(lengthOfdata - 1 - s))
+            for s in range(lengthOfdata)
+        ]
+        span = dataTrajectory[-1][0] - dataTrajectory[0][0]
 
         def staer(x):
-            t = ((x - dataTrajectory[0][0]) / (dataTrajectory[-1][0] - dataTrajectory[0][0]))
+            t = (x - dataTrajectory[0][0]) / span if span != 0 else 0.0
             y = np.array([0, 0], dtype=np.float64)
             for s in range(len(dataTrajectory)):
-                y += dataTrajectory[s] * ((math.factorial(lengthOfdata - 1) / (
-                            math.factorial(s) * math.factorial(lengthOfdata - 1 - s))) * math.pow(t, s) * math.pow(
+                y += dataTrajectory[s] * (coefficients[s] * math.pow(t, s) * math.pow(
                     (1 - t), lengthOfdata - 1 - s))
             return y[1]
 
@@ -29,6 +33,8 @@ class BezierTrajectory:
 
     @classmethod
     def _type(cls, type, x, numberList):
+        if numberList <= 0:
+            return np.array([float(x[1])])
         numberListre = []
         pin = (x[1] - x[0]) / numberList
         if type == 0:
@@ -53,8 +59,12 @@ class BezierTrajectory:
             if pin >= 0:
                 numberListre = numberListre[::-1]
         numberListre = np.abs(np.array(numberListre) - max(numberListre))
-        biaoNumberList = ((numberListre - numberListre[numberListre.argmin()]) / (
-                    numberListre[numberListre.argmax()] - numberListre[numberListre.argmin()])) * (x[1] - x[0]) + x[0]
+        minimum = numberListre[numberListre.argmin()]
+        denominator = numberListre[numberListre.argmax()] - minimum
+        if denominator == 0:
+            biaoNumberList = np.full(len(numberListre), float(x[0]))
+        else:
+            biaoNumberList = ((numberListre - minimum) / denominator) * (x[1] - x[0]) + x[0]
         biaoNumberList[0] = x[0]
         biaoNumberList[-1] = x[1]
         return biaoNumberList
@@ -121,12 +131,18 @@ class BezierTrajectory:
         :return:返回一个字典trackArray对应轨迹数组，P对应贝塞尔曲线的影响点
         '''
         s = []
+        numberList = max(1, int(numberList))
+        if start[0] == end[0]:
+            return [
+                [int(start[0]), int(start[1] + (end[1] - start[1]) * i / numberList)]
+                for i in range(1, numberList + 1)
+            ]
         fun = cls.simulation(start, end, le, deviation, bias)
         w = fun['P']
         fun = fun["equation"]
         if cbb != 0:
-            numberListOfcbb = round(numberList*0.2/(cbb+1))
-            numberList -= (numberListOfcbb*(cbb+1))
+            numberListOfcbb = max(1, round(numberList*0.2/(cbb+1)))
+            numberList = max(1, numberList - (numberListOfcbb*(cbb+1)))
 
             xTrackArray = cls._type(type, [start[0], end[0]], numberList)
             for i in xTrackArray:
@@ -141,7 +157,6 @@ class BezierTrajectory:
                 else:
                     d = np.array([end[0] - (yhh - dq * i), ((end[1]-start[1])/(end[0]-start[0]))*(end[0]-(yhh-dq*i)) +(end[1]-((end[1]-start[1])/(end[0]-start[0]))*end[0])  ])
                     kg = 0
-                print(d)
                 y = cls.trackArray(ends, d, numberListOfcbb, le=2, deviation=0, bias=0.5, type=0, cbb=0, yhh=10)
                 s += list(y['trackArray'])
                 ends = d
