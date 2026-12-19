@@ -112,7 +112,8 @@ class ProcessManager(QObject):
 
             # 初始化启动进程
             self.processes[config] = ScriptProcess(config, port, q, update_queue=self.update_queue)
-            self.log_thread[config].start()
+            if not self.log_thread[config].is_alive():
+                self.log_thread[config].start()
 
             # 下面是启动 zerorpc 客户端
             logger.info(f'Create script {config} on port {port}')
@@ -183,9 +184,18 @@ class ProcessManager(QObject):
         """
         process = self.processes.get(config)
         if process is not None:
-            self._terminate_process(process)
-        self.stop_log(config)
-        self._close_client(config)
+            try:
+                self._terminate_process(process)
+            except Exception:
+                logger.exception(f'Terminate script {config} error')
+        try:
+            self.stop_log(config)
+        except Exception:
+            logger.exception(f'Stop log thread of {config} error')
+        try:
+            self._close_client(config)
+        except Exception:
+            logger.exception(f'Close client of {config} error')
         self.processes.pop(config, None)
         self.ports.pop(config, None)
         self.configs.pop(config, None)
@@ -235,7 +245,10 @@ class ProcessManager(QObject):
         :return:
         """
         for config in list(self.processes):
-            self.processes[config].stop()
+            try:
+                self.processes[config].stop()
+            except Exception:
+                logger.exception(f'Stop script {config} error')
         logger.info(f'Stop all script')
 
     def restart_all(self) -> None:
@@ -244,7 +257,10 @@ class ProcessManager(QObject):
         :return:
         """
         for config in list(self.processes):
-            self.restart(config)
+            try:
+                self.restart(config)
+            except Exception:
+                logger.exception(f'Restart script {config} error')
         logger.info(f'Restart all script')
 
     def get_client(self, config: str) -> zerorpc.Client:
@@ -433,6 +449,11 @@ class ProcessManager(QObject):
             self.log_queue[config_name] = self.manager.Queue()
 
         thread = self.log_thread.get(config_name)
+        stop_event = self.log_stop_events.get(config_name)
+        if stop_event is not None and stop_event.is_set():
+            # 旧线程已收到停止信号：强制重建队列与线程，避免复用无人消费的旧队列
+            self.log_queue[config_name] = self.manager.Queue()
+            thread = None
         if thread is None or not thread.is_alive():
             stop_event = Event()
             self.log_stop_events[config_name] = stop_event
@@ -514,11 +535,20 @@ class ProcessManager(QObject):
         """
         self.stop_update_tasks()
         for config in list(self.processes):
-            self.remove(config)
+            try:
+                self.remove(config)
+            except Exception:
+                logger.exception(f'Remove script {config} during shutdown error')
         for config in list(self.log_thread):
-            self.stop_log(config)
+            try:
+                self.stop_log(config)
+            except Exception:
+                logger.exception(f'Stop log thread of {config} during shutdown error')
         for config in list(self.clients):
-            self._close_client(config)
+            try:
+                self._close_client(config)
+            except Exception:
+                logger.exception(f'Close client of {config} during shutdown error')
         self.manager.shutdown()
         self.update_queue = None
 
@@ -530,6 +560,8 @@ class ProcessManager(QObject):
         """
         logger.info(f'Update thread start')
         while not self.update_stop_event.is_set():
+            if self.update_queue is None:
+                break
             try:
                 update = self.update_queue.get(timeout=1)
                 if self.update_stop_event.is_set():
@@ -575,7 +607,11 @@ class ProcessManager(QObject):
             return
         if not self.processes[config].is_alive():
             logger.info(f'Start script {config}')
-            self.restart(config)
+            try:
+                self.restart(config)
+            except Exception:
+                logger.exception(f'Start script {config} error')
+                return
         else:
             logger.info(f'Script {config} is already running')
 

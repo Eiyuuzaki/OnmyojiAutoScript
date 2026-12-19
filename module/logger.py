@@ -18,10 +18,13 @@ from typing import Callable, List
 
 def cleanup_logs(log_dir: str = "./log", keep_days: int = 14):
     """删除 log_dir 下所有早于 keep_days 的文件夹和文件"""
+    if keep_days <= 0:
+        # 0/负数语义为不清理，避免把当天日志也删掉
+        logger.info(f"Skip log cleanup because keep_days is {keep_days}")
+        return
     log_path = Path(log_dir)
     if not log_path.exists():
         return  # 目录都没有，直接退出
-    keep_days = max(0, keep_days)
     keep_days_ago_ts = (datetime.now() - timedelta(days=keep_days)).timestamp()
     for name in os.listdir(log_path):
         full_path = os.path.join(log_path, name)

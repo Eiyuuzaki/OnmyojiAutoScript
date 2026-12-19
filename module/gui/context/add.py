@@ -52,9 +52,14 @@ class Add(QObject):
         :param template:
         :return:
         """
-        config_path = Path.cwd() / 'config'
-        template_path = config_path / f'{template}.json'
-        file_path = config_path / f'{file}.json'
+        # 与服务端共用配置名校验，防止 ../ 等越界写
+        from module.server.config_manager import ConfigManager
+        try:
+            file_path = ConfigManager._config_file_path(file)
+            template_path = ConfigManager._config_file_path(template)
+        except Exception:
+            logger.exception(f'Invalid config name: {file}')
+            return
         with open(template_path, 'r', encoding='utf-8') as f:
             template_content = f.read()
         try:

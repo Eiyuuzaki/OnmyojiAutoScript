@@ -39,7 +39,7 @@ def handle_sensitive_text(text):
         r'(OnmyojiAutoScript|OAS)(?=[\\/"]|$)',
         lambda match: f'{match[1]}C:\\fakepath\\{match[2]}',
         text,
-        flags=re.IGNORECASE,
+        flags=re.IGNORECASE | re.MULTILINE,
     )
     return text
 

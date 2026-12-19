@@ -47,13 +47,24 @@ app.add_middleware(
 
 
 class PasswordMiddleware:
-    """设置口令后，非本机请求必须携带正确口令（X-OAS-Password 或 Bearer）。"""
+    """设置口令后，非本机请求必须携带正确口令（X-OAS-Password 或 Bearer）。
+
+    注意：本机判定只看连接来源 IP。同机 Nginx/Caddy 反代会使外部请求
+    全被判为本机、口令形同虚设；部署反代时须与本服务不同机，或由反代
+    自行增加口令校验。
+    """
 
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
         if scope['type'] not in {'http', 'websocket'}:
+            await self.app(scope, receive, send)
+            return
+
+        # CORS 预检不带口令头：Password 在 CORS 外层时直接放行 OPTIONS，
+        # 否则远程跨源部署的预检会被 401 且无 CORS 头
+        if scope['type'] == 'http' and scope.get('method') == 'OPTIONS':
             await self.app(scope, receive, send)
             return
 
