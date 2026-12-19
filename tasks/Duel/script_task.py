@@ -4,7 +4,9 @@
 from time import sleep
 
 import random
-from datetime import time, datetime, timedelta
+from datetime import copy
+import copy
+import time, datetime, timedelta
 
 from module.logger import logger
 from module.exception import TaskEnd
@@ -222,8 +224,9 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, DuelAssets, SwitchOnmyoji):
         roi_y = self.I_DUEL_HONOR.roi_front[1]
         roi_w = 110
         roi_h = self.I_DUEL_HONOR.roi_front[3]
-        self.O_D_HONOR.roi = [roi_x, roi_y, roi_w, roi_h]
-        current, remain, total = self.O_D_HONOR.ocr(self.device.image)
+        honor_rule = copy.copy(self.O_D_HONOR)
+        honor_rule.roi = [roi_x, roi_y, roi_w, roi_h]
+        current, remain, total = honor_rule.ocr(self.device.image)
         return current == total and remain == 0
 
     def get_and_update_cur_score(self, skip_screenshot: bool = True) -> int:

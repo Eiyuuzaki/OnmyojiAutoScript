@@ -15,6 +15,25 @@ class InviteHistoryItem(BaseModel):
     time: DateTime
 
 
+def _refresh_window_start(moment: datetime) -> datetime:
+    """悬赏封印每日 05:00 与 18:00 刷新：返回 moment 所属刷新窗口的起始时刻。"""
+    morning = moment.replace(hour=5, minute=0, second=0, microsecond=0)
+    evening = moment.replace(hour=18, minute=0, second=0, microsecond=0)
+    if moment >= evening:
+        return evening
+    if moment >= morning:
+        return morning
+    return evening - timedelta(days=1)
+
+
+def needs_refresh(last_time: datetime, now: datetime = None) -> bool:
+    """跨刷新窗口或间隔超过 13 小时即需要重新处理。"""
+    now = now or datetime.now()
+    if now - last_time > timedelta(hours=13):
+        return True
+    return _refresh_window_start(now) != _refresh_window_start(last_time)
+
+
 class InviteInfo(BaseModel):
     # 被邀请人员昵称
     name: str = Field(default="", description='name_help')
@@ -34,21 +53,13 @@ class InviteInfo(BaseModel):
     def need_invite(self, ctype: CooperationType):
         if not ctype & CooperationSelectMask[self.default_invite_type.value]:
             return False
-        last_time = self.__getattribute__("invite_history_" + str(ctype))
-
-        now = datetime.now()
-        if now - last_time > timedelta(hours=13):
-            return True
-        if (last_time.hour >= 18 or last_time.hour < 5) and (18 > now.hour >= 5):
-            return True
-        if (5 <= last_time.hour < 18) and now.hour >= 18:
-            return True
-        return False
+        last_time = getattr(self, f"invite_history_{ctype.value}")
+        return needs_refresh(last_time)
 
     def update_invite_history(self, ctype: CooperationType, name=None):
         if name != self.name:
             return
-        self.__setattr__("invite_history_" + str(ctype), datetime.now())
+        setattr(self, f"invite_history_{ctype.value}", datetime.now())
 
     def is_valid(self):
         return self.name != "" and self.name is not None
@@ -65,19 +76,19 @@ class FindJade(ConfigBase):
     scheduler: Scheduler = Field(default_factory=Scheduler)
     find_jade_config: FindJadeConfig = Field(default_factory=FindJadeConfig)
     # 邀请人员信息
-    invite_info_list: list[InviteInfo] = None
+    invite_info_list: list[InviteInfo] = Field(default_factory=list)
     # 小号信息
-    sup_account_list: list[AccountInfo] = None
+    sup_account_list: list[AccountInfo] = Field(default_factory=list)
 
     def get_invite_name(self, ctype: CooperationType):
-        for info in self.invite_info_list:
+        for info in self.invite_info_list or []:
             if info.need_invite(ctype):
                 return info.name
         return ""
 
     def update_invite_history(self, ctype: CooperationType, name: str):
         # 更新邀请信息
-        for info in self.invite_info_list:
+        for info in self.invite_info_list or []:
             if info.name != name:
                 continue
             info.update_invite_history(ctype, name)
@@ -96,8 +107,8 @@ class FindJade(ConfigBase):
             综合得出该值
         """
         result = CooperationSelectMask.NoInvite
-        for info in self.invite_info_list:
-            result |= CooperationSelectMask[info.default_invite_type]
+        for info in self.invite_info_list or []:
+            result |= CooperationSelectMask[info.default_invite_type.value]
         name = CooperationSelectMask(result).name
         return CooperationSelectMaskDescription(name)
 
@@ -120,15 +131,16 @@ class FindJade(ConfigBase):
                     if item.is_valid():
                         data[list_name].append(item)
                     remove_keys.append(key)
-                except ValidationError as e:
-                    pass
-                except TypeError as e:
-                    pass
+                except (ValidationError, TypeError) as e:
+                    logger.warning(f'FindJade config item {key} is invalid and will be dropped: {e}')
+                    remove_keys.append(key)
 
             for key in remove_keys:
                 del data[key]
 
             if item_type is not None:
+                # 数量配置调小后要截断，否则已删除的账号仍会被登录
+                data[list_name] = data[list_name][:list_size]
                 if len(data[list_name]) < list_size:
                     for i in range(list_size - len(data[list_name])):
                         data[list_name].append(item_type())
@@ -144,11 +156,9 @@ class FindJade(ConfigBase):
         data = {}
 
         def v_dump(v):
-            try:
+            if isinstance(v, BaseModel):
                 return v.model_dump()
-            except AttributeError as e:
-                logger.error(e)
-                return v
+            return v
 
         for key, value in properties.items():
             if isinstance(value, list):

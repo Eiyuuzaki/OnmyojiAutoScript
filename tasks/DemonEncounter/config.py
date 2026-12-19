@@ -1,12 +1,12 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-from pydantic import BaseModel, Field
-from enum import Enum, IntEnum
+from pydantic import AliasChoices, BaseModel, Field
+from enum import IntEnum
 from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig
 
 from tasks.Component.config_scheduler import Scheduler
-from tasks.Component.config_base import ConfigBase, TimeDelta, dynamic_hide
+from tasks.Component.config_base import ConfigBase, dynamic_hide
 
 
 class BossType(IntEnum):
@@ -72,23 +72,36 @@ class BestDemonConfig(BaseModel):
     best_demon_gashadokuro: str = Field(default="group,team", description="极荒骷髅御魂")
     best_demon_namazu: str = Field(default="group,team", description="极地震鲇御魂")
     best_demon_oboroguruma: str = Field(default="group,team", description="极胧车御魂")
-    best_demon_nightly_aramitamau: str = Field(default="group,team", description="极夜荒魂御魂")
+    # 旧拼写 aramitamau 保留为校验别名，兼容已保存的用户配置
+    best_demon_nightly_aramitama: str = Field(
+        default="group,team", description="极夜荒魂御魂",
+        validation_alias=AliasChoices('best_demon_nightly_aramitama', 'best_demon_nightly_aramitamau'))
 
     hide_fields = dynamic_hide('best_demon_kiryou_utahime', 'best_demon_oboroguruma',
-                               'best_demon_nightly_aramitamau')
+                               'best_demon_nightly_aramitama')
+
+
+def parse_group_team(value: str) -> tuple[str, str]:
+    """解析 "group,team" 配置；格式不合法时返回 ('', '') 而不是抛错。"""
+    parts = [part.strip() for part in str(value or '').split(',')]
+    if len(parts) != 2 or not all(parts):
+        return '', ''
+    return parts[0], parts[1]
 
 
 def convert_to_general_battle_config(boss_type: str, demon_battle_conf: 'DemonBattleConfig' = None,
                                      best_demon_battle_conf: 'BestDemonBattleConfig' = None) -> GeneralBattleConfig:
     if demon_battle_conf:
         enable = getattr(demon_battle_conf, f'{boss_type}_enable', False)
-        group, team = getattr(demon_battle_conf, boss_type, '1,1').split(',')
+        group, team = parse_group_team(getattr(demon_battle_conf, boss_type, '1,1'))
     elif best_demon_battle_conf:
         enable = getattr(best_demon_battle_conf, f'{boss_type}_enable', False)
-        group, team = getattr(best_demon_battle_conf, boss_type, '1,1').split(',')
+        group, team = parse_group_team(getattr(best_demon_battle_conf, boss_type, '1,1'))
     else:
         enable = False
         group, team = (1, 1)
+    if enable and not (group and team):
+        enable = False
     return GeneralBattleConfig(preset_enable=enable, preset_group=group if enable else 1, preset_team=team if enable else 1)
 
 
@@ -119,10 +132,12 @@ class BestDemonBattleConfig(BaseModel):
     best_demon_oboroguruma_enable: bool = Field(default=False, description='是否切换极胧车预设')
     best_demon_oboroguruma: str = Field(default="-1,-1", description="极胧车预设")
     best_demon_nightly_aramitama_enable: bool = Field(default=False, description='是否切换极夜荒魂预设')
-    best_demon_nightly_aramitamau: str = Field(default="-1,-1", description="极夜荒魂预设")
+    best_demon_nightly_aramitama: str = Field(
+        default="-1,-1", description="极夜荒魂预设",
+        validation_alias=AliasChoices('best_demon_nightly_aramitama', 'best_demon_nightly_aramitamau'))
 
     hide_fields = dynamic_hide('best_demon_oboroguruma_enable', 'best_demon_oboroguruma',
-                               'best_demon_nightly_aramitama_enable', 'best_demon_nightly_aramitamau')
+                               'best_demon_nightly_aramitama_enable', 'best_demon_nightly_aramitama')
 
 
 class UtilizeScheduler(Scheduler):

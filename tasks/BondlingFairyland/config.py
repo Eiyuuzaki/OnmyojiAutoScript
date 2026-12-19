@@ -1,12 +1,11 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-from pydantic import BaseModel, Field, field_validator
+from pydantic import Field, field_validator
 from enum import Enum
-from datetime import datetime, time
 
 from tasks.Component.config_scheduler import Scheduler
-from tasks.Component.config_base import ConfigBase, DateTime, TimeDelta, Time
+from tasks.Component.config_base import ConfigBase, Time
 from tasks.BondlingFairyland.config_battle import BattleConfig
 from tasks.Component.GeneralInvite.config_invite import InviteConfig
 
@@ -57,7 +56,7 @@ class BondlingConfig(ConfigBase):
     bondling_mode: BondlingMode = Field(default=BondlingMode.MODE1,
                                         description='只刷探查:自动切换契灵对应地域\n低级式盘:自动切换非连续,非羁绊\n中级式盘:自动切换连续,羁绊')
     limit_time: Time = Field(default=Time(minute=30), description='limit_time_help')
-    limit_count: int = Field(default=30, description='limit_count_help')
+    limit_count: int = Field(default=30, ge=0, description='limit_count_help')
     bondling_stone_class: BondlingClass = Field(default=BondlingClass.TOMB_GUARD, description='设置需要刷的契灵')
     bondling_stone_enable: bool = Field(default=False, description='没有契灵了是否使用鸣契石购买契灵')
     bondling_search_enable: bool = Field(default=False, description='没有契灵了是否自动探查(要求身份必须是alone,否则此项无效)\n'
@@ -65,7 +64,7 @@ class BondlingConfig(ConfigBase):
                                                                     '若启用了切换御魂则切换契灵御魂的同时也会切换探查御魂\n'
                                                                     '注:探查耗费的时间与次数也计入总时间和次数中')
     check_enable: bool = Field(default=True, description='是否检查契忆数量')
-    limit_num: int = Field(default=2000, description='契忆数量限制,到达此限制将自动结束任务(仅在任务开始时判断)')
+    limit_num: int = Field(default=2000, ge=0, description='契忆数量限制,到达此限制将自动结束任务(仅在任务开始时判断)')
 
     @field_validator("bondling_mode", mode="before")
     def convert_old_value(cls, v):
@@ -97,9 +96,12 @@ class BondlingSwitchSoul(ConfigBase):
     def get_switch_by_name(self, switch_name: str) -> tuple[str, tuple[str | int, str | int]]:
         """根据名称获取对应的御魂预设"""
         group_team = getattr(self, switch_name, None)
-        if group_team is None or group_team.strip() == '' or ',' not in group_team or len(group_team.split(',')) != 2:
+        if group_team is None or group_team.strip() == '':
             return None, (None, None)
-        group, team = group_team.split(',')
+        parts = [part.strip() for part in group_team.split(',')]
+        if len(parts) != 2 or not all(parts):
+            return None, (None, None)
+        group, team = parts
         if group.isdigit() and team.isdigit():
             return 'int', (int(group), int(team))
         return 'str', (group, team)

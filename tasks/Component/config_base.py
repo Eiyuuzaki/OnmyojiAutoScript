@@ -20,20 +20,23 @@ def format_timedelta(tdelta: timedelta):
     minutes, seconds = divmod(rem, 60)
     return f"{days:02d} {hours:02d}:{minutes:02d}:{seconds:02d}"
 
+_TIMEDELTA_PATTERN = re.compile(r'(\d{1,2})\s+(\d{1,2}):(\d{1,2}):(\d{1,2})')
+
+
 def datadelta_validator(v: Any) -> timedelta:
     if isinstance(v, str):
-        try:
-            pattern = r'(\d{1,2})\s+(\d{1,2}):(\d{1,2}):(\d{1,2})'
-            match = re.match(pattern, v)
-            if match:
-                days = int(match.group(1))
-                hours = int(match.group(2))
-                minutes = int(match.group(3))
-                seconds = int(match.group(4))
-                return TimeDelta(days=days, hours=hours, minutes=minutes, seconds=seconds)
-            return TimeDelta(days=1, hours=0, minutes=0, seconds=0)
-        except ValueError:
-            raise ValueError('Invalid interval value. Expected format: seconds')
+        match = _TIMEDELTA_PATTERN.fullmatch(v.strip())
+        if not match:
+            raise ValueError(
+                f'Invalid interval value: {v!r}. Expected format: "DD HH:MM:SS"')
+        days = int(match.group(1))
+        hours = int(match.group(2))
+        minutes = int(match.group(3))
+        seconds = int(match.group(4))
+        if hours >= 24 or minutes >= 60 or seconds >= 60:
+            raise ValueError(
+                f'Invalid interval value: {v!r}. Hours must be < 24, minutes and seconds < 60')
+        return timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds)
     return v
 
 
@@ -91,24 +94,27 @@ class ConfigBase(BaseModel):
             if a ValidationError occurs, the default value of the field is used to initialize the field, 
             and the exception is re-raised after the initialization is complete.
             """
-            exc_info = exc.errors()[0]
-            val_error_type = exc_info.get('type', None)
-            val_error_key = exc_info.get('loc', None)[0]
-            if val_error_type not in ['greater_than_equal',
-                                      'greater_than',
-                                      'less_than',
-                                      'less_than_equal',]:
-                raise exc
+            range_error_types = ('greater_than_equal', 'greater_than',
+                                 'less_than', 'less_than_equal')
+            # Substitute defaults for *every* out-of-range field, not just the
+            # first error, otherwise fixing one field still leaves the rest
+            # to fail the retry.
+            fixed_keys = []
+            for exc_info in exc.errors():
+                if exc_info.get('type') not in range_error_types:
+                    raise exc
+                loc = exc_info.get('loc') or ()
+                if len(loc) != 1 or loc[0] not in self.model_fields:
+                    raise exc
+                fixed_keys.append(loc[0])
             from module.logger import logger
 
-            try:
+            for val_error_key in fixed_keys:
                 default_value = self.model_fields[val_error_key].default
-                kwargs[val_error_key] = self.model_fields[val_error_key].default
+                kwargs[val_error_key] = default_value
                 logger.warning(f'Field {val_error_key} is out of range, using default value {default_value}')
-                logger.warning(repr(exc))
-                logger.warning(str(kwargs))
-                super().__init__(*args, **kwargs)
-            except Exception as e:
-                raise
+            logger.warning(repr(exc))
+            logger.warning(str(kwargs))
+            super().__init__(*args, **kwargs)
 
 

@@ -15,8 +15,9 @@ from tasks.EvoZone.assets import EvoZoneAssets
 from tasks.EvoZone.config import EvoZone, UserStatus, KirinType
 from tasks.Component.GeneralBattle.battle_wait import battle_wait_strategy
 
+from module.base.timer import Timer
 from module.logger import logger
-from module.exception import TaskEnd
+from module.exception import TaskEnd, GameStuckError
 
 
 class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi, EvoZoneAssets, SwitchSoul):
@@ -44,16 +45,16 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
             self.awake(is_open=True)
             self.close_buff()
 
-        success = True
+        success = False
         match config.evo_zone_config.user_status:
             case UserStatus.LEADER:
                 success = self.run_leader()
             case UserStatus.MEMBER:
                 success = self.run_member()
             case UserStatus.ALONE:
-                self.run_alone()
+                success = self.run_alone()
             case UserStatus.WILD:
-                self.run_wild()
+                success = self.run_wild()
             case _:
                 logger.error('Unknown user status')
 
@@ -95,9 +96,12 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
         :return:
         """
         pos = self.list_find(self.L_LAYER_LIST, layer)
-        if pos:
+        # list_find 无结果时返回哨兵 (0, 0)，不能当作命中点击
+        if pos and tuple(pos) != (0, 0):
             self.device.click(x=pos[0], y=pos[1])
             return True
+        logger.error(f'Layer not found: {layer}')
+        raise GameStuckError(f'EvoZone layer not found: {layer}')
 
     def check_lock(self, lock: bool = True) -> bool:
         """
@@ -127,11 +131,8 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
         self.goto_page(page_awake_zones)
         self.evozone_enter()
         layer = self.config.evo_zone.evo_zone_config.layer
-        logger.info("test0")
         self.check_layer(layer)
-        logger.info("test1")
         self.check_lock(self.config.evo_zone.general_battle_config.lock_team_enable)
-        logger.info("test2")
         # 创建队伍
         logger.info('Create team')
         while 1:
@@ -225,6 +226,7 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
 
         # 进入战斗流程
         self.device.stuck_record_add('BATTLE_STATUS_S')
+        member_failed = False
         while 1:
             self.screenshot()
 
@@ -247,12 +249,16 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
                 if self.wait_battle(wait_time=self.config.evo_zone.invite_config.wait_time):
                     self.run_general_battle(config=self.config.evo_zone.general_battle_config)
                 else:
+                    # 房间销毁/等待超时：一场未打时不能上报成功
+                    member_failed = self.current_count == 0
                     break
             # 队长秒开的时候，检测是否进入到战斗中
             elif self.check_take_over_battle(False, config=self.config.evo_zone.general_battle_config):
                 continue
 
-        while 1:
+        cleanup_timer = Timer(120).start()
+        while not cleanup_timer.reached():
+            self.screenshot()
             # 有一种情况是本来要退出的，但是队长邀请了进入的战斗的加载界面
             if self.appear(self.I_GI_HOME) or self.appear(self.I_GI_EXPLORE):
                 break
@@ -262,9 +268,11 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
             # 如果还在战斗中，就退出战斗
             if self.exit_battle():
                 pass
+        else:
+            logger.warning('Member cleanup timeout, continue to main page')
 
         self.goto_page(page_main)
-        return True
+        return not member_failed
 
     def run_alone(self):
         logger.info('Start run alone')
@@ -315,10 +323,11 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
                 continue
 
         self.goto_page(page_main)
+        return True
 
-    def run_wild(self):
+    def run_wild(self) -> bool:
         logger.error('Wild mode is not implemented')
-        pass
+        return False
 
 
     @battle_wait_strategy()
@@ -339,4 +348,3 @@ if __name__ == '__main__':
 
     # t.check_layer('悲')
 
-    from module.base.timer import timer

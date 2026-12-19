@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from tasks.ActivityShikigami.assets import ActivityShikigamiAssets
 from tasks.Component.GeneralInvite.assets import GeneralInviteAssets
 from tasks.Exploration.assets import ExplorationAssets
-from tasks.GameUi.action import conditional_action, sequence
+from tasks.GameUi.action import conditional_action
 from tasks.Pets.assets import PetsAssets
 from typing import Union
 
@@ -15,12 +14,20 @@ from module.atom.click import RuleClick
 from tasks.Component.GeneralBattle.assets import GeneralBattleAssets
 from tasks.GlobalGame.assets import GlobalGameAssets
 from tasks.GameUi.assets import GameUiAssets
-from tasks.GameUi.matcher import any_of, all_of
+from tasks.GameUi.matcher import any_of
 from tasks.GameUi.page_definition import Page
 from tasks.KekkaiUtilize.assets import KekkaiUtilizeAssets
 from tasks.Restart.assets import RestartAssets
 from tasks.RyouToppa.assets import RyouToppaAssets
 from tasks.WeeklyTrifles.assets import WeeklyTriflesAssets
+
+
+_RANDOM_CLICK_AREAS = (
+    GeneralBattleAssets.C_RANDOM_LEFT,
+    GeneralBattleAssets.C_RANDOM_TOP,
+    GeneralBattleAssets.C_RANDOM_RIGHT,
+    GeneralBattleAssets.C_RANDOM_BOTTOM,
+)
 
 
 def random_click(
@@ -39,13 +46,29 @@ def random_click(
         单个 `RuleClick`，或一个由多个 `RuleClick` 组成的列表。
     """
 
-    click_area_list = [GeneralBattleAssets.C_RANDOM_LEFT, GeneralBattleAssets.C_RANDOM_TOP,
-                       GeneralBattleAssets.C_RANDOM_RIGHT, GeneralBattleAssets.C_RANDOM_BOTTOM]
-    click = random.choice([item for item, enabled in zip(click_area_list, ltrb) if enabled])
-    click.name = "SAFE_RANDOM_CLICK"
+    if len(ltrb) != len(_RANDOM_CLICK_AREAS):
+        raise ValueError(f'ltrb must have {len(_RANDOM_CLICK_AREAS)} entries, got {len(ltrb)}')
+    enabled_areas = [item for item, enabled in zip(_RANDOM_CLICK_AREAS, ltrb) if enabled]
+    if not enabled_areas:
+        raise ValueError('ltrb must enable at least one click area')
+    for bound_name, bound in (('low', low), ('high', high)):
+        if bound is not None and (not isinstance(bound, int) or isinstance(bound, bool) or bound < 0):
+            raise ValueError(f'{bound_name} must be a non-negative int or None, got {bound!r}')
+    if low is not None and high is not None and low > high:
+        raise ValueError(f'low ({low}) must not exceed high ({high})')
+
+    # Never mutate the shared GeneralBattleAssets RuleClick objects:
+    # build independent copies so the SAFE_RANDOM_CLICK name and any
+    # later mutation stay local to this call. The area is chosen once,
+    # matching the previous sequence semantics.
+    area = random.choice(enabled_areas)
+
+    def _fresh_click() -> RuleClick:
+        return RuleClick(roi_front=area.roi_front, roi_back=area.roi_back, name="SAFE_RANDOM_CLICK")
+
     if low is None or high is None:
-        return click
-    return [click for _ in range(random.randint(low, high))]
+        return _fresh_click()
+    return [_fresh_click() for _ in range(random.randint(low, high))]
 
 
 def handle_login_page(task) -> bool:

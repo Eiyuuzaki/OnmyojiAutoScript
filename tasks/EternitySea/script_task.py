@@ -3,12 +3,11 @@
 # github https://github.com/runhey
 from datetime import datetime, timedelta
 
-from module.exception import TaskEnd
+from module.exception import TaskEnd, GameStuckError
 from module.base.timer import Timer
 from module.logger import logger
 
 from tasks.GameUi.game_ui import GameUi
-from tasks.GameUi.page import page_soul_zones, page_shikigami_records
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
 from tasks.Component.GeneralRoom.general_room import GeneralRoom
 from tasks.Component.GeneralInvite.general_invite import GeneralInvite
@@ -46,6 +45,7 @@ class ScriptTask(
     def run(self) -> None:
         self._two_teams_switch_sous(self._task_config.switch_soul_config_1)
         self._two_teams_switch_sous(self._task_config.switch_soul_config_2)
+        success = False
         match self._task_config.eternity_sea_config.user_status:
             case UserStatus.LEADER: success = self.run_leader()
             case UserStatus.MEMBER: success = self.run_member()
@@ -184,6 +184,7 @@ class ScriptTask(
 
         # 进入战斗流程
         self.device.stuck_record_add('BATTLE_STATUS_S')
+        member_failed = False
         while 1:
             self.screenshot()
 
@@ -203,12 +204,16 @@ class ScriptTask(
                 if self.wait_battle(wait_time=self._task_config.invite_config.wait_time):
                     self.run_general_battle(config=self._task_config.general_battle_config)
                 else:
+                    # 房间销毁/等待超时：一场未打时不能上报成功
+                    member_failed = self.current_count == 0
                     break
             # 队长秒开的时候，检测是否进入到战斗中
             elif self.check_take_over_battle(False, config=self._task_config.general_battle_config):
                 continue
 
-        while 1:
+        cleanup_timer = Timer(120).start()
+        while not cleanup_timer.reached():
+            self.screenshot()
             # 有一种情况是本来要退出的，但是队长邀请了进入的战斗的加载界面
             if self.appear(self.I_GI_HOME) or self.appear(self.I_GI_EXPLORE):
                 break
@@ -218,9 +223,11 @@ class ScriptTask(
             # 如果还在战斗中，就退出战斗
             if self.exit_battle():
                 pass
+        else:
+            logger.warning('Member cleanup timeout, continue to main page')
 
         self.goto_page(page_main)
-        return True
+        return not member_failed
 
 
     def run_alone(self) -> bool:
@@ -233,8 +240,6 @@ class ScriptTask(
             raise RequestHumanTakeover
 
         while 1:
-            self.screenshot()
-
             if not self._is_in_eternity_sea():
                 continue
 
@@ -260,9 +265,12 @@ class ScriptTask(
 
     def is_room_dead(self) -> bool:
         # 如果在探索界面或者是出现在组队界面，那就是可能房间死了
+        # 两次判断之间必须重新截图，否则只是同一帧复检
         sleep(0.5)
+        self.screenshot()
         if self.appear(self.I_MATCHING) or self.appear(self.I_CHECK_EXPLORATION):
             sleep(0.5)
+            self.screenshot()
             if self.appear(self.I_MATCHING) or self.appear(self.I_CHECK_EXPLORATION):
                 return True
         return False
@@ -300,9 +308,12 @@ class ScriptTask(
         :return:
         """
         pos = self.list_find(self.L_LAYER_LIST, layer)
-        if pos:
+        # list_find 无结果时返回哨兵 (0, 0)，不能当作命中点击
+        if pos and tuple(pos) != (0, 0):
             self.device.click(x=pos[0], y=pos[1])
             return True
+        logger.error(f'Layer not found: {layer}')
+        raise GameStuckError(f'EternitySea layer not found: {layer}')
 
     def check_lock(self, lock: bool = True) -> bool:
         """

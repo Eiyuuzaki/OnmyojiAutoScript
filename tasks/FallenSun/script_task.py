@@ -1,12 +1,12 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-import random
 from time import sleep
 from datetime import time, datetime, timedelta
 
+from module.base.timer import Timer
 from module.logger import logger
-from module.exception import TaskEnd
+from module.exception import TaskEnd, GameStuckError
 
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
 from tasks.Component.GeneralInvite.general_invite import GeneralInvite
@@ -14,10 +14,9 @@ from tasks.Component.GeneralBuff.general_buff import GeneralBuff
 from tasks.Component.GeneralRoom.general_room import GeneralRoom
 from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
 from tasks.GameUi.game_ui import GameUi
-from tasks.GameUi.page import page_main, page_soul_zones, page_shikigami_records
+from tasks.GameUi.page import page_soul_zones, page_shikigami_records
 from tasks.FallenSun.assets import FallenSunAssets
 from tasks.FallenSun.config import FallenSun, UserStatus
-from tasks.Component.GeneralBattle.battle_wait import battle_wait_strategy
 
 
 class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi, SwitchSoul, FallenSunAssets):
@@ -73,9 +72,12 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
         :return:
         """
         pos = self.list_find(self.L_LAYER_LIST, layer)
-        if pos:
+        # list_find 无结果时返回哨兵 (0, 0)，不能当作命中点击
+        if pos and tuple(pos) != (0, 0):
             self.device.click(x=pos[0], y=pos[1])
             return True
+        logger.error(f'Layer not found: {layer}')
+        raise GameStuckError(f'FallenSun layer not found: {layer}')
 
     def check_lock(self, lock: bool = True) -> bool:
         """
@@ -147,10 +149,12 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
             # 如果没有进入房间那就不需要后面的邀请
             if not self.is_in_room():
                 # 如果在探索界面或者是出现在组队界面， 那就是可能房间死了
-                # 要结束任务
+                # 要结束任务；两次判断之间必须重新截图，否则只是同一帧复检
                 sleep(0.5)
+                self.screenshot()
                 if self.appear(self.I_MATCHING) or self.appear(self.I_CHECK_EXPLORATION):
                     sleep(0.5)
+                    self.screenshot()
                     if self.appear(self.I_MATCHING) or self.appear(self.I_CHECK_EXPLORATION):
                         logger.warning('FallenSun task failed')
                         success = False
@@ -198,6 +202,7 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
 
         # 进入战斗流程
         self.device.stuck_record_add('BATTLE_STATUS_S')
+        member_failed = False
         while 1:
             self.screenshot()
 
@@ -220,12 +225,16 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
                 if self.wait_battle(wait_time=self.config.fallen_sun.invite_config.wait_time):
                     self.run_general_battle(config=self.config.fallen_sun.general_battle_config)
                 else:
+                    # 房间销毁/等待超时：一场未打时不能上报成功
+                    member_failed = self.current_count == 0
                     break
             # 队长秒开的时候，检测是否进入到战斗中
             elif self.check_take_over_battle(False, config=self.config.fallen_sun.general_battle_config):
                 continue
 
-        while 1:
+        cleanup_timer = Timer(120).start()
+        while not cleanup_timer.reached():
+            self.screenshot()
             # 有一种情况是本来要退出的，但是队长邀请了进入的战斗的加载界面
             if self.appear(self.I_GI_HOME) or self.appear(self.I_GI_EXPLORE):
                 break
@@ -235,9 +244,10 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
             # 如果还在战斗中，就退出战斗
             if self.exit_battle():
                 pass
+        else:
+            logger.warning('Member cleanup timeout, finish anyway')
 
-
-        return True
+        return not member_failed
 
     def run_alone(self):
         logger.info('Start run alone')
@@ -294,160 +304,6 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
         logger.error('Wild mode is not implemented')
         pass
 
-    # def battle_wait(self, random_click_swipt_enable: bool) -> bool:
-    #     """
-    #     重写战斗等待
-    #     # https://github.com/runhey/OnmyojiAutoScript/issues/95
-    #     :param random_click_swipt_enable:
-    #     :return:
-    #     """
-    #     """
-    #     # 重写
-    #     self.device.stuck_record_add('BATTLE_STATUS_S')
-    #     self.device.click_record_clear()
-    #     self.C_REWARD_1.name = 'C_REWARD'
-    #     self.C_REWARD_2.name = 'C_REWARD'
-    #     self.C_REWARD_3.name = 'C_REWARD'
-    #     # 战斗过程 随机点击和滑动 防封
-    #     logger.info("Start battle process")
-    #     while 1:
-    #         self.screenshot()
-    #         action_click = random.choice([self.C_WIN_1, self.C_WIN_2, self.C_WIN_3])
-    #         if self.appear_then_click(self.I_WIN, action=action_click ,interval=0.8):
-    #             # 赢的那个鼓
-    #             continue
-    #         if self.appear(self.I_GREED_GHOST):
-    #             # 贪吃鬼
-    #             logger.info('Win battle')
-    #             self.wait_until_appear(self.I_REWARD, wait_time=1.5)
-    #             self.screenshot()
-    #             if not self.appear(self.I_GREED_GHOST):
-    #                 logger.warning('Greedy ghost disappear. Maybe it is a false battle')
-    #                 continue
-    #             while 1:
-    #                 self.screenshot()
-    #                 action_click = random.choice([self.C_REWARD_1, self.C_REWARD_2, self.C_REWARD_3])
-    #                 if not self.appear(self.I_GREED_GHOST):
-    #                     break
-    #                 if self.click(action_click, interval=1.5):
-    #                     continue
-    #             return True
-    #         if self.appear(self.I_REWARD):
-    #             # 魂
-    #             logger.info('Win battle')
-    #             while 1:
-    #                 self.screenshot()
-    #                 action_click = random.choice([self.C_REWARD_1, self.C_REWARD_2, self.C_REWARD_3])
-    #                 if self.appear_then_click(self.I_REWARD, action=action_click, interval=1.5):
-    #                     continue
-    #                 if not self.appear(self.I_REWARD):
-    #                     break
-    #             return True
-    #
-    #         if self.appear(self.I_FALSE):
-    #             logger.warning('False battle')
-    #             self.ui_click_until_disappear(self.I_FALSE)
-    #             return False
-    #
-    #         # 如果开启战斗过程随机滑动
-    #         if random_click_swipt_enable:
-    #             self.random_click_swipt()
-    #             """
-    #     """
-    #     等待战斗结束 ！！！
-    #     很重要 这个函数是原先写的， 优化版本在tasks/Secret/script_task下。本着不改动原先的代码的原则，所以就不改了
-    #     :param random_click_swipt_enable:
-    #     :return:
-    #     """
-    #     # 有的时候是长战斗，需要在设置stuck检测为长战斗
-    #     # 但是无需取消设置，因为如果有点击或者滑动的话 handle_control_check会自行取消掉
-    #     self.device.stuck_record_add('BATTLE_STATUS_S')
-    #     self.device.click_record_clear()
-    #     # 战斗过程 随机点击和滑动 防封
-    #     logger.info("Start battle process")
-    #     win: bool = False
-    #     while 1:
-    #         self.screenshot()
-    #         # 如果出现赢 就点击, 第二个是针对封魔的图片
-    #         if self.appear(self.I_WIN, threshold=0.8) or self.appear(self.I_DE_WIN):
-    #             logger.info("Battle result is win")
-    #             if self.appear(self.I_DE_WIN):
-    #                 self.ui_click_until_disappear(self.I_DE_WIN)
-    #             win = True
-    #             break
-    #
-    #         # 如果出现失败 就点击，返回False
-    #         if self.appear(self.I_FALSE, threshold=0.8):
-    #             logger.info("Battle result is false")
-    #             win = False
-    #             break
-    #
-    #         # 如果领奖励
-    #         if self.appear(self.I_REWARD, threshold=0.6):
-    #             win = True
-    #             break
-    #
-    #         # 如果领奖励出现金币
-    #         if self.appear(self.I_REWARD_GOLD, threshold=0.8):
-    #             win = True
-    #             break
-    #         if self.appear(self.I_REWARD_PURPLE_SNAKE_SKIN, threshold=0.8):
-    #             win = True
-    #             break
-    #         # 如果开启战斗过程随机滑动
-    #         if random_click_swipt_enable:
-    #             self.random_click_swipt()
-    #
-    #     # 再次确认战斗结果
-    #     logger.info("Reconfirm the results of the battle")
-    #     while 1:
-    #         self.screenshot()
-    #         if win:
-    #             # 点击赢了
-    #             action_click = random.choice([self.C_WIN_1, self.C_WIN_2, self.C_WIN_3])
-    #             if self.appear_then_click(self.I_WIN, action=action_click, interval=0.5):
-    #                 continue
-    #             if not self.appear(self.I_WIN):
-    #                 break
-    #         else:
-    #             # 如果失败且 点击失败后
-    #             if self.appear_then_click(self.I_FALSE, threshold=0.6):
-    #                 continue
-    #             if not self.appear(self.I_FALSE, threshold=0.6):
-    #                 return False
-    #     # 最后保证能点击 获得奖励
-    #     if not self.wait_until_appear(self.I_REWARD):
-    #         # 有些的战斗没有下面的奖励，所以直接返回
-    #         logger.info("There is no reward, Exit battle")
-    #         return win
-    #     logger.info("Get reward")
-    #     while 1:
-    #         self.screenshot()
-    #         # 如果出现领奖励
-    #         action_click = random.choice([self.C_REWARD_1, self.C_REWARD_2, self.C_REWARD_3])
-    #         if (self.appear_then_click(self.I_REWARD, action=action_click, interval=1.5) or
-    #             self.appear_then_click(self.I_REWARD_GOLD, action=action_click, interval=1.5)  or
-    #             # self.appear_then_click(self.I_REWARD_STATISTICS, action=action_click, interval=1.5) or
-    #             self.appear_then_click(self.I_REWARD_PURPLE_SNAKE_SKIN, action=action_click, interval=1.5) #or
-    #             # self.appear_then_click(self.I_REWARD_GOLD_SNAKE_SKIN, action=action_click, interval=1.5) or
-    #             # self.appear_then_click(self.I_REWARD_EXP_SOUL_4, action=action_click, interval=1.5) or
-    #             # self.appear_then_click(self.I_REWARD_SOUL_5, action=action_click, interval=1.5) or
-    #             # self.appear_then_click(self.I_REWARD_SOUL_6, action=action_click, interval=1.5)
-    #             ):
-    #             continue
-    #         if (not self.appear(self.I_REWARD) and
-    #             not self.appear(self.I_REWARD_GOLD)  and
-    #             # not self.appear(self.I_REWARD_STATISTICS) and
-    #             not self.appear(self.I_REWARD_PURPLE_SNAKE_SKIN) #and
-    #             # not self.appear(self.I_REWARD_GOLD_SNAKE_SKIN) and
-    #             # not self.appear(self.I_REWARD_EXP_SOUL_4) and
-    #             # not self.appear(self.I_REWARD_SOUL_5) and
-    #             # not self.appear(self.I_REWARD_SOUL_6)
-    #             ):
-    #             break
-    #
-    #     return win
-    @battle_wait_strategy()
     def battle_wait(self, *args, **kwargs):
         return self.battle_wait_with_strategy(*args, **kwargs)
 

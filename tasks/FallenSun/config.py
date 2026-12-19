@@ -1,9 +1,8 @@
 # This Python file uses the following encoding: utf-8
 # @author TripleEarth
 # github https://github.com/TripleEarth
-from pydantic import BaseModel, Field
+from pydantic import Field
 from enum import Enum
-from datetime import datetime, time
 
 from tasks.Component.SwitchSoul.switch_soul_config import SwitchSoulConfig
 from tasks.Component.config_scheduler import Scheduler
@@ -34,7 +33,7 @@ class FallenSunConfig(ConfigBase):
     # 限制时间
     limit_time: Time = Field(default=Time(minute=30), description='limit_time_help')
     # 限制次数
-    limit_count: int = Field(default=50, description='limit_count_help')
+    limit_count: int = Field(default=50, ge=0, description='limit_count_help')
 
 
 class FallenSun(ConfigBase):

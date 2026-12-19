@@ -6,7 +6,7 @@ from module.logger import logger
 from tasks.Component.SwitchAccount.switch_account import SwitchAccount
 from tasks.FindJade import WantedQuestsEx
 from tasks.FindJade.assets import FindJadeAssets
-from tasks.FindJade.config import AccountInfo, FindJade
+from tasks.FindJade.config import AccountInfo, FindJade, needs_refresh
 from tasks.GameUi.game_ui import GameUi
 
 
@@ -15,6 +15,7 @@ class ScriptTask(GameUi, FindJadeAssets):
 
     def run(self):
         self.fade_conf = self.config.find_jade
+        any_failure = False
 
         for accountInfo in self.fade_conf.sup_account_list:
             logger.info("start %s-%s ", accountInfo.character, accountInfo.svr)
@@ -24,6 +25,7 @@ class ScriptTask(GameUi, FindJadeAssets):
             suc = SwitchAccount(self.config, self.device, accountInfo).switchAccount()
             if not suc:
                 logger.warning("switch to %s-%s Failed", accountInfo.character, accountInfo.svr)
+                any_failure = True
                 continue
             #
             wq = self.CreatObjectFromModule("WantedQuests", config=self.config, device=self.device)
@@ -31,6 +33,9 @@ class ScriptTask(GameUi, FindJadeAssets):
 
             try:
                 wq.run()
+                # 正常返回同样视为完成，更新完成时间
+                self.fade_conf.update_account_login_history(accountInfo)
+                self.save_config()
             except TaskEnd as e:
                 logger.warning("%s-%s TaskEnd", accountInfo.character, accountInfo.svr)
                 # 更新配置文件中的时间
@@ -40,11 +45,11 @@ class ScriptTask(GameUi, FindJadeAssets):
             except RequestHumanTakeover as e:
                 raise
             except Exception as e:
-                logger.error(e)
-                self.next_run("FindJade", success=False)
-        self.next_run("FindJade", success=True)
+                logger.exception(f'FindJade subtask failed for {accountInfo.character}-{accountInfo.svr}: {e}')
+                any_failure = True
+        # 任一账号失败都按失败排程（10 分钟后重试），不能被末尾的成功排程覆盖
+        self.next_run("FindJade", success=not any_failure)
         raise TaskEnd("FindJade")
-        pass
 
 
     def is_need_login(self, item: AccountInfo):
@@ -53,26 +58,25 @@ class ScriptTask(GameUi, FindJadeAssets):
         @param item:
         @type item:
         """
-        lastTime = item.last_complete_time
-        now = datetime.now()
-        if now - lastTime > timedelta(hours=13):
-            return True
-        if (lastTime.hour >= 18 or lastTime.hour < 5) and (18 > now.hour >= 5):
-            return True
-        if (5 <= lastTime.hour < 18) and now.hour >= 18:
-            return True
-        return False
+        return needs_refresh(item.last_complete_time)
+
+    _module_cache: dict = {}
 
     def CreatObjectFromModule(self, task_name: str, **kwargs):
         module_name = 'script_task'
-        from pathlib import Path
-        module_path = str(Path.cwd() / 'tasks' / task_name / (module_name + '.py'))
+        # 模块顶层代码只执行一次，任务实例仍按账号独立创建
+        if task_name not in self._module_cache:
+            from pathlib import Path
+            module_path = str(Path(__file__).resolve().parents[2] / 'tasks' / task_name / (module_name + '.py'))
 
-        spec = importlib.util.spec_from_file_location(module_name, module_path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+            spec = importlib.util.spec_from_file_location(module_name, module_path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self._module_cache[task_name] = module
+        module = self._module_cache[task_name]
 
         WQEX = type("WQEX", (module.ScriptTask,), {
+            "fade_conf": None,
             "need_invite_vip": WantedQuestsEx.need_invite_vip,
             "get_invite_vip_name": WantedQuestsEx.get_invite_vip_name,
             "next_run": WantedQuestsEx.next_run,

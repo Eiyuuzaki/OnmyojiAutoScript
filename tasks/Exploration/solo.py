@@ -10,7 +10,7 @@ from module.base.timer import Timer
 
 from tasks.Component.GeneralInvite.config_invite import InviteConfig, InviteNumber, FindMode
 from tasks.Exploration.base import BaseExploration, UpType, Scene
-from tasks.Exploration.config import ChooseRarity, AutoRotate, UserStatus
+from tasks.Exploration.config import AutoRotate, UserStatus
 
 
 class SoloExploration(BaseExploration):
@@ -123,11 +123,14 @@ class SoloExploration(BaseExploration):
     def run_solo(self):
         logger.hr('solo')
         self.search_fail_timer = Timer(self.SEARCH_SWIPE_INTERVAL)
+        last_scene = None
 
         while 1:
             self.screenshot()
             scene = self.get_current_scene()
-            logger.info(f'[run_solo] Current scene: {scene.name}')  # TODO 2026.06.22 之后删掉这个刷屏的
+            if scene != last_scene:
+                logger.info(f'[run_solo] Current scene: {scene.name}')
+                last_scene = scene
             #
             if scene == Scene.WORLD:
                 self.explore_init = False
@@ -315,13 +318,17 @@ class SoloExploration(BaseExploration):
 
     def run_member(self):
         logger.hr('member')
-        wait_timer = Timer(50)
+        # 必须显式启动，否则 started() 恒假、50 秒等待退出永不触发
+        wait_timer = Timer(50).start()
         friend_leave_timer = Timer(self.FRIEND_LEAVE_TIMEOUT)
 
+        last_scene = None
         while 1:
             self.screenshot()
             scene = self.get_current_scene()
-            logger.info(f'[run_member] Current scene: {scene.name}')  # TODO 2026.06.12 之后删掉这个刷屏的
+            if scene != last_scene:
+                logger.info(f'[run_member] Current scene: {scene.name}')
+                last_scene = scene
             #
             if scene == Scene.WORLD:
                 # 打开右边箭头
@@ -369,6 +376,15 @@ class SoloExploration(BaseExploration):
             elif scene == Scene.UNKNOWN:
                 continue
 
+    def _poll_detect_select(self, name: str = None, timeout: float = 3) -> bool:
+        # 好友列表加载完成即继续，不再固定等待两次
+        timer = Timer(timeout).start()
+        while not timer.reached():
+            if self.detect_select(name):
+                return True
+            sleep(0.3)
+        return self.detect_select(name)
+
     def invite_friend(self, name: str = None, find_mode: FindMode = FindMode.AUTO_FIND) -> bool:
         logger.info('Click add to invite friend')
         # 点击＋号
@@ -388,34 +404,15 @@ class SoloExploration(BaseExploration):
                 self.device.click(x=370, y=480, control_name='exploration_invite_friend_prevent')
                 return True
 
-        friend_class = []
-        class_ocr = [self.O_F_LIST_1, self.O_F_LIST_2, self.O_F_LIST_3, self.O_F_LIST_4]
-        class_index = 0
-        list_1 = self.O_F_LIST_1.ocr(self.device.image)
-        list_2 = self.O_F_LIST_2.ocr(self.device.image)
-        list_3 = self.O_F_LIST_3.ocr(self.device.image)
-        list_4 = self.O_F_LIST_4.ocr(self.device.image)
-        list_1 = list_1.replace(' ', '').replace('、', '')
-        list_2 = list_2.replace(' ', '').replace('、', '')
-        list_3 = list_3.replace(' ', '').replace('、', '')
-        if list_1 is not None and list_1 != '' and list_1 in self.friend_class:
-            friend_class.append(list_1)
-        if list_2 is not None and list_2 != '' and list_2 in self.friend_class:
-            friend_class.append(list_2)
-        if list_3 is not None and list_3 != '' and list_3 in self.friend_class:
-            friend_class.append(list_3)
-        if list_4 is not None and list_4 != '' and list_4 in self.friend_class:
-            friend_class.append(list_4)
-        for i in range(len(friend_class)):
-            if friend_class[i] == '蔡友':
-                friend_class[i] = '寮友'
-            elif friend_class[i] == '路区':
-                friend_class[i] = '跨区'
-            elif friend_class[i] == '察友':
-                friend_class[i] = '寮友'
-            elif friend_class[i] == '区':
-                friend_class[i] = '跨区'
-        logger.info(f'Friend class: {friend_class}')
+        # 四个分类槽位统一清洗，并保留原始 UI 位置：
+        # 中间分类未识别时不能用压缩后的下标选标签按钮
+        raw_lists = [(rule.ocr(self.device.image) or '').replace(' ', '').replace('、', '')
+                     for rule in (self.O_F_LIST_1, self.O_F_LIST_2, self.O_F_LIST_3, self.O_F_LIST_4)]
+        normalize = {'蔡友': '寮友', '路区': '跨区', '察友': '寮友', '区': '跨区'}
+        friend_tabs = [(tab_index, normalize.get(text, text))
+                       for tab_index, text in enumerate(raw_lists)
+                       if text and text in self.friend_class]
+        logger.info(f'Friend class: {[name for _, name in friend_tabs]}')
 
         # 76e2a874(#1509) 把 I_FLAG_2_ON 的 roi 改到了 tab 标签栏上方的空白区
         # (472,82,32,11) / (454,74,56,26)，导致第 2 个 tab 的选中态永远匹配不上，
@@ -426,32 +423,38 @@ class SoloExploration(BaseExploration):
         flag_2_on.roi_front = [471, 128, 54, 18]
         flag_2_on.roi_back = (471, 128, 54, 18)
 
+        def select_friend_tab(tab_index: int) -> None:
+            # 切换到指定位置的分类标签，index 0 同样需要显式点击确认
+            tab_rules = [
+                (self.I_FLAG_1_ON, self.I_FLAG_1_OFF),
+                (flag_2_on, self.I_FLAG_2_OFF),
+                (self.I_FLAG_3_ON, self.I_FLAG_3_OFF),
+                (self.I_FLAG_4_ON, self.I_FLAG_4_OFF),
+            ]
+            on_rule, off_rule = tab_rules[tab_index]
+            while True:
+                self.screenshot()
+                if on_rule.match_mean_color(self.device.image, self.INVITE_FLAG_ON, 10):
+                    break
+                if self.click(off_rule, interval=1):
+                    continue
+
         is_select: bool = False  # 是否选中了好友
         if find_mode == FindMode.RECENT_FRIEND:
             logger.info('Find recent friend')
-            # 获取’最近‘在friend_class中的index
-            if '最近' not in friend_class:
+            # 获取’最近‘所在的原始标签位置（0 也是合法位置）
+            recent_index = next((tab_index for tab_index, tab_name in friend_tabs
+                                 if tab_name == '最近'), None)
+            if recent_index is None:
                 logger.warning('No recent friend')
                 return False
-            recent_index = friend_class.index('最近')
-            while recent_index == 1:
-                self.screenshot()
-                if self.appear(flag_2_on):
-                    break
-                if self.appear_then_click(self.I_FLAG_2_OFF, interval=1):
-                    continue
+            select_friend_tab(recent_index)
 
             logger.info(f'Now find friend in ”最近“')
-            sleep(1)
             if not is_select:
-                if self.detect_select(name):
-                    is_select = True
-            sleep(1)
-            if not is_select:
-                if self.detect_select(name):
-                    is_select = True
+                is_select = self._poll_detect_select(name)
 
-        for index in range(len(friend_class)):
+        for tab_index, tab_name in friend_tabs:
             # 如果不是自动寻找，就跳过
             if find_mode != FindMode.AUTO_FIND:
                 continue
@@ -459,42 +462,13 @@ class SoloExploration(BaseExploration):
             if is_select:
                 continue
             # 首先切换到不同的好友列表
-            while index == 0:
-                self.screenshot()
-                if self.I_FLAG_1_ON.match_mean_color(self.device.image, self.INVITE_FLAG_ON, 10):
-                    break
-                if self.click(self.I_FLAG_1_OFF, interval=1):
-                    continue
-            while index == 1:
-                self.screenshot()
-                if flag_2_on.match_mean_color(self.device.image, self.INVITE_FLAG_ON, 10):
-                    break
-                if self.click(self.I_FLAG_2_OFF, interval=1):
-                    continue
-            while index == 2:
-                self.screenshot()
-                if self.I_FLAG_3_ON.match_mean_color(self.device.image, self.INVITE_FLAG_ON, 10):
-                    break
-                if self.click(self.I_FLAG_3_OFF, interval=1):
-                    continue
-            while index == 3:
-                self.screenshot()
-                if self.I_FLAG_4_ON.match_mean_color(self.device.image, self.INVITE_FLAG_ON, 10):
-                    break
-                if self.click(self.I_FLAG_4_OFF, interval=1):
-                    continue
+            select_friend_tab(tab_index)
 
             # 选中好友， 在这里游戏获取在线的好友并不是很快，根据不同的设备会有不同的时间，而且没有什么元素提供我们来判断
             # 所以这里就直接等待一段时间
-            logger.info(f'Now find friend in {friend_class[index]}')
-            sleep(1)
+            logger.info(f'Now find friend in {tab_name}')
             if not is_select:
-                if self.detect_select(name):
-                    is_select = True
-            sleep(1)
-            if not is_select:
-                if self.detect_select(name):
-                    is_select = True
+                is_select = self._poll_detect_select(name)
 
         # 点击确定
         logger.info('Click invite ensure')

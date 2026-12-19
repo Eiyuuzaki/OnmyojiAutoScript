@@ -4,26 +4,19 @@
 # @note     draft version without full test
 # github    https://github.com/roarhill/oas
 
-from datetime import datetime, timedelta
-import random
-import numpy as np
+from datetime import datetime
 import time
 from enum import Enum
 from cached_property import cached_property
 from time import sleep
 
-from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig
 from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
-from tasks.Component.config_base import ConfigBase, Time
 from tasks.GameUi.game_ui import GameUi
-from tasks.GameUi.page import page_main, page_kekkai_toppa, page_shikigami_records, page_guild
-from tasks.RealmRaid.assets import RealmRaidAssets
+from tasks.GameUi.page import page_main, page_shikigami_records, page_guild
 
 from module.logger import logger
 from module.exception import TaskEnd
-from module.atom.image_grid import ImageGrid
-from module.base.utils import point2str
 from module.base.timer import Timer
 from module.exception import GamePageUnknownError
 from pathlib import Path
@@ -50,7 +43,7 @@ class AreaType:
 
     __repr__ = __str__
 
-class EmemyType(Enum):
+class EnemyType(Enum):
 
     """ 敌人类型 """
     BOSS = 1  #  首领
@@ -58,7 +51,7 @@ class EmemyType(Enum):
     ELITE = 3  #  精英
 
 
-class CilckArea:
+class ClickArea:
     """ 点击区域 """
     GENERAL_1 = AbyssShadowsAssets.C_GENERAL_1_CLICK_AREA
     GENERAL_2 = AbyssShadowsAssets.C_GENERAL_2_CLICK_AREA
@@ -95,18 +88,24 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         """
         cfg: AbyssShadows = self.config.abyss_shadows
 
-        if cfg.switch_soul_config.enable:
-            self.goto_page(page_shikigami_records)
-            self.run_switch_soul(cfg.switch_soul_config.switch_group_team)
-        if cfg.switch_soul_config.enable_switch_by_name:
-            self.goto_page(page_shikigami_records)
-            self.run_switch_soul_by_name(cfg.switch_soul_config.group_name, cfg.switch_soul_config.team_name)
+        # Reset counters explicitly: they are class attributes, so a
+        # reused instance would otherwise inherit the previous run's counts.
+        self.boss_fight_count = 0
+        self.general_fight_count = 0
+        self.elite_fight_count = 0
+
         today = datetime.now().weekday()
         if today not in [4, 5, 6]:
             logger.info(f"Today is not abyss shadows day, exit")
             # 设置下次运行时间为本周五
             self.custom_next_run(task='AbyssShadows', custom_time=cfg.abyss_shadows_time.custom_run_time_friday, time_delta=4-today)
             raise TaskEnd
+        if cfg.switch_soul_config.enable:
+            self.goto_page(page_shikigami_records)
+            self.run_switch_soul(cfg.switch_soul_config.switch_group_team)
+        if cfg.switch_soul_config.enable_switch_by_name:
+            self.goto_page(page_shikigami_records)
+            self.run_switch_soul_by_name(cfg.switch_soul_config.group_name, cfg.switch_soul_config.team_name)
         success = True
         # 进入狭间
         self.goto_abyss_shadows()
@@ -127,7 +126,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         if not cfg.abyss_shadows_combat_time.CombatTime_enable:
             while 1:
                 # 点击战报按钮
-                find_list = [EmemyType.BOSS, EmemyType.GENERAL, EmemyType.ELITE]
+                find_list = [EnemyType.BOSS, EnemyType.GENERAL, EnemyType.ELITE]
                 for enemy_type in find_list:
                     # 寻找敌人并开始战斗,
                     if not self.find_enemy(enemy_type):
@@ -153,7 +152,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                         self.change_area(AreaType.LEOPARD)
                         continue
                     else:
-                        logger.warning("All enemy types have been defeated, but not enough emeny to fight, exit")
+                        logger.warning("All enemy types have been defeated, but not enough enemy to fight, exit")
                         break
 
         # 开启智能伤害
@@ -161,35 +160,35 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
             while True:
                 # 1. 先攻打 1 个 BOSS
                 if self.boss_fight_count < 2:
-                    self.boss_fight_count = self.fight_and_switch(EmemyType.BOSS, 2, self.boss_fight_count,
+                    self.boss_fight_count = self.fight_and_switch(EnemyType.BOSS, 2, self.boss_fight_count,
                                                              lambda: self.switch_area())
 
                 # 2. 攻打 2 个 GENERAL
                 if self.general_fight_count < 4:
-                    self.general_fight_count = self.fight_and_switch(EmemyType.GENERAL, 4, self.general_fight_count,
+                    self.general_fight_count = self.fight_and_switch(EnemyType.GENERAL, 4, self.general_fight_count,
                                                                 lambda: self.switch_area())
 
                 # 3. 攻打 3 个 ELITE
                 if self.elite_fight_count < 6:
-                    self.elite_fight_count = self.fight_and_switch(EmemyType.ELITE, 6, self.elite_fight_count,
+                    self.elite_fight_count = self.fight_and_switch(EnemyType.ELITE, 6, self.elite_fight_count,
                                                               lambda: self.switch_area())
 
                 # 检查是否已完成所有任务
-                print(f"Current fight times: boss {self.boss_fight_count} times, general {self.general_fight_count} times, elite {self.elite_fight_count} times")
+                logger.info(f"Current fight times: boss {self.boss_fight_count} times, general {self.general_fight_count} times, elite {self.elite_fight_count} times")
                 if self.boss_fight_count >= 2 and self.general_fight_count >= 4 and self.elite_fight_count >= 6:
                     logger.info("All fights completed")
                     success = True
                     break
                 else:
                     #没打满我也没办法就最后一张图，看看有没有剩余的吧没有也不想跑了
-                    find_list = [EmemyType.BOSS, EmemyType.GENERAL, EmemyType.ELITE]
+                    find_list = [EnemyType.BOSS, EnemyType.GENERAL, EnemyType.ELITE]
                     for enemy_type in find_list:
                         # 寻找敌人并开始战斗,
                         if not self.find_enemy(enemy_type):
                             logger.warning(f"Failed to find {enemy_type.name} enemy, exit")
                             break
                     logger.info(f"Current fight times: boss {self.boss_fight_count} times, general {self.general_fight_count}  times, elite {self.elite_fight_count} times")
-                    logger.warning("All enemy types have been defeated, but not enough emeny to fight, exit")
+                    logger.warning("All enemy types have been defeated, but not enough enemy to fight, exit")
                     success = True
                     break
 
@@ -198,7 +197,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
 
         # 设置下次运行时间
         if success:
-            print("我要重新设置时间了")
+            logger.info("Reschedule next abyss shadows run")
             if today == 4:
                 # 周五推迟到周六
                 logger.info(f"The next abyss shadows day is Saturday")
@@ -224,11 +223,11 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                 logger.warning(f"Failed to find {enemy_type.name} enemy, exit")
                 return fight_count
             else:
-                if enemy_type == EmemyType.BOSS:
+                if enemy_type == EnemyType.BOSS:
                     fight_count += 1
-                elif enemy_type == EmemyType.GENERAL:
+                elif enemy_type == EnemyType.GENERAL:
                     fight_count += 2
-                elif enemy_type == EmemyType.ELITE:
+                elif enemy_type == EnemyType.ELITE:
                     fight_count += 3
             logger.info(
                 f"Current fight times: boss {self.boss_fight_count} times, general {self.general_fight_count} times, elite {self.elite_fight_count} times")
@@ -256,11 +255,13 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
 
 
 
-    def check_current_area(self) -> AreaType:
+    def check_current_area(self, wait_time: float = 30, raise_on_timeout: bool = True) -> AreaType | None:
         ''' 获取当前区域
+        :param wait_time: 最长等待秒数，超时后按 raise_on_timeout 决定抛错或返回 None
         :return AreaType
         '''
-        while 1:
+        timer = Timer(wait_time).start()
+        while not timer.reached():
             self.screenshot()
             if self.appear(self.I_PEACOCK_AREA):
                 return AreaType.PEACOCK
@@ -270,33 +271,37 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                 return AreaType.FOX
             elif self.appear(self.I_LEOPARD_AREA):
                 return AreaType.LEOPARD
-            else:
-                continue
+        if raise_on_timeout:
+            raise GamePageUnknownError('AbyssShadows: no area marker appeared, current page unknown')
+        return None
 
     def change_area(self, area_name: AreaType) -> bool:
         ''' 切换到下个区域
-        :return 
+        :return
         '''
-        while 1:
+        timer = Timer(120).start()
+        while not timer.reached():
             # 确保切换区域前不在战报页面
             if self.appear_then_click(self.I_ABYSS_MAP_EXIT, interval=1):
                 continue
             self.screenshot()
-            # 判断当前区域是否正确
-            current_area = self.check_current_area()
+            # 判断当前区域是否正确。区域选择界面可能不含区域标志，
+            # 这里只做短等待，识别不到就继续走选区逻辑而不是卡死。
+            current_area = self.check_current_area(wait_time=2, raise_on_timeout=False)
             if current_area == area_name:
-                break
+                return True
             # 切换区域界面
             if self.appear(self.I_ABYSS_DRAGON):
                 self.select_boss(area_name)
                 logger.info(f"Switch to {area_name.name}")
-                continue      
+                continue
             # 点击更换领域按钮
             if self.appear_then_click(self.I_CHANGE_AREA,interval=4):
                 logger.info(f"Click {self.I_CHANGE_AREA.name}")
                 continue
-                  
-        return True
+
+        logger.warning(f"Switch area to {area_name} timed out")
+        return False
     
     def goto_main(self):
         ''' 保持好习惯，一个任务结束了就返回庭院，方便下一任务的开始或者是出错重启
@@ -357,12 +362,12 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                 break
         return True
 
-    def find_enemy(self, enemy_type: EmemyType) -> bool:
+    def find_enemy(self, enemy_type: EnemyType) -> bool:
         ''' 寻找敌人,并开始寻路进入战斗
         :return 是否找到敌人，若目标已死亡则返回False，否则返回True
         True 找到敌人，并已经战斗完成
         '''
-        print(f"Find enemy: {enemy_type}")
+        logger.info(f"Find enemy: {enemy_type}")
         while 1:
             self.screenshot()
             # 点击战报按钮
@@ -372,9 +377,9 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                 continue
  
         match enemy_type:
-            case EmemyType.BOSS: success = self.run_boss_fight()
-            case EmemyType.GENERAL: success = self.run_general_fight()
-            case EmemyType.ELITE: success = self.run_elite_fight()
+            case EnemyType.BOSS: success = self.run_boss_fight()
+            case EnemyType.GENERAL: success = self.run_general_fight()
+            case EnemyType.ELITE: success = self.run_elite_fight()
             
         return success    
 
@@ -388,8 +393,8 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
             return True
         success = True
         logger.info(f"Run boss fight") 
-        if self.click_emeny_area(CilckArea.BOSS):
-            logger.info(f"Click {CilckArea.BOSS.name}")
+        if self.click_enemy_area(ClickArea.BOSS):
+            logger.info(f"Click {ClickArea.BOSS.name}")
             self.run_general_battle_back(Monster_type="BOSS")
             self.boss_fight_count += 1
             logger.info(f'Fight, boss_fight_count {self.boss_fight_count} times')
@@ -401,14 +406,14 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         ''' 副将战斗
         :return 
         '''
-        general_list = [CilckArea.GENERAL_1, CilckArea.GENERAL_2]
+        general_list = [ClickArea.GENERAL_1, ClickArea.GENERAL_2]
         logger.info(f"Run general fight") 
         for general in general_list:
             # 副将战斗次数达到4个时，退出循环
             if self.general_fight_count >= 4:
                 logger.info(f"general fight count {self.general_fight_count} times, skip")
                 break
-            if self.click_emeny_area(general):
+            if self.click_enemy_area(general):
                 logger.info(f"Click {general.name}")
                 self.general_fight_count += 1
                 self.run_general_battle_back(Monster_type="GENERAL")
@@ -420,27 +425,27 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         ''' 精英战斗
         :return 
         '''
-        elite_list = [CilckArea.ELITE_1, CilckArea.ELITE_2, CilckArea.ELITE_3]
+        elite_list = [ClickArea.ELITE_1, ClickArea.ELITE_2, ClickArea.ELITE_3]
         logger.info(f"Run elite fight")  
         for elite in elite_list:
             # 精英战斗次数达到6个时，退出循环
             if self.elite_fight_count >= 6:
                 logger.info(f"Elite fight count {self.elite_fight_count} times, skip")
                 break
-            if self.click_emeny_area(elite):
+            if self.click_enemy_area(elite):
                 logger.info(f"Click {elite.name}")
                 self.elite_fight_count += 1
                 self.run_general_battle_back(Monster_type="ELITE")
                 logger.info(f'Fight, elite_fight_count {self.elite_fight_count} times')
         return True
 
-    def click_emeny_area(self, click_area: CilckArea) -> bool:
+    def click_enemy_area(self, click_area: ClickArea) -> bool:
         suceess = True
         ''' 点击敌人区域
         
         :return 
         '''
-        logger.info(f"Click emeny area: {click_area.name}")
+        logger.info(f"Click enemy area: {click_area.name}")
         # 点击战报
         while 1:
             self.screenshot()
@@ -509,18 +514,27 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         :return:
         """
         cfg: AbyssShadows = self.config.abyss_shadows
-        while 1:
+        # Only treat the prepare button's disappearance as "battle started"
+        # after it has actually been seen; otherwise a loading screen or a
+        # recognition miss would start the combat timer prematurely.
+        equipping_seen = False
+        prepare_timer = Timer(60).start()
+        while not prepare_timer.reached():
             #确保进入战斗
             self.screenshot()
-            if self.wait_until_appear(self.I_EQUIPPING, wait_time=4):
+            if self.appear(self.I_EQUIPPING):
+                equipping_seen = True
                 self.click(self.I_EQUIPPING, interval=1.5)
-            if not self.appear(self.I_EQUIPPING):
+            elif equipping_seen:
                 break
+        else:
+            logger.warning("Prepare button never confirmed, battle did not start")
+            return False
         logger.info(f"Click {self.I_EQUIPPING.name}")
         logger.info(f"点击准备了")
 
         # 进入战斗后，开始计时
-        start_time = time.time()
+        start_time = time.monotonic()
         if cfg.abyss_shadows_combat_time.CombatTime_enable:
             self.device.stuck_record_add('BATTLE_STATUS_S')
             if Monster_type == "BOSS":  # BOSS战斗
@@ -531,31 +545,32 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                 combat_time = cfg.abyss_shadows_combat_time.elite_combat_time
             else:
                 combat_time = 60  # 默认为 60 秒
+            if not 0 < combat_time <= 3600:
+                logger.warning(f"Invalid combat_time {combat_time}, fall back to 60s")
+                combat_time = 60
             # 等待设定的战斗时间
-            while time.time() - start_time < combat_time:
+            while time.monotonic() - start_time < combat_time:
                 self.screenshot()
                 if self.appear_then_click(self.I_WIN, interval=1.5):
                     break
             logger.info("Combat time ended, proceeding to exit.")
             self.device.stuck_record_clear()
-        # 战斗提前结束这时没有返回按钮
-        if self.appear_then_click(self.I_WIN, interval=1.5):
-            return True
-
-        # 点击返回
-        while 1:
+        # 点击胜利标志后不能直接返回：可能还有结算/奖励页面要处理，
+        # 必须确认回到暗域导航页才算本场结束。
+        exit_timer = Timer(120).start()
+        while not exit_timer.reached():
             self.screenshot()
+            if self.appear(self.I_ABYSS_NAVIGATION):
+                logger.info("Back to abyss navigation page")
+                return True
             if self.appear_then_click(self.I_EXIT, interval=2):
                 continue
             if self.appear_then_click(self.I_UI_CONFIRM, interval=2):
                 continue
             if self.appear_then_click(self.I_WIN, interval=2):
                 continue
-            if self.appear(self.I_ABYSS_NAVIGATION):
-                break
-        logger.info(f"Click {self.I_UI_CONFIRM.name}")
-
-        return True
+        logger.warning("Failed to return to abyss navigation page after battle")
+        return False
 
 
 
