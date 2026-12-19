@@ -67,7 +67,7 @@ class ScrcpyCore(Connection):
 
         logger.hr('Scrcpy init')
         logger.info(f'pushing {self.config.SCRCPY_FILEPATH_LOCAL}')
-        self.adb_push(self.config.SCRCPY_FILEPATH_LOCAL, self.config.SCRCPY_FILEPATH_REMOTE)
+        self.adb_push_atomic(self.config.SCRCPY_FILEPATH_LOCAL, self.config.SCRCPY_FILEPATH_REMOTE)
 
         self._scrcpy_alive = False
         self.scrcpy_ensure_running()
@@ -242,6 +242,12 @@ class ScrcpyCore(Connection):
         """
         Core loop for video parsing
         """
+        try:
+            self._scrcpy_stream_loop_impl()
+        finally:
+            self._scrcpy_alive = False
+
+    def _scrcpy_stream_loop_impl(self) -> None:
         try:
             from av.codec import CodecContext
             from av.error import InvalidDataError

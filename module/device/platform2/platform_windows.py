@@ -81,19 +81,21 @@ def minimize_by_name(window_name, convert_hidden=True):
         return
 
     def callback(hwnd, lParam):
-        title = get_window_title(hwnd)
-        if keyword in title.lower():
-            # 检查窗口当前状态
-            is_visible = ctypes.windll.user32.IsWindowVisible(hwnd)
-            
-            if is_visible:
-                # 可见窗口 → 最小化
-                minimize_window(hwnd)
-                logger.info(f'最小化可见窗口: {title}')
-            elif convert_hidden:
-                # 隐藏窗口 → 改为最小化不激活
-                ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_SHOWMINNOACTIVE
-                logger.info(f'隐藏窗口改为最小化: {title}')
+        try:
+            title = get_window_title(hwnd)
+            if keyword in title.lower():
+                # 检查窗口当前状态
+                is_visible = ctypes.windll.user32.IsWindowVisible(hwnd)
+                if is_visible:
+                    # 可见窗口 → 最小化
+                    minimize_window(hwnd)
+                    logger.info(f'最小化可见窗口: {title}')
+                elif convert_hidden:
+                    # 隐藏窗口 → 改为最小化不激活
+                    ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_SHOWMINNOACTIVE
+                    logger.info(f'隐藏窗口改为最小化: {title}')
+        except Exception as e:
+            logger.warning(f'最小化窗口失败，hwnd={hwnd}: {e}')
         return True
     
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, ctypes.POINTER(ctypes.c_int))
@@ -110,11 +112,14 @@ def find_hwnd_by_name(window_name):
 
     target = None
     def callback(hwnd, lParam):
-        title = get_window_title(hwnd)
-        if keyword in title.lower():
-            nonlocal target
-            target = hwnd
-            return False  # 停止枚举
+        nonlocal target
+        try:
+            title = get_window_title(hwnd)
+            if keyword in title.lower():
+                target = hwnd
+                return False  # 停止枚举
+        except Exception as e:
+            logger.warning(f'查找窗口失败，hwnd={hwnd}: {e}')
         return True
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, ctypes.POINTER(ctypes.c_int))

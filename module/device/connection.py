@@ -490,11 +490,17 @@ class Connection(ConnectionAttr):
             return port
         else:
             # Create new forward
-            port = random_port(self.config.FORWARD_PORT_RANGE)
-            forward = ForwardItem(self.serial, f'tcp:{port}', remote)
-            logger.info(f'Create forward: {forward}')
-            self.adb.forward(forward.local, forward.remote)
-            return port
+            for attempt in range(5):
+                port = random_port(self.config.FORWARD_PORT_RANGE)
+                forward = ForwardItem(self.serial, f'tcp:{port}', remote)
+                logger.info(f'Create forward: {forward}')
+                try:
+                    self.adb.forward(forward.local, forward.remote)
+                    return port
+                except AdbError as e:
+                    logger.warning(f'Create forward failed ({attempt + 1}/5): {forward}, {e}')
+                    if attempt == 4:
+                        raise
 
     def adb_reverse(self, remote):
         port = 0
@@ -511,11 +517,17 @@ class Connection(ConnectionAttr):
             return port
         else:
             # Create new reverse
-            port = random_port(self.config.FORWARD_PORT_RANGE)
-            reverse = ReverseItem(f'tcp:{port}', remote)
-            logger.info(f'Create reverse: {reverse}')
-            self.adb.reverse(reverse.local, reverse.remote)
-            return port
+            for attempt in range(5):
+                port = random_port(self.config.FORWARD_PORT_RANGE)
+                reverse = ReverseItem(f'tcp:{port}', remote)
+                logger.info(f'Create reverse: {reverse}')
+                try:
+                    self.adb.reverse(reverse.local, reverse.remote)
+                    return port
+                except AdbError as e:
+                    logger.warning(f'Create reverse failed ({attempt + 1}/5): {reverse}, {e}')
+                    if attempt == 4:
+                        raise
 
     def adb_forward_remove(self, local):
         """
@@ -556,6 +568,18 @@ class Connection(ConnectionAttr):
         """
         cmd = ['push', local, remote]
         return self.adb_command(cmd)
+
+    def adb_push_atomic(self, local, remote):
+        tmp = f'{remote}.tmp'
+        try:
+            self.adb_push(local, tmp)
+        except Exception:
+            try:
+                self.adb_shell(['rm', '-f', tmp])
+            except Exception as e:
+                logger.warning(f'Failed to remove temporary file {tmp}: {e}')
+            raise
+        return self.adb_shell(['mv', tmp, remote])
 
     @Config.when(DEVICE_OVER_HTTP=False)
     def adb_connect(self, serial):
@@ -691,8 +715,12 @@ class Connection(ConnectionAttr):
                 'use only on a trusted network. The fallback also changes the '
                 'process-wide uiautomator2 download base URL.'
             )
-            u2.init.GITHUB_BASEURL = 'http://tool.appetizer.io/openatx'
-            init.install()
+            original = u2.init.GITHUB_BASEURL
+            try:
+                u2.init.GITHUB_BASEURL = 'http://tool.appetizer.io/openatx'
+                init.install()
+            finally:
+                u2.init.GITHUB_BASEURL = original
         self.uninstall_minicap()
 
     def uninstall_minicap(self):

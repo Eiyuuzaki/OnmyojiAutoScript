@@ -89,22 +89,31 @@ class Scrcpy(ScrcpyCore, Uiautomator2):
         self._scrcpy_resolution_check()
         self.scrcpy_ensure_running()
 
-        with self._scrcpy_control_socket_lock:
-            # Wait new frame
-            now = time.time()
-            deadline = time.monotonic() + 5
-            while 1:
-                time.sleep(0.001)
-                if self._scrcpy_stream_loop_thread is None or not self._scrcpy_stream_loop_thread.is_alive():
-                    raise ScrcpyError('_scrcpy_stream_loop_thread died')
-                if self._scrcpy_last_frame is not None and self._scrcpy_last_frame_time > now:
+        # Wait new frame
+        now = time.time()
+        deadline = time.monotonic() + 5
+        restarted = False
+        while 1:
+            time.sleep(0.001)
+            with self._scrcpy_control_socket_lock:
+                thread = self._scrcpy_stream_loop_thread
+                if (not restarted and time.monotonic() < deadline
+                        and (thread is None or not thread.is_alive())):
+                    logger.warning('_scrcpy_stream_loop_thread died, restarting')
+                    self._scrcpy_alive = False
+                    restarted = True
+                elif self._scrcpy_last_frame is not None and self._scrcpy_last_frame_time > now:
                     screenshot = self._scrcpy_last_frame.copy()
                     return screenshot
-                if time.monotonic() >= deadline:
+                elif time.monotonic() >= deadline:
                     # Static screen may produce no new frame, fall back to the last one
                     if self._scrcpy_last_frame is not None:
                         return self._scrcpy_last_frame.copy()
                     raise ScrcpyError('No scrcpy frame received')
+                else:
+                    continue
+            # scrcpy_ensure_running acquires the control socket lock itself.
+            self.scrcpy_ensure_running()
 
     @retry
     def click_scrcpy(self, x, y):

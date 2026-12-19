@@ -465,6 +465,8 @@ class NemuIpcImpl:
             self.connect()
 
         self.get_resolution()
+        if self.width <= 0 or self.height <= 0:
+            raise NemuIpcError(f'Invalid Nemu IPC resolution: {self.width}x{self.height}')
 
         width_ptr = ctypes.pointer(ctypes.c_int(self.width))
         height_ptr = ctypes.pointer(ctypes.c_int(self.height))
@@ -622,6 +624,9 @@ class NemuIpc():
             _ = self.nemu_ipc
         except RequestHumanTakeover:
             return False
+        except Exception as e:
+            logger.warning(f'Nemu IPC availability check failed: {e}')
+            return False
         return True
 
     def nemu_ipc_release(self):
@@ -632,6 +637,8 @@ class NemuIpc():
 
     def screenshot_nemu_ipc(self):
         image = self.nemu_ipc.screenshot()
+        if image is None or image.size == 0:
+            raise NemuIpcError('Nemu IPC screenshot returned an empty image')
 
         image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
         cv2.flip(image, 0, dst=image)

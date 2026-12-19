@@ -212,6 +212,8 @@ class Window(Handle):
         else:
             press_time: float = (random.randint(100, 200)) / 1000.0
         emulator_type = len(self.control_handle_list)
+        if emulator_type == 0:
+            raise ScriptError('No control window handles available')
         if emulator_type == 2:  # mumu模拟器
             SendMessage(self.control_handle_list[0], WM_ACTIVATE, WA_ACTIVE, 0)  # 激活窗口
             # SendMessage(self.control_handle_list[1], WM_ACTIVATE, WA_ACTIVE, 0)  # 激活窗口
@@ -223,6 +225,8 @@ class Window(Handle):
             finally:
                 SendMessage(self.control_handle_list[1], WM_LBUTTONUP, 0, MAKELONG(x, y))  # 模拟鼠标弹起 后是子窗口
         elif emulator_type > 2:  # 夜神模拟器
+            if emulator_type < 4:
+                raise ScriptError(f'Nox requires at least 4 control window handles, got {emulator_type}')
             SendMessage(self.control_handle_list[0], WM_LBUTTONDOWN, 0, MAKELONG(x, y))  # 模拟鼠标按下 先是父窗口 上面的框高度是57
             SendMessage(self.control_handle_list[1], WM_LBUTTONDOWN, 0, MAKELONG(x, y))
             SendMessage(self.control_handle_list[2], WM_LBUTTONDOWN, 0, MAKELONG(x, y))
@@ -323,7 +327,11 @@ class Window(Handle):
         y = int(y / self.window_scale_rate)
 
         emulator_type = len(self.control_handle_list)
+        if emulator_type == 0:
+            raise ScriptError('No control window handles available')
         if self.emulator_family == EmulatorFamily.FAMILY_MUMU:  # mumu模拟器
+            if emulator_type < 2:
+                raise ScriptError(f'MuMu requires at least 2 control window handles, got {emulator_type}')
             SendMessage(self.control_handle_list[1], WM_ACTIVATE, WA_ACTIVE, 0)  # 激活窗口
             # SendMessage(self.control_handle_list[0], WM_LBUTTONDOWN, 0, MAKELONG(x, y+self.mumu_head_height))  # 模拟鼠标按下 先是父窗口 上面的框高度是57
             SendMessage(self.control_handle_list[1], WM_LBUTTONDOWN, 0, MAKELONG(x, y))
@@ -332,6 +340,8 @@ class Window(Handle):
             finally:
                 SendMessage(self.control_handle_list[1], WM_LBUTTONUP, 0, MAKELONG(x, y))  # 模拟鼠标弹起 后是子窗口
         elif emulator_type > 2:  # 夜神模拟器
+            if emulator_type < 4:
+                raise ScriptError(f'Nox requires at least 4 control window handles, got {emulator_type}')
             SendMessage(self.control_handle_list[0], WM_LBUTTONDOWN, 0, MAKELONG(x, y))  # 模拟鼠标按下 先是父窗口 上面的框高度是57
             SendMessage(self.control_handle_list[1], WM_LBUTTONDOWN, 0, MAKELONG(x, y))
             SendMessage(self.control_handle_list[2], WM_LBUTTONDOWN, 0, MAKELONG(x, y))

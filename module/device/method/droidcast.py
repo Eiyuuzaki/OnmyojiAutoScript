@@ -172,7 +172,7 @@ class DroidCast(Uiautomator2):
         self._droidcast_update_resolution()
 
         logger.info('Pushing DroidCast apk')
-        self.adb_push(self.config.DROIDCAST_FILEPATH_LOCAL, remote)
+        self.adb_push_atomic(self.config.DROIDCAST_FILEPATH_LOCAL, remote)
 
         logger.info('Starting DroidCast apk')
         resp = self.u2_shell_background([
