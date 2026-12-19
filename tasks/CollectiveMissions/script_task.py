@@ -12,6 +12,7 @@ from module.exception import TaskEnd, RequestHumanTakeover
 from module.logger import logger
 from module.base.timer import Timer
 from module.atom.ocr import RuleOcr
+from module.atom.image import RuleImage
 
 from tasks.GameUi.game_ui import GameUi
 from tasks.GameUi.page import page_guild
