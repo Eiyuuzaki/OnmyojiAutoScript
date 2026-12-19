@@ -426,6 +426,10 @@ class Script:
                 logger.exception(
                     f"[Queue] '{self.config_name}' 排队管理器初始化失败"
                     f"（第 {self._guard_failures} 次），暂停执行等待重试")
+                if self._guard_failures >= 5:
+                    # 连续失败升级为调度停止+通知，避免静默停摆无人察觉
+                    self._stop_with_error('排队管理器初始化连续失败 5 次，调度停止')
+                    return False
                 self._stop_event.wait(min(60.0, 5.0 * self._guard_failures))
                 return False
 

@@ -95,7 +95,7 @@ class ConfigBase(BaseModel):
             and the exception is re-raised after the initialization is complete.
             """
             range_error_types = ('greater_than_equal', 'greater_than',
-                                 'less_than', 'less_than_equal')
+                                 'less_than', 'less_than_equal', 'value_error')
             # Substitute defaults for *every* out-of-range field, not just the
             # first error, otherwise fixing one field still leaves the rest
             # to fail the retry.
@@ -106,13 +106,21 @@ class ConfigBase(BaseModel):
                 loc = exc_info.get('loc') or ()
                 if len(loc) != 1 or loc[0] not in self.model_fields:
                     raise exc
+                # 格式类非法值（value_error）同样字段级回退默认，避免单个手改
+                # 字段让整个配置加载失败；无默认值的字段无法回退，维持上抛
+                from pydantic_core import PydanticUndefined
+                if self.model_fields[loc[0]].default is PydanticUndefined:
+                    raise exc
                 fixed_keys.append(loc[0])
             from module.logger import logger
 
             for val_error_key in fixed_keys:
                 default_value = self.model_fields[val_error_key].default
+                original_value = kwargs.get(val_error_key, '<missing>')
                 kwargs[val_error_key] = default_value
-                logger.warning(f'Field {val_error_key} is out of range, using default value {default_value}')
+                logger.warning(
+                    f'Field {val_error_key} has invalid value {original_value!r}, '
+                    f'using default value {default_value!r}')
             logger.warning(repr(exc))
             logger.warning(str(kwargs))
             super().__init__(*args, **kwargs)

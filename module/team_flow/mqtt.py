@@ -61,7 +61,7 @@ class Mqtt:
         # 连接服务器
         self.client = mqtt_client.Client(self.client_id, clean_session=True, userdata=self)
         if self.protocol == Transport.SSL_TLS:
-            self.client.tls_set(ca_certs=self.ca)
+            self.client.tls_set(ca_certs=self.ca or None)
         self.client.username_pw_set(self.username, self.password)
         self.client.on_connect = on_connect
         self.client.on_message = on_message

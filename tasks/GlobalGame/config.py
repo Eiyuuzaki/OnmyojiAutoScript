@@ -35,6 +35,9 @@ class TeamFlow(BaseModel):
         elif self.transport == Transport.TCP and (self.username or self.password):
             logger.warning('TeamFlow: credentials will be sent over plaintext TCP, '
                            'consider switching transport to SSL/TLS')
+        elif self.transport == Transport.SSL_TLS and self.port == 1883:
+            logger.warning('TeamFlow: port 1883 is the plaintext MQTT port, '
+                           'TLS connection will likely fail, consider port 8883 or TCP transport')
         return self
 
 

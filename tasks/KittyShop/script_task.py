@@ -40,7 +40,12 @@ class ScriptTask(GameUi, ActivityShikigamiAssets, KittyShopAssets):
                 continue
         logger.hr('Start Kitty Shop')
         attempts = int(self.config.model.kitty_shop.kitty_shop_config.kitty_attempts)
-        if attempts < 1:
+        if attempts == 0:
+            # 0 = 跳过本任务（优雅跳过，记成功）
+            logger.info('KittyShop: kitty_attempts is 0, task skipped')
+            self.set_next_run(task="KittyShop", success=True)
+            raise TaskEnd
+        if attempts < 0:
             logger.error(f'KittyShop: invalid kitty_attempts {attempts}, task not executed')
             self.set_next_run(task="KittyShop", success=False)
             raise TaskEnd
