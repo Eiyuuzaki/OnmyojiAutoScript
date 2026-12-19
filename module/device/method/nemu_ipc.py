@@ -562,19 +562,22 @@ class NemuIpc():
         Returns:
             NemuIpcImpl or None if initialization failed with a known error
         """
-        impl = NemuIpcImpl(
-            nemu_folder=nemu_folder,
-            instance_id=instance_id,
-            display_id=0
-        )
+        impl = None
         try:
+            impl = NemuIpcImpl(
+                nemu_folder=nemu_folder,
+                instance_id=instance_id,
+                display_id=0
+            )
             return impl.__enter__()
         except (NemuIpcIncompatible, NemuIpcError) as e:
             logger.error(e)
-            impl.close()
+            if impl is not None:
+                impl.close()
             return None
         except Exception:
-            impl.close()
+            if impl is not None:
+                impl.close()
             raise
 
     @cached_property

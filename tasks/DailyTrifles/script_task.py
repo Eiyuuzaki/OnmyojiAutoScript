@@ -82,7 +82,7 @@ class ScriptTask(GameUi, Summon, DailyTriflesAssets):
                 self.goto_page(page_main)
                 self.goto_page(page_summon)
                 self.appear_then_click(self.I_UI_BACK_RED, interval=1)
-                x, y = list[i].coord()
+                x, y = select_rules[i].coord()
                 self.device.click(x, y)
                 sleep(1)
                 self.screenshot()
