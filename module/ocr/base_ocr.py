@@ -166,7 +166,6 @@ class BaseCor:
                                                                           OcrMode.QUANTITY]:
             logger.warning(
                 f'[{self.name}] Score {score:.2f} is low, but result "{result}" contains a digit. Accepting it.')
-            print(f'能保留')
         else:
             result = ""
         # after proces
@@ -210,6 +209,8 @@ class BaseCor:
         :param included:  ocr结果和keyword是否包含关系, 要么是包含关系，要么是相等关系
         :return:
         """
+        if not self.keyword:
+            return False
         if included:
             return self.keyword in result
         else:
@@ -229,6 +230,8 @@ class BaseCor:
         concatenated_string = "".join(strings)
         if keyword is None:
             keyword = self.keyword
+        if not keyword:
+            return None
         if exact:
             result = [index for index, word in enumerate(strings) if word == keyword]
             return result or None
@@ -237,28 +240,23 @@ class BaseCor:
         else:
             result = None
 
-        if result is not None:
-            # logger.info("Filter result: %s" % result)
+        if result:
             return result
 
-        # 如果适用顺序拼接还是没有匹配到，那可能是竖排的，使用单个字节的keyword进行匹配
+        # 竖排回退：必须按顺序匹配 keyword 的全部字符，不能只命中部分字符。
+        # 同一 OCR 文本内也按字符位置前进，避免重复使用同一个字符。
         indices = []
-        # 对于keyword中的每一个字符，都要在strings中进行匹配
-        # 如果这个字符在strings中的某一个string中，那么就记录这个string的index
-        max_index = len(strings) - 1
-        for index, char in enumerate(keyword):
-            for i, string in enumerate(strings):
-                if char not in string:
+        keyword_index = 0
+        for index, string in enumerate(strings):
+            for char in string:
+                if char != keyword[keyword_index]:
                     continue
-                if i <= max_index:
-                    indices.append(i)
-                    break
-        if indices:
-            # 剔除掉重复的index
-            indices = list(set(indices))
-            return indices
-        else:
-            return None
+                if not indices or indices[-1] != index:
+                    indices.append(index)
+                keyword_index += 1
+                if keyword_index == len(keyword):
+                    return indices
+        return None
 
     def detect_text(self, image) -> str:
         """

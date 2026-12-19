@@ -4,35 +4,29 @@ https://github.com/untitaker/python-atomicwrites
 """
 import contextlib
 import io
+import logging
 import os
 import sys
 import tempfile
+from os import fspath
 
 try:
     import fcntl
 except ImportError:
     fcntl = None
 
-# `fspath` was added in Python 3.6
-try:
-    from os import fspath
-except ImportError:
-    fspath = None
-
 __version__ = '1.4.1'
 
-PY2 = sys.version_info[0] == 2
-
-text_type = unicode if PY2 else str  # noqa
+logger = logging.getLogger(__name__)
 
 
 def _path_to_unicode(x):
-    if not isinstance(x, text_type):
+    if not isinstance(x, str):
         return x.decode(sys.getfilesystemencoding())
     return x
 
 
-DEFAULT_MODE = "wb" if PY2 else "w"
+DEFAULT_MODE = "w"
 
 _proper_fsync = os.fsync
 
@@ -154,8 +148,7 @@ class AtomicWriter(object):
             raise ValueError('AtomicWriters can only be written to.')
 
         # Attempt to convert `path` to `str` or `bytes`
-        if fspath is not None:
-            path = fspath(path)
+        path = fspath(path)
 
         self._path = path
         self._mode = mode
@@ -179,11 +172,13 @@ class AtomicWriter(object):
             self.commit(f)
             success = True
         finally:
-            if not success:
+            if not success and f is not None:
                 try:
                     self.rollback(f)
                 except Exception:
-                    pass
+                    # 清理失败需可观测，但不覆盖原始写入异常
+                    logger.exception(
+                        "Failed to roll back atomic write for %s", self._path)
 
     def get_fileobject(self, suffix="", prefix=tempfile.gettempprefix(),
                        dir=None, **kwargs):
@@ -192,13 +187,20 @@ class AtomicWriter(object):
             dir = os.path.normpath(os.path.dirname(self._path))
         descriptor, name = tempfile.mkstemp(suffix=suffix, prefix=prefix,
                                             dir=dir)
-        # io.open() will take either the descriptor or the name, but we need
-        # the name later for commit()/replace_atomic() and couldn't find a way
-        # to get the filename from the descriptor.
-        os.close(descriptor)
-        kwargs['mode'] = self._mode
-        kwargs['file'] = name
-        return io.open(**kwargs)
+        self._temp_path = name
+        # 保存临时文件名，打开失败时也能清理，保持返回文件对象的 API 不变
+        try:
+            os.close(descriptor)
+            kwargs['mode'] = self._mode
+            kwargs['file'] = name
+            return io.open(**kwargs)
+        except BaseException:
+            try:
+                os.unlink(name)
+            except OSError:
+                logger.exception(
+                    "Failed to remove temporary file after open failure: %s", name)
+            raise
 
     def sync(self, f):
         '''responsible for clearing as many file caches as possible before
@@ -215,7 +217,9 @@ class AtomicWriter(object):
 
     def rollback(self, f):
         '''Clean up all temporary resources.'''
-        os.unlink(f.name)
+        name = getattr(f, 'name', None) or getattr(self, '_temp_path', None)
+        if name:
+            os.unlink(name)
 
 
 def atomic_write(path, writer_cls=AtomicWriter, **cls_kwargs):

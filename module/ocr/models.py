@@ -1,6 +1,8 @@
+import atexit
 from typing import Dict
 
 from module.base.decorator import cached_property
+from module.logger import logger
 from module.ocr.ppocr import TextSystem
 from module.ocr.rpc import ModelProxy
 from module.server.setting import State
@@ -15,6 +17,21 @@ class OcrModel:
 OCR_MODEL = OcrModel()
 
 _OCR_PROXY_CACHE: Dict[str, ModelProxy] = {}
+
+
+def close_ocr_models() -> None:
+    # 调用前应停止使用已有代理；清空后再次获取会创建新连接
+    proxies = list(_OCR_PROXY_CACHE.values())
+    _OCR_PROXY_CACHE.clear()
+    for proxy in proxies:
+        try:
+            proxy.close()
+        except Exception as e:
+            # 单个连接清理失败不应阻断其他连接的释放
+            logger.exception(e)
+
+
+atexit.register(close_ocr_models)
 
 
 def get_ocr_model(lang: str = "ch"):

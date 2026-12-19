@@ -179,25 +179,41 @@ class ConfigModel(ConfigBase):
         self.save()
 
     @staticmethod
+    def _config_path(config_name: str) -> Path:
+        # 配置名只允许文件名，禁止目录跳转和绝对路径
+        if (not isinstance(config_name, str)
+                or not config_name
+                or config_name == "."
+                or any(part in config_name for part in ("/", "\\", "..", "\x00"))
+                or Path(config_name).is_absolute()):
+            raise ValueError(f"Invalid config name: {config_name!r}")
+
+        config_dir = (Path.cwd() / "config").resolve()
+        filepath = (config_dir / f"{config_name}.json").resolve()
+        try:
+            filepath.relative_to(config_dir)
+        except ValueError as e:
+            raise ValueError("Config path must stay inside config directory") from e
+        return filepath
+
+    @staticmethod
     def read_json(config_name: str) -> dict:
         """
-        读文件 没有额外操作
-        :param config_name:  不带后缀
+        读取配置文件。
+        :param config_name: 不带后缀的文件名
         :return:
         """
-        filepath = Path.cwd() / "config" / f"{config_name}.json"
-        return read_file(filepath)
+        return read_file(ConfigModel._config_path(config_name))
 
     @staticmethod
     def write_json(config_name: str, data) -> None:
         """
-
-        :param config_name: 不带后缀
-        :param data:  字典而不是字符串
+        写入配置文件。
+        :param config_name: 不带后缀的文件名
+        :param data: 字典而不是字符串
         :return:
         """
-        filepath = Path.cwd() / "config" / f"{config_name}.json"
-        write_file(filepath, data)
+        write_file(ConfigModel._config_path(config_name), data)
 
     def gui_args(self, task: str) -> str:
         """
@@ -305,18 +321,24 @@ class ConfigModel(ConfigBase):
             return {}
 
         def extract_groups(sch):
-            # 从schema 中提取未解析的group的数据
-            # properties = properties_groups(sch)
+            # 从 schema 提取引用分组，跳过普通属性及无法解析的引用
             results = {}
-            properties = {}
-            for key, value in sch["properties"].items():
-                if 'items' in value:
-                    properties[key] = re.search(r"/([^/]+)$", value['items']['$ref']).group(1)
-                else:
-                    properties[key] = re.search(r"/([^/]+)$", value['$ref']).group(1)
-
-            for key, value in properties.items():
-                results[key] = sch["$defs"][value]
+            definitions = sch.get("$defs", sch.get("definitions", {}))
+            for key, value in sch.get("properties", {}).items():
+                if not isinstance(value, dict):
+                    continue
+                reference = value.get("items", value)
+                if not isinstance(reference, dict):
+                    continue
+                ref = reference.get("$ref")
+                if not isinstance(ref, str):
+                    continue
+                match = re.search(r"/([^/]+)$", ref)
+                if match is None:
+                    continue
+                definition = definitions.get(match.group(1))
+                if isinstance(definition, dict) and "properties" in definition:
+                    results[key] = definition
             return results
 
         def merge_value(groups, jsons, definitions) -> list[dict]:
@@ -349,12 +371,17 @@ class ConfigModel(ConfigBase):
         groups_value = groups.copy()
 
         result: dict[str, list] = {}
+        definitions = schema.get("$defs", schema.get("definitions", {}))
         for key, value in task.model_dump(context={'hide': True}).items():
             if key not in groups:
                 for group_name in groups.keys():
                     if group_name in key:
                         groups_value[key] = groups[group_name]
-            result[key] = merge_value(groups_value[key], value, schema["$defs"])
+                        break
+            if key not in groups_value:
+                # 无引用的普通属性不作为参数分组处理
+                continue
+            result[key] = merge_value(groups_value[key], value, definitions)
 
         return result
 
@@ -387,18 +414,29 @@ class ConfigModel(ConfigBase):
             value = False
 
         task_object = getattr(self, task, None)
-        group_object = getattr(task_object, group, None)
-        if group_object is None:  # deal list
-            matchs = re.findall(r'\d+', group)
-            index = int(matchs[-1]) - 1 if matchs else None
-            task_object_list = list(dict(task_object))
-            for k, v in dict(task_object).items():
-                if k not in group:
-                    continue
-                group_object = v[index] if group_object is None else None
-        argument_object = getattr(group_object, argument, None)
+        if task_object is None:
+            logger.error(f'Set arg {task}.{group}.{argument}.{value} failed')
+            return False
 
-        if argument_object is None:
+        group_object = getattr(task_object, group, None)
+        if group_object is None:
+            # 列表分组使用一基序号，只按完整字段名匹配一次
+            match = re.search(r'([0-9]+)$', group)
+            if match is not None:
+                index = int(match.group(1)) - 1
+                list_name = group[:match.start()].rstrip('_')
+                candidates = getattr(task_object, list_name, None)
+                if (isinstance(candidates, (list, tuple))
+                        and 0 <= index < len(candidates)):
+                    group_object = candidates[index]
+            if group_object is None:
+                logger.error(f'Set arg {task}.{group}.{argument}.{value} failed')
+                return False
+        # 使用独立哨兵，允许已有参数的值为 None
+        missing = object()
+        argument_object = getattr(group_object, argument, missing)
+
+        if argument_object is missing:
             logger.error(f'Set arg {task}.{group}.{argument}.{value} failed')
             return False
 

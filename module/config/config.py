@@ -32,6 +32,8 @@ class Function:
         输入的是每一个ConfigModel的一个字段对象
         :param data:
         """
+        # 无效配置同样提供完整字段，保证日志格式化可用
+        self.priority: int = 0
         if isinstance(data, dict) is False:
             self.enable = False
             self.command = "Unknown"
@@ -84,7 +86,7 @@ def name_to_function(name):
     Returns:
         Function:
     """
-    function = Function({})
+    function = Function(name, {})
     function.command = name
     function.enable = True
     return function
@@ -137,32 +139,37 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
         """
         return self.model.gui_args(task=task)
 
+    ARG_MISSING = object()
+
     def get_arg(self, task: str, group: str, argument: str):
         """
 
         :param task:
         :param group:
         :param argument:
-        :return: str/int/float
+        :return: 参数值；读取失败时返回 ARG_MISSING 哨兵
         """
         try:
             return self.data[task][group][argument]
-        except:
+        except (KeyError, TypeError, IndexError):
             logger.exception(f'have no arg {task}.{group}.{argument}')
+            return self.ARG_MISSING
 
-    def set_arg(self, task: str, group: str, argument: str, value) -> None:
+    def set_arg(self, task: str, group: str, argument: str, value) -> bool:
         """
 
         :param task:
         :param group:
         :param argument:
         :param value:
-        :return:
+        :return: 是否设置成功
         """
         try:
             self.data[task][group][argument] = value
-        except:
+            return True
+        except (KeyError, TypeError, IndexError):
             logger.exception(f'have no arg {task}.{group}.{argument}')
+            return False
 
     def reload(self):
         self.model = ConfigModel(config_name=self.config_name)
@@ -289,6 +296,20 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
             logger.info(f"Task call: {task} (skipped because disabled by user)")
             return False
 
+    @staticmethod
+    def _parse_interval(interval: str) -> timedelta:
+        # 解析 "HH:MM:SS" 或 "D HH:MM:SS" 形式的间隔字符串
+        text = interval.strip()
+        for fmt in ("%d %H:%M:%S", "%H:%M:%S"):
+            try:
+                parsed = datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+            return timedelta(days=parsed.day if fmt.startswith("%d") else 0,
+                             hours=parsed.hour, minutes=parsed.minute,
+                             seconds=parsed.second)
+        raise ScriptError(f"Invalid task interval: {interval!r}")
+
     def task_delay(self, task: str, start_time: datetime = None,
                    success: bool = None, server: bool = True, target: datetime = None) -> None:
         """
@@ -328,7 +349,13 @@ class Config(ConfigState, ConfigManual, ConfigWatcher, ConfigMenu):
                 else scheduler.failure_interval
             )
             if isinstance(interval, str):
-                interval = timedelta(interval)
+                interval = self._parse_interval(interval)
+            if not isinstance(interval, timedelta):
+                # 兼容提供 total_seconds() 的自定义 TimeDelta 类型
+                try:
+                    interval = timedelta(seconds=interval.total_seconds())
+                except (AttributeError, TypeError, ValueError, OverflowError) as e:
+                    raise ScriptError(f"Invalid task interval: {interval!r}") from e
             run.append(start_time + interval)
         # if server is not None:
         #     if server:
