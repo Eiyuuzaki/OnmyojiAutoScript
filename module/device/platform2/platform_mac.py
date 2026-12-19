@@ -239,7 +239,10 @@ return "retry"
                 open_cmd += ['-g', '-j']
             open_cmd += ['-a', instance.path]
             logger.info(f'Execute: {open_cmd}')
-            subprocess.run(open_cmd, check=False)
+            try:
+                subprocess.run(open_cmd, check=False, timeout=10)
+            except (subprocess.TimeoutExpired, OSError) as e:
+                logger.warning(f'Failed to open MuMuPlayer app: {e}')
 
             wait_app = Timer(15).start()
             while not wait_app.reached():
@@ -337,8 +340,8 @@ return "retry"
                     logger.info(f'MuMu Mac dynamic ADB port updated: {inst.serial} -> {fresh.serial}')
                     object.__setattr__(inst, 'serial', fresh.serial)
                     break
-        except Exception:
-            pass
+        except Exception as e:
+            logger.exception(e)
         if getattr(self, 'serial', '') != inst.serial:
             self.serial = inst.serial
             del_cached_property(self, 'adb')
@@ -409,7 +412,11 @@ return "retry"
                 continue
             show_ping(pong)
 
-            packages = self.list_app_packages(show_log=False)
+            try:
+                packages = self.list_app_packages(show_log=False)
+            except Exception as e:
+                logger.warning(f'Error during list_app_packages in watch loop: {e}')
+                return False
             if not len(packages):
                 continue
             show_package(packages)
@@ -419,8 +426,9 @@ return "retry"
             self.config.script.device.emulator_window_minimize
             or self.config.script.device.run_background_only
         ):
-            idx = self.emulator_instance.MuMuPlayer12_id or 0
-            mumutool = self.emulator_instance.emulator.mumutool_path
+            instance = self.emulator_instance
+            idx = instance.MuMuPlayer12_id or 0
+            mumutool = instance.emulator.mumutool_path
             if os.path.isfile(mumutool):
                 logger.info(f'Hiding macOS emulator window for instance {idx}')
                 self._run_mumutool(mumutool, 'hide', str(idx))

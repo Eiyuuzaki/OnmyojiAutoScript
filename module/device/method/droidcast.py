@@ -1,3 +1,5 @@
+import re
+import time
 import typing as t
 from functools import wraps
 
@@ -6,7 +8,7 @@ import numpy as np
 import requests
 from adbutils.errors import AdbError
 
-from module.base.decorator import Config, cached_property, del_cached_property
+from module.base.decorator import cached_property, del_cached_property
 from module.base.timer import Timer
 from module.device.method.uiautomator_2 import Uiautomator2, ProcessInfo
 from module.device.method.utils import (retry_sleep, RETRY_TRIES, handle_adb_error,
@@ -27,23 +29,27 @@ def retry(func):
             self (Adb):
         """
         init = None
+        last_exc = None
         for _ in range(RETRY_TRIES):
             try:
                 if callable(init):
                     retry_sleep(_)
                     init()
                 return func(self, *args, **kwargs)
-            # Can't handle
             except RequestHumanTakeover:
-                break
+                raise
+            except (TypeError, AttributeError, NameError):
+                raise
             # When adb server was killed
             except ConnectionResetError as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     self.adb_reconnect()
             # AdbError
             except AdbError as e:
+                last_exc = e
                 if handle_adb_error(e):
                     def init():
                         self.adb_reconnect()
@@ -51,39 +57,42 @@ def retry(func):
                     break
             # Package not installed
             except PackageNotInstalled as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     self.detect_package()
             # DroidCast not running
-            # requests.exceptions.ConnectionError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))
-            # ReadTimeout: HTTPConnectionPool(host='127.0.0.1', port=20482): Read timed out. (read timeout=3)
-            except (requests.exceptions.ConnectionError, requests.exceptions.ReadTimeout) as e:
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     self.droidcast_init()
             # DroidCastVersionIncompatible
             except DroidCastVersionIncompatible as e:
+                last_exc = e
                 logger.warning(e)
 
                 def init():
                     self.droidcast_init()
             # ImageTruncated
             except ImageTruncated as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     pass
             # Unknown
             except Exception as e:
+                last_exc = e
                 logger.exception(e)
 
                 def init():
                     pass
 
         logger.critical(f'Retry {func.__name__}() failed')
-        raise RequestHumanTakeover
+        raise RequestHumanTakeover(f'Retry {func.__name__}() failed') from last_exc
 
     return retry_wrapper
 
@@ -101,9 +110,31 @@ class DroidCast(Uiautomator2):
     @cached_property
     def droidcast_session(self):
         session = requests.Session()
-        session.trust_env = False  # Ignore proxy
-        self._droidcast_port = self.adb_forward('tcp:53516')
-        return session
+        ready = False
+        try:
+            session.trust_env = False  # Ignore proxy
+            self._droidcast_port = self.adb_forward('tcp:53516')
+            ready = True
+            return session
+        finally:
+            if not ready:
+                session.close()
+
+    def _droidcast_close_session(self):
+        session = self.__dict__.get('droidcast_session')
+        port = self.__dict__.get('_droidcast_port', 0)
+        try:
+            if session is not None:
+                session.close()
+        finally:
+            try:
+                if port:
+                    self.adb_forward_remove(f'tcp:{port}')
+            finally:
+                try:
+                    del_cached_property(self, 'droidcast_session')
+                finally:
+                    self._droidcast_port = 0
 
     """
     Check APIs from source code:
@@ -114,63 +145,61 @@ class DroidCast(Uiautomator2):
     - /preview
         To get PNG screenshots.
     """
-    def droidcast_url(self, url='/preview'):
+    def _droidcast_build_url(self, path):
+        url = f'http://127.0.0.1:{self._droidcast_port}{path}'
         if self.is_mumu_over_version_356:
             w, h = self.droidcast_width, self.droidcast_height
-            if self.orientation == 0:
-                return f'http://127.0.0.1:{self._droidcast_port}{url}?width={w}&height={h}'
-            elif self.orientation == 1:
-                return f'http://127.0.0.1:{self._droidcast_port}{url}?width={h}&height={w}'
+            orientation = self.orientation
+            if orientation in (0, 2):
+                return f'{url}?width={w}&height={h}'
+            elif orientation in (1, 3):
+                return f'{url}?width={h}&height={w}'
             else:
-                # logger.warning('DroidCast receives invalid device orientation')
-                pass
-        return f'http://127.0.0.1:{self._droidcast_port}{url}'
+                logger.warning(f'DroidCast receives invalid device orientation: {orientation}')
+        return url
+
+    def droidcast_url(self, url='/preview'):
+        return self._droidcast_build_url(url)
 
     def droidcast_raw_url(self, url='/screenshot'):
-        if self.is_mumu_over_version_356:
-            w, h = self.droidcast_width, self.droidcast_height
-            if self.orientation == 0:
-                return f'http://127.0.0.1:{self._droidcast_port}{url}?width={w}&height={h}'
-            elif self.orientation == 1:
-                return f'http://127.0.0.1:{self._droidcast_port}{url}?width={h}&height={w}'
-            else:
-                # logger.warning('DroidCast receives invalid device orientation')
-                pass
-        return f'http://127.0.0.1:{self._droidcast_port}{url}'
+        return self._droidcast_build_url(url)
 
 
     def droidcast_init(self):
+        remote = self._droidcast_remote_path()
         logger.hr('DroidCast init')
         self.droidcast_stop()
         self._droidcast_update_resolution()
 
         logger.info('Pushing DroidCast apk')
-        self.adb_push(self.config.DROIDCAST_FILEPATH_LOCAL, self.config.DROIDCAST_FILEPATH_REMOTE)
+        self.adb_push(self.config.DROIDCAST_FILEPATH_LOCAL, remote)
 
         logger.info('Starting DroidCast apk')
-        # DroidCast_raw-release-1.0.apk
-        # CLASSPATH=/data/local/tmp/DroidCast_raw.apk app_process / ink.mol.droidcast_raw.Main > /dev/null
-        # adb shell CLASSPATH=/data/local/tmp/DroidCast_raw.apk app_process / ink.mol.droidcast_raw.Main
         resp = self.u2_shell_background([
-            'CLASSPATH=/data/local/tmp/DroidCast_raw.apk',
+            'env',
+            f'CLASSPATH={remote}',
             'app_process',
             '/',
             'ink.mol.droidcast_raw.Main',
-            '>',
-            '/dev/null'
         ])
         logger.info(resp)
-        del_cached_property(self, 'droidcast_session')
         _ = self.droidcast_session
 
         if self.config.DROIDCAST_VERSION == 'DroidCast':
             logger.attr('DroidCast', self.droidcast_url())
-            self.droidcast_wait_startup()
         elif self.config.DROIDCAST_VERSION == 'DroidCast_raw':
             logger.attr('DroidCast_raw', self.droidcast_raw_url())
-            self.droidcast_wait_startup()
         else:
             logger.error(f'Unknown DROIDCAST_VERSION: {self.config.DROIDCAST_VERSION}')
+            return
+
+        self.droidcast_wait_startup()
+
+    def _droidcast_remote_path(self):
+        remote = self.config.DROIDCAST_FILEPATH_REMOTE
+        if not isinstance(remote, str) or re.fullmatch(r'/data/local/tmp/[\w.\-]+', remote) is None:
+            raise ValueError(f'Invalid DROIDCAST_FILEPATH_REMOTE: {remote!r}')
+        return remote
 
     def _droidcast_update_resolution(self):
         if self.is_mumu_over_version_356:
@@ -195,9 +224,11 @@ class DroidCast(Uiautomator2):
 
         if resp.status_code == 404:
             raise DroidCastVersionIncompatible('DroidCast server does not have /preview')
+        if resp.status_code != 200:
+            raise ImageTruncated(f'DroidCast /preview returned HTTP {resp.status_code}')
         image = resp.content
         image = np.frombuffer(image, np.uint8)
-        if image is None:
+        if image.size == 0:
             raise ImageTruncated('Empty image after reading from buffer')
         if image.shape == (1843200,):
             raise DroidCastVersionIncompatible('Requesting screenshots from `DroidCast` but server is `DroidCast_raw`')
@@ -207,8 +238,6 @@ class DroidCast(Uiautomator2):
             raise ImageTruncated('Empty image after cv2.imdecode')
 
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        if image is None:
-            raise ImageTruncated('Empty image after cv2.cvtColor')
 
         if self.is_mumu_over_version_356:
             if self.orientation == 1:
@@ -229,7 +258,12 @@ class DroidCast(Uiautomator2):
 
         rotate = self.is_mumu_over_version_356 and self.orientation == 1
 
-        image = self.droidcast_session.get(self.droidcast_raw_url(), timeout=3).content
+        resp = self.droidcast_session.get(self.droidcast_raw_url(), timeout=3)
+        if resp.status_code == 404:
+            raise DroidCastVersionIncompatible('DroidCast server does not have /screenshot')
+        if resp.status_code != 200:
+            raise ImageTruncated(f'DroidCast /screenshot returned HTTP {resp.status_code}')
+        image = resp.content
         # DroidCast_raw returns a RGB565 bitmap
 
         try:
@@ -247,7 +281,7 @@ class DroidCast(Uiautomator2):
                 logger.warning(f'Unexpected screenshot: {image}')
             # Try to load as `DroidCast`
             image = np.frombuffer(image, np.uint8)
-            if image is not None:
+            if image.size:
                 image = cv2.imdecode(image, cv2.IMREAD_COLOR)
                 if image is not None:
                     raise DroidCastVersionIncompatible(
@@ -296,18 +330,26 @@ class DroidCast(Uiautomator2):
         Wait until DroidCast startup completed.
         """
         timeout = Timer(10).start()
-        while 1:
-            self.sleep(0.25)
-            if timeout.reached():
+        deadline = time.monotonic() + 10
+        while not timeout.reached():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self.sleep(min(0.25, remaining))
+
+            remaining = deadline - time.monotonic()
+            if timeout.reached() or remaining <= 0:
                 break
 
             try:
-                resp = self.droidcast_session.get(self.droidcast_url('/'), timeout=3)
-                # Route `/` is unavailable, but 404 means startup completed
-                if resp.status_code == 404:
-                    logger.attr('DroidCast', 'online')
-                    return True
-            except requests.exceptions.ConnectionError:
+                with self.droidcast_session.get(
+                    self.droidcast_url('/'), timeout=min(3, remaining)
+                ) as resp:
+                    # Route `/` is unavailable, but 404 means startup completed
+                    if resp.status_code == 404:
+                        logger.attr('DroidCast', 'online')
+                        return True
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
                 logger.attr('DroidCast', 'offline')
 
         logger.warning('Wait DroidCast startup timeout, assume started')
@@ -318,9 +360,10 @@ class DroidCast(Uiautomator2):
         Stop DroidCast processes and remove DroidCast APK.
         DroidCast hasn't been installed but a JAVA class call, uninstall is a file delete.
         """
+        remote = self._droidcast_remote_path()
         self.droidcast_stop()
         logger.info('Removing DroidCast')
-        self.adb_shell(["rm", self.config.DROIDCAST_FILEPATH_REMOTE])
+        self.adb_shell(["rm", remote])
 
 
     def _iter_droidcast_proc(self) -> t.Iterable[ProcessInfo]:
@@ -341,9 +384,12 @@ class DroidCast(Uiautomator2):
         Stop DroidCast processes.
         """
         logger.info('Stopping DroidCast')
-        for proc in self._iter_droidcast_proc():
-            logger.info(f'Kill pid={proc.pid}')
-            self.adb_shell(['kill', '-s', 9, proc.pid])
+        try:
+            for proc in self._iter_droidcast_proc():
+                logger.info(f'Kill pid={proc.pid}')
+                self.adb_shell(['kill', '-s', 9, proc.pid])
+        finally:
+            self._droidcast_close_session()
 
 
 

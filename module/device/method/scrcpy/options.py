@@ -48,26 +48,26 @@ class ScrcpyOptions:
         Returns:
             ['log_level=info', 'max_size=1280', ...]
         """
-        options = [
-            'log_level=info',
-            'max_size=1280',
+        options = dict(
+            log_level='info',
+            max_size='1280',
             # 20Mbps, the maximum output bitrate of scrcpy
             # If a higher value is set, scrcpy fallback to 8Mbps default.
-            'bit_rate=20000000',
+            bit_rate='20000000',
             # Screenshot time cost <= 300ms is enough for human speed.
-            f'max_fps={cls.frame_rate}',
+            max_fps=cls.frame_rate,
             # No orientation lock
-            f'lock_video_orientation={const.LOCK_SCREEN_ORIENTATION_UNLOCKED}',
+            lock_video_orientation=const.LOCK_SCREEN_ORIENTATION_UNLOCKED,
             # Always true
-            'tunnel_forward=true',
+            tunnel_forward='true',
             # Always true for controlling via scrcpy
-            'control=true',
+            control='true',
             # Default to 0
-            'display_id=0',
+            display_id='0',
             # Useless, always false
-            'show_touches=false',
+            show_touches='false',
             # Not determined, leave it as default
-            'stay_awake=false',
+            stay_awake='false',
             # Encoder name
             # Should in [
             #     "OMX.google.h264.encoder",
@@ -78,13 +78,13 @@ class ScrcpyOptions:
             # Empty value, let scrcpy to decide
             # 'encoder_name=',
             # Codec options
-            f'codec_options={cls.codec_options()}',
+            codec_options=cls.codec_options(),
             # Useless, always false
-            'power_off_on_close=false',
-            'clipboard_autosync=false',
-            'downsize_on_error=false',
-        ]
-        return options
+            power_off_on_close='false',
+            clipboard_autosync='false',
+            downsize_on_error='false',
+        )
+        return [f'{k}={v}' for k, v in options.items()]
 
     @classmethod
     def command_v125(cls, jar_path='/data/local/tmp/scrcpy-server.jar') -> t.List[str]:

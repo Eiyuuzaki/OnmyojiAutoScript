@@ -84,6 +84,17 @@ class Emulator(EmulatorBase):
                 return candidate
         return candidates[0]
 
+    @staticmethod
+    def _port_from(data: dict, key: str) -> int:
+        value = data.get(key)
+        if isinstance(value, bool) or value is None:
+            return 0
+        try:
+            port = int(value)
+        except (TypeError, ValueError):
+            return 0
+        return port if 0 < port <= 65535 else 0
+
     def iter_instances(self) -> t.Iterable[EmulatorInstance]:
         """
         Enumerate MuMuPlayer Mac instances from com.netease.mumu.nemux/vms/<id>/setting/vm.json.
@@ -112,12 +123,13 @@ class Emulator(EmulatorBase):
                     try:
                         with open(vm_json, 'r', encoding='utf-8') as f:
                             data = json.load(f)
-                        custom_port = int(data.get('customAdbPort') or 0)
-                        adb_port = int(data.get('adbPort') or 0)
-                        if custom_port > 0:
-                            port = custom_port
-                        elif adb_port > 0:
-                            port = adb_port
+                        if isinstance(data, dict):
+                            custom_port = self._port_from(data, 'customAdbPort')
+                            adb_port = self._port_from(data, 'adbPort')
+                            if custom_port > 0:
+                                port = custom_port
+                            elif adb_port > 0:
+                                port = adb_port
                     except (OSError, ValueError, TypeError):
                         pass
 

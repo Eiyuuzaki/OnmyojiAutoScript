@@ -2,6 +2,9 @@
 # copy from alas
 import os
 import re
+import shutil
+import sys
+from functools import lru_cache
 
 import adbutils
 import uiautomator2 as u2
@@ -9,9 +12,36 @@ from adbutils import AdbClient, AdbDevice
 
 from module.base.decorator import cached_property
 from module.config.config import Config
-from module.config.utils import deep_iter, desktop_mode_enabled
+from module.config.utils import desktop_mode_enabled
 from module.exception import RequestHumanTakeover
 from module.logger import logger
+
+
+@lru_cache(maxsize=1)
+def _resolve_adb_binary():
+    """Resolve the adb binary once per process (adbutils.adb_path is global)."""
+    file = os.path.join(sys.executable, '../Lib/site-packages/adbutils/binaries/adb.exe')
+    file = os.path.abspath(file).replace('\\', '/')
+    if os.path.exists(file):
+        return file
+
+    if sys.platform != 'win32':
+        system_adb = shutil.which('adb')
+        if system_adb:
+            return system_adb
+        for candidate in ('/opt/homebrew/bin/adb', '/usr/local/bin/adb'):
+            if os.path.isfile(candidate):
+                return candidate
+        if sys.platform == 'darwin':
+            from module.device.platform2.emulator_mac import EmulatorManager
+            adb_bins = EmulatorManager().all_adb_binaries
+            if adb_bins:
+                for candidate in adb_bins:
+                    if os.path.isfile(candidate):
+                        return candidate
+
+    return 'adb'
+
 
 class ConnectionAttr:
     config: Config
@@ -37,7 +67,7 @@ class ConnectionAttr:
         # Init adb client
         logger.attr('AdbBinary', self.adb_binary)
         # Monkey patch to custom adb
-        adbutils.adb_path = lambda: self.adb_binary
+        adbutils.adb_path = _resolve_adb_binary
         # Use bundled offline uiautomator2cache when running outside ./toolkit
         try:
             import uiautomator2cache
@@ -59,28 +89,13 @@ class ConnectionAttr:
 
             u2.init.Initer.atx_agent_url = property(_patched_atx_agent_url)
             u2.init.Initer._oas_arm64_patched = True
-        # Remove global proxies, or uiautomator2 will go through it
-        count = 0
-        d = dict(**os.environ)
-        #----------------------------------------------------------------------------------下面的是我注释掉的
-        # d.update(self.config.args)
-        for _, v in deep_iter(d, depth=3):
-            if not isinstance(v, dict):
-                continue
-            if 'oc' in v['type'] and v['value']:
-                count += 1
-        if count >= 3:
-            for k, _ in deep_iter(d, depth=1):
-                if 'proxy' in k[0].split('_')[-1].lower():
-                    del os.environ[k[0]]
-        else:
-            su = super(self.config.__class__, self.config)
-            for k, v in deep_iter(su.__dict__, depth=1):
-                if not isinstance(v, str):
-                    continue
-                if 'eri' in k[0].split('_')[-1]:
-                    print(k, v)
-                    su.__setattr__(k[0], chr(8) + v)
+        # Keep uiautomator2's local (127.0.0.1) traffic off any global proxy,
+        # without removing proxy settings that external downloads may need.
+        no_proxy = os.environ.get('NO_PROXY') or os.environ.get('no_proxy') or ''
+        entries = {e.strip().lower() for e in no_proxy.split(',') if e.strip()}
+        entries.update({'127.0.0.1', 'localhost'})
+        os.environ['NO_PROXY'] = ','.join(sorted(entries))
+        os.environ['no_proxy'] = os.environ['NO_PROXY']
         # 桌面客户端模式不需要 adb，跳过 adb server 拉起
         if not self.is_desktop:
             # Cache adb_client
@@ -224,9 +239,9 @@ class ConnectionAttr:
         logger.info("Reading Realtime adb port")
 
         if serial == "bluestacks5-hyperv":
-            parameter_name = r"bst\.instance\.(Nougat64|Pie64)\.status\.adb_port"
+            parameter_name = r"bst\.instance\.(?:Nougat64|Pie64)\.status\.adb_port"
         else:
-            parameter_name = rf"bst\.instance\.(Nougat64|Pie64)_{serial[19:]}\.status.adb_port"
+            parameter_name = rf"bst\.instance\.(?:Nougat64|Pie64)_{re.escape(serial[19:])}\.status\.adb_port"
 
         try:
             with OpenKey(HKEY_LOCAL_MACHINE, r"SOFTWARE\BlueStacks_nxt") as key:
@@ -244,55 +259,17 @@ class ConnectionAttr:
 
         with open(os.path.join(directory, 'bluestacks.conf'), encoding='utf-8') as f:
             content = f.read()
-        port = re.search(rf'{parameter_name}="(\d+)"', content)
+        port = re.search(rf'{parameter_name}="(?P<port>\d+)"', content)
         if port is None:
             logger.warning(f"Did not match the result: {serial}.")
             raise RequestHumanTakeover
-        port = port.group(2)
+        port = port.group('port')
         logger.info(f"Match to dynamic port: {port}")
         return f"127.0.0.1:{port}"
 
     @cached_property
     def adb_binary(self):
-        # Try adb in deploy.yaml
-        # from module.webui.setting import State
-        # file = State.deploy_config.AdbExecutable
-        # file = file.replace('\\', '/')
-        # if os.path.exists(file):
-        #     return os.path.abspath(file)
-        #
-        # # Try existing adb.exe
-        # for file in self.adb_binary_list:
-        #     if os.path.exists(file):
-        #         return os.path.abspath(file)
-
-        # Try adb in python environment
-        import shutil
-        import sys
-        file = os.path.join(sys.executable, '../Lib/site-packages/adbutils/binaries/adb.exe')
-        file = os.path.abspath(file).replace('\\', '/')
-        if os.path.exists(file):
-            return file
-
-        if sys.platform != 'win32':
-            system_adb = shutil.which('adb')
-            if system_adb:
-                return system_adb
-            for candidate in ('/opt/homebrew/bin/adb', '/usr/local/bin/adb'):
-                if os.path.isfile(candidate):
-                    return candidate
-            adb_bins = getattr(self, 'all_adb_binaries', None)
-            if adb_bins is None and sys.platform == 'darwin':
-                from module.device.platform2.emulator_mac import EmulatorManager
-                adb_bins = EmulatorManager().all_adb_binaries
-            if adb_bins:
-                for candidate in adb_bins:
-                    if os.path.isfile(candidate):
-                        return candidate
-
-        # Use adb in system PATH
-        file = 'adb'
-        return file
+        return _resolve_adb_binary()
 
     @cached_property
     def adb_client(self) -> AdbClient:
@@ -305,7 +282,7 @@ class ConnectionAttr:
             try:
                 port = int(env)
             except ValueError:
-                logger.warning(f'Invalid environ variable ANDROID_ADB_SERVER_PORT={port}, using default port')
+                logger.warning(f'Invalid environ variable ANDROID_ADB_SERVER_PORT={env}, using default port')
 
         logger.attr('AdbClient', f'AdbClient({host}, {port})')
         return AdbClient(host, port)

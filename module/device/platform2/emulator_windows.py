@@ -23,35 +23,43 @@ class RegValue:
     typ: int
 
 
+# winerror 259 is ERROR_NO_MORE_ITEMS, the normal end of registry enumeration
+ERROR_NO_MORE_ITEMS = 259
+
+
 def list_reg(reg) -> t.List[RegValue]:
     """
     List all values in a reg key
     """
     rows = []
     index = 0
-    try:
-        while 1:
+    while 1:
+        try:
             value = RegValue(*winreg.EnumValue(reg, index))
-            index += 1
-            rows.append(value)
-    except OSError:
-        pass
+        except OSError as e:
+            if getattr(e, 'winerror', None) == ERROR_NO_MORE_ITEMS:
+                break
+            raise
+        index += 1
+        rows.append(value)
     return rows
 
 
-def list_key(reg) -> t.List[RegValue]:
+def list_key(reg) -> t.List[str]:
     """
-    List all values in a reg key
+    List all subkey names in a reg key
     """
     rows = []
     index = 0
-    try:
-        while 1:
+    while 1:
+        try:
             value = winreg.EnumKey(reg, index)
-            index += 1
-            rows.append(value)
-    except OSError:
-        pass
+        except OSError as e:
+            if getattr(e, 'winerror', None) == ERROR_NO_MORE_ITEMS:
+                break
+            raise
+        index += 1
+        rows.append(value)
     return rows
 
 
@@ -194,10 +202,10 @@ class Emulator(EmulatorBase):
         Returns:
             str: serial such as `127.0.0.1:5555`
         """
-        regex = re.compile('<*?hostport="(.*?)".*?guestport="5555"/>')
+        regex = re.compile(r'<*?hostport="(.*?)".*?guestport="5555"/>')
         try:
             with open(file, 'r', encoding='utf-8', errors='ignore') as f:
-                for line in f.readlines():
+                for line in f:
                     # <Forwarding name="port2" proto="1" hostip="127.0.0.1" hostport="62026" guestport="5555"/>
                     res = regex.search(line)
                     if res:
@@ -244,7 +252,7 @@ class Emulator(EmulatorBase):
             except FileNotFoundError:
                 return
             # bst.instance.Nougat64.adb_port="5555"
-            emulators = re.findall(r'bst.instance.(\w+).status.adb_port="(\d+)"', content)
+            emulators = re.findall(r'bst\.instance\.(\w+)\.status\.adb_port="(\d+)"', content)
             for emulator in emulators:
                 yield EmulatorInstance(
                     serial=f'127.0.0.1:{emulator[1]}',
@@ -506,15 +514,12 @@ class EmulatorManager(EmulatorManagerBase):
             import psutil
         except ModuleNotFoundError:
             return
-        # Since this is a one-time-usage, we access psutil._psplatform.Process directly
-        # to bypass the call of psutil.Process.is_running().
-        # This only costs about 0.017s.
         for pid in psutil.pids():
-            proc = psutil._psplatform.Process(pid)
             try:
+                proc = psutil.Process(pid)
                 exe = proc.cmdline()
                 exe = exe[0].replace(r'\\', '/').replace('\\', '/')
-            except (psutil.AccessDenied, psutil.NoSuchProcess, IndexError, OSError):
+            except (psutil.AccessDenied, psutil.NoSuchProcess, IndexError, OSError, ValueError):
                 # psutil.AccessDenied
                 # NoSuchProcess: process no longer exists (pid=xxx)
                 # OSError: [WinError 87] 参数错误。: '(originated from ReadProcessMemory)'

@@ -14,6 +14,7 @@ from adbutils.errors import AdbError
 
 from module.base.decorator import Config, cached_property, del_cached_property
 from module.base.utils import ensure_time
+from module.base.retry import retry as retry_list_device
 from module.device.connection_attr import ConnectionAttr
 from module.device.env import IS_MACINTOSH
 from module.device.method.utils import (
@@ -182,9 +183,12 @@ class Connection(ConnectionAttr):
             result = self.adb.shell(cmd, stream=stream, timeout=timeout, rstrip=rstrip)
             if recvall:
                 # bytes
-                return recv_all(result)
+                try:
+                    return recv_all(result)
+                finally:
+                    result.close()
             else:
-                # socket
+                # socket; ownership is transferred to the caller
                 return result
         else:
             result = self.adb.shell(cmd, stream=stream, timeout=timeout, rstrip=rstrip)
@@ -297,11 +301,13 @@ class Connection(ConnectionAttr):
             str, int, str, int:
                 server_listen_host, server_listen_port, client_connect_host, client_connect_port
         """
+        self._nc_server_uses_adb_reverse = False
         # For BlueStacks hyper-v or macOS VM NAT, use ADB reverse to avoid .local mDNS stall and NAT isolation
         if self.is_bluestacks_hyperv or IS_MACINTOSH:
             host = '127.0.0.1'
             logger.info(f'Connecting via ADB reverse, using host {host}')
             port = self.adb_reverse(f'tcp:{self.config.REVERSE_SERVER_PORT}')
+            self._nc_server_uses_adb_reverse = True
             return host, port, host, self.config.REVERSE_SERVER_PORT
         # For emulators, listen on current host
         if self.is_emulator or self.is_over_http:
@@ -335,6 +341,7 @@ class Connection(ConnectionAttr):
         host = '127.0.0.1'
         logger.info(f'Connecting to unknown device, using host {host}')
         port = self.adb_reverse(f'tcp:{self.config.REVERSE_SERVER_PORT}')
+        self._nc_server_uses_adb_reverse = True
         return host, port, host, self.config.REVERSE_SERVER_PORT
 
     @cached_property
@@ -343,15 +350,37 @@ class Connection(ConnectionAttr):
         Setup a server on Alas, access it from emulator.
         This will bypass adb shell and be faster.
         """
-        del_cached_property(self, '_nc_server_host_port')
-        host_port = self._nc_server_host_port
-        logger.info(f'Reverse server listening on {host_port[0]}:{host_port[1]}, '
-                    f'client can send data to {host_port[2]}:{host_port[3]}')
-        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        server.bind(host_port[:2])
-        server.settimeout(5)
-        server.listen(5)
-        return server
+        for attempt in range(5):
+            del_cached_property(self, '_nc_server_host_port')
+            host_port = self._nc_server_host_port
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            keep_server = False
+            try:
+                try:
+                    server.bind(host_port[:2])
+                except OSError as e:
+                    logger.warning(
+                        f'Reverse server bind failed on {host_port[0]}:{host_port[1]} '
+                        f'(attempt {attempt + 1}/5): {e}'
+                    )
+                    del_cached_property(self, '_nc_server_host_port')
+                    if getattr(self, '_nc_server_uses_adb_reverse', False):
+                        self.adb_reverse_remove(f'tcp:{host_port[1]}')
+                    if attempt == 4:
+                        raise
+                    continue
+
+                server.settimeout(5)
+                server.listen(5)
+                logger.info(
+                    f'Reverse server listening on {host_port[0]}:{host_port[1]}, '
+                    f'client can send data to {host_port[2]}:{host_port[3]}'
+                )
+                keep_server = True
+                return server
+            finally:
+                if not keep_server:
+                    server.close()
 
     @cached_property
     def nc_command(self):
@@ -407,19 +436,23 @@ class Connection(ConnectionAttr):
         cmd += ["|", *self.nc_command, *self._nc_server_host_port[2:]]
         stream = self.adb_shell(cmd, stream=True, recvall=False)
         try:
-            # Server accept connection
-            conn, conn_port = server.accept()
-        except socket.timeout:
-            output = recv_all(stream, chunk_size=chunk_size)
-            logger.warning(str(output))
-            raise AdbTimeout('reverse server accept timeout')
+            try:
+                # Server accept connection
+                conn, conn_port = server.accept()
+            except socket.timeout:
+                try:
+                    output = recv_all(stream, chunk_size=chunk_size)
+                    logger.warning(str(output))
+                except AdbTimeout as e:
+                    logger.warning(f'Failed to read netcat diagnostic output: {e}')
+                raise AdbTimeout('reverse server accept timeout') from None
 
-        # Server receive data
-        data = recv_all(conn, chunk_size=chunk_size, recv_interval=0.001)
-
-        # Server close connection
-        conn.close()
-        return data
+            try:
+                return recv_all(conn, chunk_size=chunk_size, recv_interval=0.001)
+            finally:
+                conn.close()
+        finally:
+            stream.close()
 
     def adb_exec_out(self, cmd, serial=None):
         cmd.insert(0, 'exec-out')
@@ -471,8 +504,8 @@ class Connection(ConnectionAttr):
                     logger.info(f'Reuse reverse: {reverse}')
                     port = int(reverse.local[4:])
                 else:
-                    logger.info(f'Remove redundant forward: {reverse}')
-                    self.adb_forward_remove(reverse.local)
+                    logger.info(f'Remove redundant reverse: {reverse}')
+                    self.adb_reverse_remove(reverse.local)
 
         if port:
             return port
@@ -540,14 +573,14 @@ class Connection(ConnectionAttr):
         # Disconnect offline device before connecting
         for device in self.list_device():
             if device.status == 'offline':
-                logger.warning(f'Device {serial} is offline, disconnect it before connecting')
-                self.adb_disconnect(serial)
+                logger.warning(f'Device {device.serial} is offline, disconnect it before connecting')
+                self.adb_disconnect(device.serial)
             elif device.status == 'unauthorized':
-                logger.error(f'Device {serial} is unauthorized, please accept ADB debugging on your device')
+                logger.error(f'Device {device.serial} is unauthorized, please accept ADB debugging on your device')
             elif device.status == 'device':
                 pass
             else:
-                logger.warning(f'Device {serial} is is having a unknown status: {device.status}')
+                logger.warning(f'Device {device.serial} has an unknown status: {device.status}')
 
         # Skip for emulator-5554
         if 'emulator-' in serial:
@@ -595,7 +628,14 @@ class Connection(ConnectionAttr):
         del_cached_property(self, 'hermit_session')
         del_cached_property(self, 'droidcast_session')
         del_cached_property(self, 'minitouch_builder')
-        del_cached_property(self, 'reverse_server')
+        server = self.__dict__.get('reverse_server')
+        try:
+            if server is not None:
+                server.close()
+        except Exception as e:
+            logger.warning(f'Failed to close reverse server: {e}')
+        finally:
+            del_cached_property(self, 'reverse_server')
 
     def adb_restart(self):
         """
@@ -645,6 +685,12 @@ class Connection(ConnectionAttr):
         try:
             init.install()
         except ConnectionError:
+            logger.warning(
+                'Falling back to http://tool.appetizer.io/openatx. '
+                'This download is unencrypted and atx-agent may be tampered with; '
+                'use only on a trusted network. The fallback also changes the '
+                'process-wide uiautomator2 download base URL.'
+            )
             u2.init.GITHUB_BASEURL = 'http://tool.appetizer.io/openatx'
             init.install()
         self.uninstall_minicap()
@@ -727,7 +773,7 @@ class Connection(ConnectionAttr):
         logger.attr('Device Orientation', f'{o} ({Connection._orientation_description.get(o, "Unknown")})')
         return o
 
-    @retry
+    @retry_list_device(tries=3, delay=1)
     def list_device(self):
         """
         Returns:
@@ -753,6 +799,7 @@ class Connection(ConnectionAttr):
             if '强迫关闭' in str(e):
                 logger.critical('无法连接至ADB服务，请关闭UU加速器、原神私服、以及一些劣质代理软件。'
                                 '它们会劫持电脑上所有的网络连接，包括Alas与模拟器之间的本地连接。')
+            raise
         return SelectedGrids(devices)
 
     def detect_device(self):
@@ -847,7 +894,7 @@ class Connection(ConnectionAttr):
                 raise RequestHumanTakeover
             elif available.count == 1:
                 logger.info(f'Auto device detection found only one device, using it')
-                self.serial = devices[0].serial
+                self.serial = available[0].serial
                 del_cached_property(self, 'adb')
             else:
                 logger.critical('Multiple devices found, auto device detection cannot decide which to choose, '
@@ -913,7 +960,7 @@ class Connection(ConnectionAttr):
             list[str]: List of package names
         """
         packages = self.list_package(show_log=show_log)
-        packages = [p for p in packages if any([k in p.lower() for k in keywords])]
+        packages = [p for p in packages if any(k in p.lower() for k in keywords)]
         return packages
 
     # def list_known_packages(self, show_log=True):

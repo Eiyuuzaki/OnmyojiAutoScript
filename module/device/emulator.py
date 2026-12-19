@@ -55,7 +55,7 @@ class EmulatorInstance(VirtualBoxEmulator):
         serial = []
         for file in vbox:
             with open(file, 'r', encoding='utf-8', errors='ignore') as f:
-                for line in f.readlines():
+                for line in f:
                     # <Forwarding name="port2" proto="1" hostip="127.0.0.1" hostport="62026" guestport="5555"/>
                     res = re.search('<*?hostport="(.*?)".*?guestport="5555"/>', line)
                     if res:
@@ -79,11 +79,12 @@ class Bluestacks5Instance(EmulatorInstance):
             reg = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BlueStacks_nxt")
         except FileNotFoundError:
             reg = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\BlueStacks_nxt_cn")
-        directory = winreg.QueryValueEx(reg, 'UserDefinedDir')[0]
+        with reg:
+            directory = winreg.QueryValueEx(reg, 'UserDefinedDir')[0]
 
         with open(os.path.join(directory, 'bluestacks.conf'), encoding='utf-8') as f:
             content = f.read()
-        emulators = re.findall(r'bst.instance.(\w+).status.adb_port="(\d+)"', content)
+        emulators = re.findall(r'bst\.instance\.(\w+)\.status\.adb_port="(\d+)"', content)
         serial = []
         for emulator in emulators:
             serial.append([emulator[0], f'127.0.0.1:{emulator[1]}'])

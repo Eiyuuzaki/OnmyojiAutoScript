@@ -6,6 +6,28 @@ import time
 import module.device.method.scrcpy.const as const
 
 
+def _recv_exact(s: socket.socket, size: int) -> bytes:
+    data = bytearray()
+    deadline = time.monotonic() + 10
+    old_timeout = s.gettimeout()
+    try:
+        while len(data) < size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('Timed out reading scrcpy control response')
+            s.settimeout(remaining)
+            chunk = s.recv(size - len(data))
+            if not chunk:
+                raise ConnectionError('Unexpected EOF from scrcpy control socket')
+            data.extend(chunk)
+        return bytes(data)
+    finally:
+        try:
+            s.settimeout(old_timeout)
+        except OSError:
+            pass
+
+
 def inject(control_type: int):
     """
     Inject control code, with this inject, we will be able to do unit test
@@ -20,7 +42,7 @@ def inject(control_type: int):
             package = struct.pack(">B", control_type) + f(self, *args, **kwargs)
             if self.control_socket is not None:
                 with self.control_socket_lock:
-                    self.control_socket.send(package)
+                    self.control_socket.sendall(package)
             return package
 
         return inner
@@ -155,26 +177,38 @@ class ControlSender:
         Get clipboard
         """
         # Since this function need socket response, we can't auto inject it any more
-        s: socket.socket = self.control_socket
-
         with self.control_socket_lock:
-            # Flush socket
-            s.setblocking(False)
-            while True:
-                try:
-                    s.recv(1024)
-                except BlockingIOError:
-                    break
-            s.setblocking(True)
+            s: socket.socket = self.control_socket
+            if s is None:
+                raise ConnectionError('Scrcpy control socket is not connected')
 
-            # Read package
+            # Flush socket, with a bounded number of reads.
+            try:
+                s.setblocking(False)
+                for _ in range(100):
+                    try:
+                        chunk = s.recv(1024)
+                    except BlockingIOError:
+                        break
+                    if not chunk:
+                        raise ConnectionError('Scrcpy control socket is closed')
+                else:
+                    raise ConnectionError('Scrcpy control socket flush limit exceeded')
+            finally:
+                s.setblocking(True)
+
+            # Read package.
+            s.settimeout(10)
             package = struct.pack(">B", const.TYPE_GET_CLIPBOARD)
-            s.send(package)
-            (code,) = struct.unpack(">B", s.recv(1))
-            assert code == 0
-            (length,) = struct.unpack(">i", s.recv(4))
+            s.sendall(package)
+            (code,) = struct.unpack(">B", _recv_exact(s, 1))
+            if code != 0:
+                raise ConnectionError(f'Unexpected scrcpy clipboard response: {code}')
+            (length,) = struct.unpack(">i", _recv_exact(s, 4))
+            if not 0 <= length <= 4 * 1024 * 1024:
+                raise ConnectionError(f'Invalid scrcpy clipboard length: {length}')
 
-            return s.recv(length).decode("utf-8")
+            return _recv_exact(s, length).decode("utf-8")
 
     @inject(const.TYPE_SET_CLIPBOARD)
     def set_clipboard(self, text: str, paste: bool = False) -> bytes:
@@ -227,6 +261,14 @@ class ControlSender:
         :return:
         """
 
+        if isinstance(move_step_length, bool) or not isinstance(move_step_length, (int, float)) \
+                or move_step_length <= 0:
+            raise ValueError('move_step_length must be positive')
+        if isinstance(move_steps_delay, bool) or not isinstance(move_steps_delay, (int, float)) \
+                or move_steps_delay < 0 or move_steps_delay != move_steps_delay \
+                or move_steps_delay in (float('inf'), float('-inf')):
+            raise ValueError('move_steps_delay must be finite and >= 0')
+
         self.touch(start_x, start_y, const.ACTION_DOWN)
         next_x = start_x
         next_y = start_y
@@ -239,28 +281,39 @@ class ControlSender:
 
         decrease_x = True if start_x > end_x else False
         decrease_y = True if start_y > end_y else False
-        while True:
-            if decrease_x:
-                next_x -= move_step_length
-                if next_x < end_x:
-                    next_x = end_x
+        released = False
+        try:
+            for _ in range(10000):
+                if decrease_x:
+                    next_x -= move_step_length
+                    if next_x < end_x:
+                        next_x = end_x
+                else:
+                    next_x += move_step_length
+                    if next_x > end_x:
+                        next_x = end_x
+
+                if decrease_y:
+                    next_y -= move_step_length
+                    if next_y < end_y:
+                        next_y = end_y
+                else:
+                    next_y += move_step_length
+                    if next_y > end_y:
+                        next_y = end_y
+
+                self.touch(next_x, next_y, const.ACTION_MOVE)
+
+                if next_x == end_x and next_y == end_y:
+                    self.touch(next_x, next_y, const.ACTION_UP)
+                    released = True
+                    break
+                time.sleep(move_steps_delay)
             else:
-                next_x += move_step_length
-                if next_x > end_x:
-                    next_x = end_x
-
-            if decrease_y:
-                next_y -= move_step_length
-                if next_y < end_y:
-                    next_y = end_y
-            else:
-                next_y += move_step_length
-                if next_y > end_y:
-                    next_y = end_y
-
-            self.touch(next_x, next_y, const.ACTION_MOVE)
-
-            if next_x == end_x and next_y == end_y:
-                self.touch(next_x, next_y, const.ACTION_UP)
-                break
-            time.sleep(move_steps_delay)
+                raise TimeoutError('Scrcpy swipe exceeded 10000 steps')
+        finally:
+            if not released:
+                try:
+                    self.touch(next_x, next_y, const.ACTION_UP)
+                except Exception:
+                    pass

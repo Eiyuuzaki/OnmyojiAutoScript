@@ -1,5 +1,7 @@
+import math
 import re
 from functools import wraps
+from numbers import Real
 
 import cv2
 import numpy as np
@@ -16,6 +18,14 @@ from module.exception import RequestHumanTakeover, ScriptError, EmulatorNotRunni
 from module.logger import logger
 
 
+_FOCUSED_RE = re.compile(
+    r'mCurrentFocus=Window{.*\s+(?P<package>[^\s]+)/(?P<activity>[^\s]+)\}'
+)
+_ACTIVITY_RE = re.compile(
+    r'ACTIVITY (?P<package>[^\s]+)/(?P<activity>[^/\s]+) \w+ pid=(?P<pid>\d+)'
+)
+
+
 def retry(func):
     @wraps(func)
     def retry_wrapper(self, *args, **kwargs):
@@ -24,6 +34,7 @@ def retry(func):
             self (Adb):
         """
         init = None
+        last_exc = None
         for _ in range(RETRY_TRIES):
             try:
                 if callable(init):
@@ -32,23 +43,34 @@ def retry(func):
                 return func(self, *args, **kwargs)
             # Can't handle
             except RequestHumanTakeover:
-                break
+                raise
+            except (TypeError, AttributeError, NameError):
+                raise
             # Emulator not running, try to restart it
-            except EmulatorNotRunningError:
+            except EmulatorNotRunningError as e:
+                last_exc = e
                 logger.error('Emulator not running, attempting to restart')
-                if hasattr(self, 'emulator_start'):
-                    self.emulator_start()
+                try:
+                    if hasattr(self, 'emulator_start'):
+                        self.emulator_start()
+                except (RequestHumanTakeover, TypeError, AttributeError, NameError):
+                    raise
+                except Exception as start_exc:
+                    last_exc = start_exc
+                    logger.exception('Failed to start emulator')
 
                 def init():
                     self.adb_reconnect()
             # When adb server was killed
             except ConnectionResetError as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     self.adb_reconnect()
             # AdbError
             except AdbError as e:
+                last_exc = e
                 if handle_adb_error(e):
                     def init():
                         self.adb_reconnect()
@@ -56,25 +78,28 @@ def retry(func):
                     break
             # Package not installed
             except PackageNotInstalled as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     self.detect_package()
             # ImageTruncated
             except ImageTruncated as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     pass
             # Unknown
             except Exception as e:
+                last_exc = e
                 logger.exception(e)
 
                 def init():
                     pass
 
         logger.critical(f'Retry {func.__name__}() failed')
-        raise RequestHumanTakeover
+        raise RequestHumanTakeover(f'Retry {func.__name__}() failed') from last_exc
 
     return retry_wrapper
 
@@ -88,24 +113,29 @@ def load_screencap(data):
         np.ndarray:
     """
     # Load data
-    header = np.frombuffer(data[0:12], dtype=np.uint32)
-    channel = 4  # screencap sends an RGBA image
-    width, height, _ = header  # Usually to be 1280, 720, 1
-
-    image = np.frombuffer(data, dtype=np.uint8)
-    if image is None:
-        raise ImageTruncated('Empty image after reading from buffer')
+    if len(data) < 12:
+        raise ImageTruncated('Incomplete screencap header')
 
     try:
-        image = image[-int(width * height * channel):].reshape(height, width, channel)
-    except ValueError as e:
-        # ValueError: cannot reshape array of size 0 into shape (720,1280,4)
-        raise ImageTruncated(str(e))
+        width, height, _ = map(int, np.frombuffer(data[0:12], dtype=np.uint32))
+    except (TypeError, ValueError) as e:
+        raise ImageTruncated('Invalid screencap header') from e
+
+    if not (0 < width <= 16384 and 0 < height <= 16384):
+        raise ImageTruncated(f'Invalid screencap dimensions: {width}x{height}')
+
+    channel = 4  # screencap sends an RGBA image
+    expected = width * height * channel
+    if len(data) - 12 < expected:
+        raise ImageTruncated('Incomplete screencap pixel data')
+
+    try:
+        image = np.frombuffer(data, dtype=np.uint8)
+        image = image[-expected:].reshape(height, width, channel)
+    except (TypeError, ValueError) as e:
+        raise ImageTruncated(str(e)) from e
 
     image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
-    if image is None:
-        raise ImageTruncated('Empty image after cv2.cvtColor')
-
     return image
 
 
@@ -129,18 +159,15 @@ class Adb(Connection):
         # which would cause image decode problem. So i check and remove the header there.
         screenshot = remove_prefix(screenshot, b'long long=8 fun*=10\n')
 
-        image = np.frombuffer(screenshot, np.uint8)
-        if image is None:
-            raise ImageTruncated('Empty image after reading from buffer')
+        if len(screenshot) == 0:
+            raise ImageTruncated('Empty screenshot buffer')
 
+        image = np.frombuffer(screenshot, np.uint8)
         image = cv2.imdecode(image, cv2.IMREAD_COLOR)
         if image is None:
             raise ImageTruncated('Empty image after cv2.imdecode')
 
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        if image is None:
-            raise ImageTruncated('Empty image after cv2.cvtColor')
-
         return image
 
     def __process_screenshot(self, screenshot):
@@ -206,9 +233,25 @@ class Adb(Connection):
         :param duration: 单位是s
         :return:
         """
-        if not 0 < duration < 3:
-            duration = duration / 1000
-        self.adb_shell(['input', 'swipe', x, y, x, y, int(duration*1000)])
+        if isinstance(duration, bool) or not isinstance(duration, Real):
+            raise ValueError('duration must be a finite positive number of seconds')
+
+        try:
+            finite = math.isfinite(duration)
+        except OverflowError:
+            finite = isinstance(duration, int)
+
+        if not finite or duration <= 0:
+            raise ValueError('duration must be a finite positive number of seconds')
+
+        if duration > 60:
+            logger.warning('long_click_adb duration exceeds 60 seconds; clamping to 60')
+            duration = 60
+
+        self.adb_shell(
+            ['input', 'swipe', x, y, x, y, int(duration * 1000)],
+            timeout=max(10, duration + 5)
+        )
 
     @retry
     def app_current_adb(self):
@@ -232,19 +275,13 @@ class Adb(Connection):
         # Regexp
         #   r'mFocusedApp=.*ActivityRecord{\w+ \w+ (?P<package>.*)/(?P<activity>.*) .*'
         #   r'mCurrentFocus=Window{\w+ \w+ (?P<package>.*)/(?P<activity>.*)\}')
-        _focusedRE = re.compile(
-            r'mCurrentFocus=Window{.*\s+(?P<package>[^\s]+)/(?P<activity>[^\s]+)\}'
-        )
-        m = _focusedRE.search(self.adb_shell(['dumpsys', 'window', 'windows']))
+        m = _FOCUSED_RE.search(self.adb_shell(['dumpsys', 'window', 'windows']))
         if m:
             return m.group('package')
 
         # try: adb shell dumpsys activity top
-        _activityRE = re.compile(
-            r'ACTIVITY (?P<package>[^\s]+)/(?P<activity>[^/\s]+) \w+ pid=(?P<pid>\d+)'
-        )
         output = self.adb_shell(['dumpsys', 'activity', 'top'])
-        ms = _activityRE.finditer(output)
+        ms = _ACTIVITY_RE.finditer(output)
         ret = None
         for m in ms:
             ret = m.group('package')
@@ -289,23 +326,32 @@ class Adb(Connection):
                         r'.*\s+Category: "android.intent.category.LAUNCHER"',
                         result)
         if res:
-            activity_name = res.group(1)
-            self.adb_shell(['am', 'start', '-a', 'android.intent.action.MAIN', '-c',
-                            'android.intent.category.LAUNCHER', '-n', activity_name])
+            command = [
+                'am', 'start', '-a', 'android.intent.action.MAIN', '-c',
+                'android.intent.category.LAUNCHER', '-n', res.group(1)
+            ]
         elif 'com.netease.ntunisdk.base.deeplink.UniDeepLinkActivity' in result:
-            activity_name = 'com.netease.ntunisdk.base.deeplink.UniDeepLinkActivity'
-            result = self.adb_shell([
+            command = [
                 'am', 'start', '-n',
                 f'{package_name}/com.netease.ntunisdk.base.deeplink.UniDeepLinkActivity'
-            ])
+            ]
         else:
             if allow_failure:
                 return False
-            else:
-                logger.error(result)
-                raise PackageNotInstalled(package_name)
-        self.adb_shell(['am', 'start', '-a', 'android.intent.action.MAIN', '-c',
-                        'android.intent.category.LAUNCHER', '-n', activity_name])
+            logger.error(result)
+            raise PackageNotInstalled(package_name)
+
+        result = self.adb_shell(command)
+        if re.search(
+            r'(?im)^\s*(?:error\b|(?:[\w.$]*exception|security\s+exception)\b'
+            r'|.*:\s*(?:inaccessible|not found)\b)',
+            result
+        ):
+            if allow_failure:
+                return False
+            logger.error(result)
+            raise PackageNotInstalled(package_name)
+        return True
 
     @retry
     def app_stop_adb(self, package_name=None):
@@ -314,7 +360,6 @@ class Adb(Connection):
             package_name = self.package
         self.adb_shell(['am', 'force-stop', package_name])
 
-    @retry
     def dump_hierarchy_adb(self, temp: str = '/data/local/tmp/hierarchy.xml') -> etree._Element:
         """
         Args:
@@ -323,6 +368,18 @@ class Adb(Connection):
         Returns:
             etree._Element:
         """
+        if (
+            not isinstance(temp, str)
+            or not temp.startswith('/data/local/tmp/')
+            or not temp.endswith('.xml')
+            or '..' in temp
+            or '\x00' in temp
+        ):
+            raise ValueError('temp must be an XML path under /data/local/tmp/ without ".."')
+        return self._dump_hierarchy_adb(temp)
+
+    @retry
+    def _dump_hierarchy_adb(self, temp: str) -> etree._Element:
         # Remove existing file
         # self.adb_shell(['rm', '/data/local/tmp/hierarchy.xml'])
 
@@ -339,16 +396,43 @@ class Adb(Connection):
                 self.app_stop_adb('com.github.uiautomator.test')
                 continue
 
-        # Read from device
-        content = b''
-        for chunk in self.adb.sync.iter_content(temp):
-            if chunk:
-                content += chunk
-            else:
-                break
+        # Read from device with a hard size bound. Prefer a device-side
+        # `head -c` cap so an oversized file is never fully transferred;
+        # fall back to a capped sync read when head is unavailable.
+        max_bytes = 16 * 1024 * 1024
+        content = bytearray()
+        chunk = self.adb_shell(
+            ['head', '-c', str(max_bytes + 1), temp],
+            stream=True,
+            timeout=10
+        )
+        if b'not found' in chunk or b'inaccessible' in chunk:
+            deadline = time.monotonic() + 30
+            for part in self.adb.sync.iter_content(temp):
+                if not part:
+                    break
+                content.extend(part)
+                if len(content) > max_bytes:
+                    raise OSError('Hierarchy XML exceeds 16 MiB')
+                if time.monotonic() > deadline:
+                    raise OSError('Hierarchy XML read timeout')
+        else:
+            if len(chunk) > max_bytes:
+                raise OSError('Hierarchy XML exceeds 16 MiB')
+            content.extend(chunk)
 
-        # Parse with lxml
-        hierarchy = etree.fromstring(content)
+        # Parse with lxml, entities/DTD/network disabled
+        parser = etree.XMLParser(
+            resolve_entities=False,
+            load_dtd=False,
+            no_network=True,
+            dtd_validation=False,
+            huge_tree=False
+        )
+        try:
+            hierarchy = etree.fromstring(bytes(content), parser=parser)
+        except etree.XMLSyntaxError as e:
+            raise OSError('Invalid hierarchy XML') from e
         return hierarchy
 
     def draw_adb(self, points: list, interval=0.01):
@@ -368,18 +452,23 @@ class Adb(Connection):
 
         start_point = smooth_points[0]
 
-        # 按下起始点
-        self.adb_shell(['input', 'motionevent', 'DOWN', str(start_point[0]), str(start_point[1])])
+        final_point = start_point
+        try:
+            # 按下起始点
+            self.adb_shell(['input', 'motionevent', 'DOWN', str(start_point[0]), str(start_point[1])])
 
-        # 移动到后续点
-        for i, point in enumerate(smooth_points[1:], start=1):
-            # 给点间隔
-            time.sleep(interval)
-            self.adb_shell(['input', 'motionevent', 'MOVE', str(point[0]), str(point[1])])
-
-        # 抬起手指
-        final_point = smooth_points[-1]
-        self.adb_shell(['input', 'motionevent', 'UP', str(final_point[0]), str(final_point[1])])
+            # 移动到后续点
+            for point in smooth_points[1:]:
+                # 给点间隔
+                time.sleep(interval)
+                final_point = point
+                self.adb_shell(['input', 'motionevent', 'MOVE', str(point[0]), str(point[1])])
+        finally:
+            # 即使命令失败，设备也可能已经按下或移动
+            try:
+                self.adb_shell(['input', 'motionevent', 'UP', str(final_point[0]), str(final_point[1])])
+            except Exception:
+                logger.exception('Failed to send touch UP')
 
 
 if __name__ == "__main__":

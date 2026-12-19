@@ -1,3 +1,4 @@
+import math
 import typing as t
 import numpy as np
 import cv2
@@ -10,7 +11,7 @@ import uiautomator2 as u2
 from adbutils.errors import AdbError
 from lxml import etree
 
-from module.base.utils import point2str, random_rectangle_point, random_line_segments
+from module.base.utils import ensure_time, point2str, random_rectangle_point, random_line_segments
 from module.device.connection import Connection
 from module.device.method.utils import (RETRY_TRIES, retry_sleep, handle_adb_error,
                                         ImageTruncated, PackageNotInstalled, possible_reasons)
@@ -26,17 +27,20 @@ def retry(func):
             self (Uiautomator2):
         """
         init = None
+        last_exc = None
         for _ in range(RETRY_TRIES):
             try:
                 if callable(init):
                     retry_sleep(_)
                     init()
                 return func(self, *args, **kwargs)
-            # Can't handle
             except RequestHumanTakeover:
-                break
+                raise
+            except (TypeError, AttributeError, NameError):
+                raise
             # When adb server was killed
             except ConnectionResetError as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
@@ -44,12 +48,14 @@ def retry(func):
             # In `device.set_new_command_timeout(604800)`
             # json.decoder.JSONDecodeError: Expecting value: line 1 column 2 (char 1)
             except JSONDecodeError as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     self.install_uiautomator2()
             # AdbError
             except AdbError as e:
+                last_exc = e
                 if handle_adb_error(e):
                     def init():
                         self.adb_reconnect()
@@ -57,6 +63,7 @@ def retry(func):
                     break
             # RuntimeError: USB device 127.0.0.1:5555 is offline
             except RuntimeError as e:
+                last_exc = e
                 if handle_adb_error(e):
                     def init():
                         self.adb_reconnect()
@@ -65,6 +72,7 @@ def retry(func):
             # In `assert c.read string(4) == _OKAY`
             # ADB on emulator not enabled
             except AssertionError as e:
+                last_exc = e
                 logger.exception(e)
                 possible_reasons(
                     'If you are using BlueStacks or LD player or WSA, '
@@ -73,25 +81,28 @@ def retry(func):
                 break
             # Package not installed
             except PackageNotInstalled as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     self.detect_package()
             # ImageTruncated
             except ImageTruncated as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     pass
             # Unknown
             except Exception as e:
+                last_exc = e
                 logger.exception(e)
 
                 def init():
                     pass
 
         logger.critical(f'Retry {func.__name__}() failed')
-        raise RequestHumanTakeover
+        raise RequestHumanTakeover(f'Retry {func.__name__}() failed') from last_exc
 
     return retry_wrapper
 
@@ -116,19 +127,20 @@ class Uiautomator2(Connection):
     @retry
     def screenshot_uiautomator2(self):
         image = self.u2.screenshot(format='raw')
+        if image is None or len(image) == 0:
+            raise ImageTruncated('Empty screenshot buffer')
+
         image = np.frombuffer(image, np.uint8)
-        if image is None:
+        if image.size == 0:
             raise ImageTruncated('Empty image after reading from buffer')
 
         image = cv2.imdecode(image, cv2.IMREAD_COLOR)
         if image is None:
             raise ImageTruncated('Empty image after cv2.imdecode')
+        if image.size == 0:
+            raise ImageTruncated('Empty decoded image')
 
-        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        if image is None:
-            raise ImageTruncated('Empty image after cv2.cvtColor')
-
-        return image
+        return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
     @retry
     def click_uiautomator2(self, x, y):
@@ -136,6 +148,16 @@ class Uiautomator2(Connection):
 
     @retry
     def long_click_uiautomator2(self, x, y, duration=(1, 1.2)):
+        if isinstance(duration, (tuple, list)):
+            duration = ensure_time(duration)
+        if isinstance(duration, (bool, str, bytes)):
+            raise ValueError('duration must be a finite positive number')
+        try:
+            duration = float(duration)
+        except (TypeError, ValueError, OverflowError) as e:
+            raise ValueError('duration must be a finite positive number') from e
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError('duration must be a finite positive number')
         self.u2.long_click(x, y, duration=duration)
 
     @retry
@@ -169,18 +191,29 @@ class Uiautomator2(Connection):
             al.device.touch.up(821, 326)
         """
         length = len(path)
-        for index, data in enumerate(path):
-            x, y, second = data
-            if index == 0:
-                self.u2.touch.down(x, y)
-                logger.info(point2str(x, y) + ' down')
-            elif index - length == -1:
-                self.u2.touch.up(x, y)
-                logger.info(point2str(x, y) + ' up')
-            else:
-                self.u2.touch.move(x, y)
-                logger.info(point2str(x, y) + ' move')
-            self.sleep(second)
+        pressed = False
+        x = y = 0
+        try:
+            for index, data in enumerate(path):
+                x, y, second = data
+                if index == 0:
+                    pressed = True
+                    self.u2.touch.down(x, y)
+                    logger.info(point2str(x, y) + ' down')
+                elif index - length == -1:
+                    self.u2.touch.up(x, y)
+                    pressed = False
+                    logger.info(point2str(x, y) + ' up')
+                else:
+                    self.u2.touch.move(x, y)
+                    logger.info(point2str(x, y) + ' move')
+                self.sleep(second)
+        finally:
+            if pressed:
+                try:
+                    self.u2.touch.up(x, y)
+                except Exception as e:
+                    logger.warning(f'Failed to release uiautomator2 touch: {e!r}')
 
     def drag_uiautomator2(self, p1, p2, segments=1, shake=(0, 15), point_random=(-10, -10, 10, 10),
                           shake_random=(-5, -5, 5, 5), swipe_duration=0.25, shake_duration=0.1):
@@ -228,9 +261,11 @@ class Uiautomator2(Connection):
         try:
             self.u2.app_start(package_name)
         except u2.exceptions.BaseError as e:
-            # BaseError: package "com.bilibili.azurlane" not found
-            logger.error(e)
-            raise PackageNotInstalled(package_name)
+            app_not_found_error = getattr(u2.exceptions, 'AppNotFoundError', ())
+            if isinstance(e, app_not_found_error) or 'not found' in str(e).lower():
+                logger.error(e)
+                raise PackageNotInstalled(package_name) from e
+            raise
 
     @retry
     def app_stop_uiautomator2(self, package_name=None):
@@ -241,7 +276,19 @@ class Uiautomator2(Connection):
     @retry
     def dump_hierarchy_uiautomator2(self) -> etree._Element:
         content = self.u2.dump_hierarchy(compressed=True)
-        hierarchy = etree.fromstring(content.encode('utf-8'))
+        parser = etree.XMLParser(
+            resolve_entities=False,
+            load_dtd=False,
+            no_network=True,
+            dtd_validation=False,
+            attribute_defaults=False,
+            recover=False,
+            huge_tree=False,
+        )
+        try:
+            hierarchy = etree.fromstring(content.encode('utf-8'), parser=parser)
+        except etree.XMLSyntaxError as e:
+            raise OSError('Invalid uiautomator2 hierarchy XML') from e
         return hierarchy
 
     @retry
@@ -252,8 +299,20 @@ class Uiautomator2(Connection):
         Returns:
             (width, height)
         """
-        info = self.u2.http.get('/info').json()
-        w, h = info['display']['width'], info['display']['height']
+        response = self.u2.http.get('/info', timeout=10)
+        response.raise_for_status()
+        try:
+            info = response.json()
+        except ValueError as e:
+            raise OSError('Invalid JSON in uiautomator2 /info response') from e
+
+        if not isinstance(info, dict) or not isinstance(info.get('display'), dict):
+            raise OSError('Invalid display info in uiautomator2 /info response')
+
+        display = info['display']
+        w, h = display.get('width'), display.get('height')
+        if type(w) is not int or type(h) is not int or w <= 0 or h <= 0:
+            raise OSError('Display width and height must be positive integers')
         if cal_rotation:
             rotation = self.get_orientation()
             if (w > h) != (rotation % 2 == 1):
