@@ -1,27 +1,13 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-from cached_property import cached_property
-
-
-
-from tasks.GameUi.game_ui import GameUi
-from tasks.GameUi.page import page_main, page_soul_zones, page_shikigami_records
-from module.logger import logger
-from module.exception import TaskEnd
-
-
-from time import sleep
-from datetime import time, datetime, timedelta
-
-from tasks.Sougenbi.assets import SougenbiAssets
-from tasks.Sougenbi.config import SougenbiConfig, SougenbiClass
+from module.base.timer import Timer
+from module.exception import GameStuckError, TaskEnd
 
 from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
 from tasks.GameUi.game_ui import GameUi
-from tasks.GameUi.page import page_main, page_six_gates
+from tasks.GameUi.page import page_shikigami_records, page_six_gates
 from tasks.SixRealms.moon_sea.moon_sea import MoonSea
-from module.logger import logger
 
 
 class ScriptTask(GameUi, SwitchSoul, MoonSea):
@@ -42,7 +28,10 @@ class ScriptTask(GameUi, SwitchSoul, MoonSea):
         self.run_moon_sea()
 
         # 退出六道
+        exit_timeout = Timer(60).start()
         while 1:
+            if exit_timeout.reached():
+                raise GameStuckError('SixRealms: timed out exiting')
             self.screenshot()
             if self.appear(self.I_CHECK_EXPLORATION) or self.appear(self.I_CHECK_MAIN):
                 break

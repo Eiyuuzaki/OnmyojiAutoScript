@@ -1,3 +1,5 @@
+from module.base.timer import Timer
+from module.exception import GameStuckError
 from module.logger import logger
 from tasks.SixRealms.moon_sea.skills import MoonSeaSkills
 
@@ -11,16 +13,14 @@ class MoonSeaL105(MoonSeaSkills):
         """
         logger.hr('Start Island battle')
         logger.info('Island 105')
-        while 1:
-            self.screenshot()
-            if self.appear(self.I_NPC_FIRE):
-                break
-            if self.click(self.C_NPC_FIRE_LEFT):
-                continue
+        self.locate_npc(self.C_NPC_FIRE_LEFT)
         self.battle_lock_team()
         self.island_battle()
         logger.info('Island battle finished')
+        reward_timeout = Timer(60).start()
         while 1:
+            if reward_timeout.reached():
+                raise GameStuckError('Island 105 reward exit timed out')
             self.screenshot()
             if self.in_main():
                 break

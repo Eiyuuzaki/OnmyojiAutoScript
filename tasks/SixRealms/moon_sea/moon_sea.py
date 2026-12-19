@@ -1,5 +1,7 @@
 import time
 
+from module.base.timer import Timer
+from module.exception import GameStuckError
 from module.logger import logger
 
 from cached_property import cached_property
@@ -19,11 +21,11 @@ class MoonSea(MoonSeaMap, MoonSeaL101, MoonSeaL102, MoonSeaL103, MoonSeaL104, Mo
     @cached_property
     def island_func(self) -> dict:
         return {
-            MoonSeaType.island101: self.run_l101(),
-            MoonSeaType.island102: self.run_l102(),
-            MoonSeaType.island103: self.run_103(),
-            MoonSeaType.island104: self.run_l104(),
-            MoonSeaType.island105: self.run_l105(),
+            MoonSeaType.island101: self.run_l101,
+            MoonSeaType.island102: self.run_l102,
+            MoonSeaType.island103: self.run_103,
+            MoonSeaType.island104: self.run_l104,
+            MoonSeaType.island105: self.run_l105,
         }
 
     @property
@@ -58,7 +60,11 @@ class MoonSea(MoonSeaMap, MoonSeaL101, MoonSeaL102, MoonSeaL103, MoonSeaL104, Mo
         self._start()
         # 选完技能还有「获得新技能」转场，先等地图稳定，免得把转场帧的坐标当成岛屿位置。
         self.wait_animate_stable(self.C_MAIN_ANIMATE_KEEP, timeout=3)
+        # 一整局包含多次岛屿战斗与 boss 战，给足总时长，只拦截真正卡死的情况
+        run_timeout = Timer(3600).start()
         while 1:
+            if run_timeout.reached():
+                raise GameStuckError('Moon Sea run timeout')
             self.screenshot()
             if not self.in_main():
                 continue
@@ -87,18 +93,17 @@ class MoonSea(MoonSeaMap, MoonSeaL101, MoonSeaL102, MoonSeaL103, MoonSeaL104, Mo
 
             self.enter_island(isl_type=isl_type, isl_roi=isl_roi)
             isl_type = self.island_name()
-            match isl_type:
-                case MoonSeaType.island101: self.run_l101()
-                case MoonSeaType.island102: self.run_l102()
-                case MoonSeaType.island103: self.run_103()
-                case MoonSeaType.island104: self.run_l104()
-                case MoonSeaType.island105: self.run_l105()
+            if isl_type in self.island_func:
+                self.island_func[isl_type]()
             self.wait_animate_stable(self.C_MAIN_ANIMATE_KEEP, timeout=3)
             continue
 
     def _continue(self):
         logger.warning('Moon Sea Continue')
+        continue_timeout = Timer(60).start()
         while 1:
+            if continue_timeout.reached():
+                raise GameStuckError('Moon Sea continue timeout')
             self.screenshot()
             if self.in_main():
                 break
@@ -110,7 +115,10 @@ class MoonSea(MoonSeaMap, MoonSeaL101, MoonSeaL102, MoonSeaL103, MoonSeaL104, Mo
 
     def _start(self):
         logger.hr('Moon Sea', 1)
+        entry_timeout = Timer(60).start()
         while 1:
+            if entry_timeout.reached():
+                raise GameStuckError('Moon Sea entry timeout')
             self.screenshot()
             if self.appear(self.I_MSTART):
                 break
@@ -121,7 +129,10 @@ class MoonSea(MoonSeaMap, MoonSeaL101, MoonSeaL102, MoonSeaL103, MoonSeaL104, Mo
                 self._continue()
                 return
         logger.info("Ensure select ShouZu")
+        shouzu_timeout = Timer(60).start()
         while 1:
+            if shouzu_timeout.reached():
+                raise GameStuckError('Moon Sea ShouZu selection timeout')
             self.screenshot()
             if self.appear(self.I_MSHOUZU):
                 break
@@ -130,7 +141,10 @@ class MoonSea(MoonSeaMap, MoonSeaL101, MoonSeaL102, MoonSeaL103, MoonSeaL104, Mo
             if self.appear_then_click(self.I_MSHOUZU_SELECT, interval=1):
                 continue
         logger.info("Ensure selected ShouZu")
+        prepare_timeout = Timer(60).start()
         while 1:
+            if prepare_timeout.reached():
+                raise GameStuckError('Moon Sea battle preparation timeout')
             self.screenshot()
             if self.appear(self.I_PREPARE_BATTLE):
                 break
@@ -155,7 +169,10 @@ class MoonSea(MoonSeaMap, MoonSeaL101, MoonSeaL102, MoonSeaL103, MoonSeaL104, Mo
             self.select_shikigami_and_confirm()
 
         logger.info("Start Roguelike")
+        first_skill_timeout = Timer(60).start()
         while 1:
+            if first_skill_timeout.reached():
+                raise GameStuckError('Moon Sea first skill transition timeout')
             self.screenshot()
             if self.appear(self.I_M_STORE):
                 break
@@ -165,7 +182,10 @@ class MoonSea(MoonSeaMap, MoonSeaL101, MoonSeaL102, MoonSeaL103, MoonSeaL104, Mo
         logger.info("Select first skill")
 
     def island_name(self) -> MoonSeaType:
+        name_timeout = Timer(60).start()
         while 1:
+            if name_timeout.reached():
+                raise GameStuckError('Moon Sea island name timeout')
             self.screenshot()
             text = self.O_ISLAND_NAME.ocr(self.device.image)
             if '星' in text:
@@ -180,7 +200,10 @@ class MoonSea(MoonSeaMap, MoonSeaL101, MoonSeaL102, MoonSeaL103, MoonSeaL104, Mo
                 return MoonSeaType.island101
 
     def boss_team_lock(self):
+        lock_timeout = Timer(60).start()
         while 1:
+            if lock_timeout.reached():
+                raise GameStuckError('Moon Sea boss team lock timeout')
             self.screenshot()
             if self.appear(self.I_BOSS_TEAM_LOCK):
                 break
@@ -193,7 +216,10 @@ class MoonSea(MoonSeaMap, MoonSeaL101, MoonSeaL102, MoonSeaL103, MoonSeaL104, Mo
         self.ui_click_until_disappear(self.I_BOSS_FIRE, interval=1)
         self.device.stuck_record_clear()
         self.device.stuck_record_add('BATTLE_STATUS_S')
+        battle_timeout = Timer(300).start()
         while 1:
+            if battle_timeout.reached():
+                raise GameStuckError('Moon Sea boss battle timeout')
             self.screenshot()
             if self.appear(self.I_BOSS_SHARE):
                 break
@@ -231,7 +257,10 @@ class MoonSea(MoonSeaMap, MoonSeaL101, MoonSeaL102, MoonSeaL103, MoonSeaL104, Mo
 
     def select_shikigami_and_confirm(self):
         """Select shikigami and confirm to start battle."""
+        selection_timeout = Timer(60).start()
         while True:
+            if selection_timeout.reached():
+                raise GameStuckError('Moon Sea shikigami confirmation timeout')
             self.screenshot()
             if not self.appear(self.I_SELECT_SHIKIGAMI_AND_CONFIRM):
                 break
