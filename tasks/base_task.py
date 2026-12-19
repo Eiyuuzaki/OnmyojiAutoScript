@@ -21,7 +21,7 @@ from module.atom.swipe import RuleSwipe
 from module.base.timer import Timer
 from module.config.config import Config
 from module.device.device import Device
-from module.exception import ScriptError
+from module.exception import GameStuckError, ScriptError
 from module.logger import logger
 from module.ocr.base_ocr import OcrMode
 
@@ -127,11 +127,14 @@ class BaseTask(GlobalGameAssets, CostumeBase):
                 raise ScriptError(f'Unknown friend invitation type: {invite_type}')
         if not click_button:
             raise ScriptError(f'Unknown click button type: {invite_type}')
+        invite_timer = Timer(60).start()
         while 1:
             self.device.screenshot()
             if not self.appear(target=click_button):
                 logger.info('Deal with invitation done')
                 break
+            if invite_timer.reached():
+                raise GameStuckError('Deal with invitation timeout')
             if self.appear_then_click(click_button, interval=0.8):
                 continue
         # 有的时候长战斗 点击后会取消战斗状态
@@ -179,6 +182,21 @@ class BaseTask(GlobalGameAssets, CostumeBase):
         """
         return hasattr(self.device, 'image') and self.device.image is not None
 
+    def _interval_ready(self, name: str, interval: float = None) -> bool:
+        """
+        间隔门控：interval 为空时直接放行；否则确保同名计时器存在且 limit 一致，
+        计时器未到达时返回 False。新建计时器保持未启动状态（首次 reached() 为 True，
+        与原有各处重复实现的行为一致）。
+        """
+        if not interval:
+            return True
+        if name in self.interval_timer:
+            if self.interval_timer[name].limit != interval:
+                self.interval_timer[name] = Timer(interval)
+        else:
+            self.interval_timer[name] = Timer(interval)
+        return self.interval_timer[name].reached()
+
     def appear(self,
                target: RuleImage | RuleGif | RuleOcr,
                interval: float = None,
@@ -190,14 +208,8 @@ class BaseTask(GlobalGameAssets, CostumeBase):
         :param threshold:
         :return: interval时间到达且匹配成功则返回True, 否则False
         """
-        if interval:
-            if target.name in self.interval_timer:
-                if self.interval_timer[target.name].limit != interval:
-                    self.interval_timer[target.name] = Timer(interval)
-            else:
-                self.interval_timer[target.name] = Timer(interval)
-            if not self.interval_timer[target.name].reached():
-                return False
+        if not self._interval_ready(target.name, interval):
+            return False
         if isinstance(target, RuleOcr):
             appear = self.ocr_appear(target, interval)
         else:
@@ -255,14 +267,8 @@ class BaseTask(GlobalGameAssets, CostumeBase):
         :param scale_range: 缩放范围 (start, end, step)，例如 (0.8, 1.2, 0.1)
         :return: interval时间到达且匹配成功则返回True, 否则False
         """
-        if interval:
-            if target.name in self.interval_timer:
-                if self.interval_timer[target.name].limit != interval:
-                    self.interval_timer[target.name] = Timer(interval)
-            else:
-                self.interval_timer[target.name] = Timer(interval)
-            if not self.interval_timer[target.name].reached():
-                return False
+        if not self._interval_ready(target.name, interval):
+            return False
 
         appear = target.match_multi_scale(self.device.image, threshold=threshold, scales=scales, scale_range=scale_range)
 
@@ -318,10 +324,8 @@ class BaseTask(GlobalGameAssets, CostumeBase):
         :param skip_first_screenshot:
         :return:
         """
-        wait_timer = None
-        if wait_time:
-            wait_timer = Timer(wait_time)
-            wait_timer.start()
+        # 未指定 wait_time 时给一个总超时兜底，避免目标永不出现时永久挂死
+        wait_timer = Timer(60 if wait_time is None else wait_time).start()
         while 1:
             if skip_first_screenshot:
                 skip_first_screenshot = False
@@ -357,11 +361,14 @@ class BaseTask(GlobalGameAssets, CostumeBase):
             self.device.click(click_x, click_y, control_name=target.name)
         return True
 
-    def wait_until_disappear(self, target: RuleImage) -> None:
+    def wait_until_disappear(self, target: RuleImage, wait_time: float = 60) -> None:
+        wait_timer = Timer(wait_time).start()
         while 1:
             self.screenshot()
             if not self.appear(target):
                 break
+            if wait_timer.reached():
+                raise GameStuckError(f'Wait until disappear {target.name} timeout')
 
     def wait_until_pos_stable(self, target: RuleImage, stable_time: float = 0.3, timeout: float = 2,
                               threshold: float = None, skip_first_screenshot: bool = True) -> bool:
@@ -379,45 +386,53 @@ class BaseTask(GlobalGameAssets, CostumeBase):
         stable_timer = Timer(stable_time).start()
         pre_roi_front, cur_roi_front = None, None
         origin_roi_back = target.roi_back
-        while not timeout_timer.reached():
-            self.maybe_screenshot(skip_first_screenshot)
-            skip_first_screenshot = False
-            # 当前页面能够匹配到target
-            if target.match(self.device.image, threshold=threshold):
-                cur_roi_front = target.roi_front
-                logger.info(f'Current:{cur_roi_front}, pre:{pre_roi_front}')
-                target.roi_back = pre_roi_front
-                # 上一次匹配到的位置还能匹配到target
-                if pre_roi_front is not None and target.match(self.device.image, threshold=threshold):
-                    # 到达稳定时间
-                    if stable_timer.reached():
-                        logger.info(f'{target.name} position has stabilized')
-                        target.roi_back = origin_roi_back
-                        return True
+        try:
+            while not timeout_timer.reached():
+                self.maybe_screenshot(skip_first_screenshot)
+                skip_first_screenshot = False
+                # 当前页面能够匹配到target
+                if target.match(self.device.image, threshold=threshold):
+                    cur_roi_front = target.roi_front
+                    logger.info(f'Current:{cur_roi_front}, pre:{pre_roi_front}')
+                    target.roi_back = pre_roi_front
+                    # 上一次匹配到的位置还能匹配到target
+                    if pre_roi_front is not None and target.match(self.device.image, threshold=threshold):
+                        # 到达稳定时间
+                        if stable_timer.reached():
+                            logger.info(f'{target.name} position has stabilized')
+                            return True
+                    else:
+                        stable_timer.reset()  # 上一次匹配到的位置这次匹配不到了, 重置定时器
                 else:
-                    stable_timer.reset()  # 上一次匹配到的位置这次匹配不到了, 重置定时器
-            else:
-                stable_timer.reset()  # 当前页面都匹配不到, 重置定时器
-            # 记录这一次的target位置
-            pre_roi_front = cur_roi_front
-            # 还原target的匹配区域
+                    stable_timer.reset()  # 当前页面都匹配不到, 重置定时器
+                # 记录这一次的target位置
+                pre_roi_front = cur_roi_front
+                # 还原target的匹配区域
+                target.roi_back = origin_roi_back
+        finally:
+            # target 是共享规则对象，异常/提前返回时也必须还原 roi_back
             target.roi_back = origin_roi_back
         logger.warning(f'Wait until pos stable({target}) timeout')
         return False
 
     def wait_until_stable(self,
                           target: RuleImage,
-                          timer=Timer(0.3, count=1),
-                          timeout=Timer(5, count=10),
+                          timer=None,
+                          timeout=None,
                           skip_first_screenshot=True):
         """
         等待目标稳定，即连续多次匹配成功
         :param target:
-        :param timer:
-        :param timeout:
+        :param timer: 稳定计时器，None 时新建 Timer(0.3, count=1) 并启动
+        :param timeout: 超时计时器，None 时新建 Timer(5, count=10)
         :param skip_first_screenshot:
         :return:
         """
+        # Timer 是有状态对象，不能用可变默认参数跨调用共享
+        if timer is None:
+            timer = Timer(0.3, count=1).reset()
+        if timeout is None:
+            timeout = Timer(5, count=10)
         target._match_init = False
         timeout.reset()
         while 1:
@@ -451,18 +466,13 @@ class BaseTask(GlobalGameAssets, CostumeBase):
         """
         if not isinstance(rule, RuleAnimate):
             rule = RuleAnimate(rule)
-        timeout_timer = Timer(timeout).start() if timeout is not None else None
+        # 未指定 timeout 时给总超时兜底，避免动画永不稳定时永久挂死
+        timeout_timer = Timer(60 if timeout is None else timeout).start()
         while 1:
             self.screenshot()
 
-            if interval:
-                if rule.name in self.interval_timer:
-                    if self.interval_timer[rule.name].limit != interval:
-                        self.interval_timer[rule.name] = Timer(interval)
-                else:
-                    self.interval_timer[rule.name] = Timer(interval)
-                if not self.interval_timer[rule.name].reached():
-                    return False
+            if not self._interval_ready(rule.name, interval):
+                return False
 
             stable = rule.stable(self.device.image)
             if stable:
@@ -470,8 +480,8 @@ class BaseTask(GlobalGameAssets, CostumeBase):
                     self.interval_timer[rule.name].reset()
                 break
 
-            if timeout_timer and timeout_timer.reached():
-                logger.info(f'Wait_animate_stable({rule}) timeout')
+            if timeout_timer.reached():
+                logger.warning(f'Wait_animate_stable({rule}) timeout')
                 break
 
     def swipe(self, swipe: RuleSwipe, interval: float = None) -> None:
@@ -484,17 +494,8 @@ class BaseTask(GlobalGameAssets, CostumeBase):
         if not isinstance(swipe, RuleSwipe):
             return
 
-        if interval:
-            if swipe.name in self.interval_timer:
-                # 如果传入的限制时间不一样，则替换限制新的传入的时间
-                if self.interval_timer[swipe.name].limit != interval:
-                    self.interval_timer[swipe.name] = Timer(interval)
-            else:
-                # 如果没有限制时间，则创建限制时间
-                self.interval_timer[swipe.name] = Timer(interval)
-            # 如果时间还没到达，则不执行
-            if not self.interval_timer[swipe.name].reached():
-                return
+        if not self._interval_ready(swipe.name, interval):
+            return
 
         x1, y1, x2, y2 = swipe.coord()
         self.device.swipe(p1=(x1, y1), p2=(x2, y2), control_name=swipe.name)
@@ -514,17 +515,8 @@ class BaseTask(GlobalGameAssets, CostumeBase):
         if not click:
             return False
 
-        if interval:
-            if click.name in self.interval_timer:
-                # 如果传入的限制时间不一样，则替换限制新的传入的时间
-                if self.interval_timer[click.name].limit != interval:
-                    self.interval_timer[click.name] = Timer(interval)
-            else:
-                # 如果没有限制时间，则创建限制时间
-                self.interval_timer[click.name] = Timer(interval)
-            # 如果时间还没到达，则不执行
-            if not self.interval_timer[click.name].reached():
-                return False
+        if not self._interval_ready(click.name, interval):
+            return False
 
         x, y = click.coord()
         if isinstance(click, RuleLongClick):
@@ -550,17 +542,8 @@ class BaseTask(GlobalGameAssets, CostumeBase):
         if not isinstance(target, RuleOcr):
             return None
 
-        if interval:
-            if target.name in self.interval_timer:
-                # 如果传入的限制时间不一样，则替换限制新的传入的时间
-                if self.interval_timer[target.name].limit != interval:
-                    self.interval_timer[target.name] = Timer(interval)
-            else:
-                # 如果没有限制时间，则创建限制时间
-                self.interval_timer[target.name] = Timer(interval)
-            # 如果时间还没到达，则不执行
-            if not self.interval_timer[target.name].reached():
-                return None
+        if not self._interval_ready(target.name, interval):
+            return None
 
         result = target.ocr(self.device.image, exact=exact)
         appear = False
@@ -605,8 +588,16 @@ class BaseTask(GlobalGameAssets, CostumeBase):
             return False
 
         if action:
+            # ocr_appear 已做过 interval 门控并在命中后重置计时器，这里直接点击，
+            # 不再经 self.click 二次门控，避免命中却跳过点击
             x, y = action.coord()
-            self.click(action, interval)
+            if isinstance(action, RuleLongClick):
+                if duration is None:
+                    self.device.long_click(x, y, duration=action.duration / 1000, control_name=target.name)
+                else:
+                    self.device.long_click(x, y, duration=duration / 1000, control_name=target.name)
+            elif isinstance(action, RuleClick):
+                self.device.click(x, y, control_name=target.name)
         else:
             x, y = target.coord()
             self.device.click(x=x, y=y, control_name=target.name)
@@ -652,17 +643,8 @@ class BaseTask(GlobalGameAssets, CostumeBase):
         return False
 
     def list_appear_click(self, target: RuleList, interval: float = None, max_swipe: int = 10) -> bool:
-        if interval:
-            if target.name in self.interval_timer:
-                # 如果传入的限制时间不一样，则替换限制新的传入的时间
-                if self.interval_timer[target.name].limit != interval:
-                    self.interval_timer[target.name] = Timer(interval)
-            else:
-                # 如果没有限制时间，则创建限制时间
-                self.interval_timer[target.name] = Timer(interval)
-            # 如果时间还没到达，则不执行
-            if not self.interval_timer[target.name].reached():
-                return False
+        if not self._interval_ready(target.name, interval):
+            return False
         appear = self.list_find(target, name=target.array[0], max_swipe=max_swipe)
         if isinstance(appear, tuple) and interval:
             x, y = appear
@@ -713,7 +695,7 @@ class BaseTask(GlobalGameAssets, CostumeBase):
             self.screenshot()
         return self.appear_then_click(self.I_UI_REWARD, action=self.C_UI_REWARD, interval=0.4, threshold=0.6)
 
-    def ui_get_reward(self, click_image: RuleImage or RuleOcr or RuleClick, click_interval: float = 1):
+    def ui_get_reward(self, click_image: RuleImage | RuleOcr | RuleClick, click_interval: float = 1):
         """
         传进来一个点击图片 或是 一个ocr， 会点击这个图片，然后等待‘获得奖励’，
         最后当获得奖励消失后 退出
@@ -728,12 +710,15 @@ class BaseTask(GlobalGameAssets, CostumeBase):
 
             if self.ui_reward_appear_click():
                 sleep(0.5)
+                reward_timer = Timer(30).start()
                 while 1:
                     self.screenshot()
                     # 等待动画结束
                     if not self.appear(self.I_UI_REWARD, threshold=0.6):
                         logger.info('Get reward success')
                         break
+                    if reward_timer.reached():
+                        raise GameStuckError('Get reward timeout, reward still present')
 
                     # 一直点击
                     if self.ui_reward_appear_click():
@@ -755,13 +740,13 @@ class BaseTask(GlobalGameAssets, CostumeBase):
 
         return True
 
-    def ui_click(self, click, stop, interval=1, timeout=None):
+    def ui_click(self, click, stop, interval=1, timeout=300):
         """
         循环的一个操作，直到出现stop
         :param click:
         :param stop:
         :param interval: 点击间隔
-        :param timeout: 超时时间（秒），None表示不超时
+        :param timeout: 超时时间（秒），默认300秒兜底，None表示不超时
         :return:
         """
         timer = Timer(timeout).start() if timeout else None
@@ -779,11 +764,14 @@ class BaseTask(GlobalGameAssets, CostumeBase):
             elif isinstance(click, RuleOcr) and self.ocr_appear_click(click, interval=interval):
                 continue
 
-    def ui_clicks(self, clicks: list[RuleImage | RuleOcr | RuleClick], stop: RuleImage, interval=1):
+    def ui_clicks(self, clicks: list[RuleImage | RuleOcr | RuleClick], stop: RuleImage, interval=1, timeout: float = 300):
+        timer = Timer(timeout).start() if timeout else None
         while 1:
             self.screenshot()
             if self.appear(stop):
                 break
+            if timer and timer.reached():
+                raise GameStuckError(f'ui_clicks timeout after {timeout}s')
             for click in clicks:
                 if isinstance(click, RuleImage) and self.appear_then_click(click, interval=interval):
                     continue
@@ -792,29 +780,36 @@ class BaseTask(GlobalGameAssets, CostumeBase):
                 elif isinstance(click, RuleOcr) and self.ocr_appear_click(click, interval=interval):
                     continue
 
-    def ui_click_until_disappear(self, click, interval: float = 1):
+    def ui_click_until_disappear(self, click, interval: float = 1, timeout: float = 300):
         """
         点击一个按钮直到消失
         :param interval:
         :param click:
+        :param timeout: 总超时（秒），None 表示不超时
         :return:
         """
+        timer = Timer(timeout).start() if timeout else None
         while 1:
             self.screenshot()
             if not self.appear(click):
                 break
+            if timer and timer.reached():
+                raise GameStuckError(f'ui_click_until_disappear timeout after {timeout}s')
             elif self.appear_then_click(click, interval=interval):
                 continue
 
-    def ui_click_until_smt_disappear(self, click, stop, interval: float = 1):
+    def ui_click_until_smt_disappear(self, click, stop, interval: float = 1, timeout: float = 300):
         """
         点击一个按钮/区域/文字直到stop消失
 
         """
+        timer = Timer(timeout).start() if timeout else None
         while 1:
             self.screenshot()
             if not self.appear(stop):
                 break
+            if timer and timer.reached():
+                raise GameStuckError(f'ui_click_until_smt_disappear timeout after {timeout}s')
             if isinstance(click, RuleImage) or isinstance(click, RuleGif):
                 self.appear_then_click(click, interval=interval)
                 continue
@@ -822,17 +817,18 @@ class BaseTask(GlobalGameAssets, CostumeBase):
                 self.click(click, interval)
                 continue
             if isinstance(click, RuleOcr):
-                self.click(click)
+                # 先确认 OCR 命中再点击，避免未命中时盲点 ROI 区域
+                self.ocr_appear_click(click, interval=interval)
                 continue
 
-    def ui_click_multi_scale(self, click, stop, interval=1, scale_range=None, timeout=None):
+    def ui_click_multi_scale(self, click, stop, interval=1, scale_range=None, timeout=300):
         """
         循环的一个操作，直到出现stop（支持多尺度图片识别）
         :param click:
         :param stop:
         :param interval:
         :param scale_range: 多尺度缩放范围 (start, end, step)
-        :param timeout: 超时时间（秒），None表示不超时
+        :param timeout: 超时时间（秒），默认300秒兜底，None表示不超时
         :return: True-找到stop条件, False-超时
         """
         timer = Timer(timeout).start() if timeout else None
