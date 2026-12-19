@@ -1,7 +1,7 @@
-import os
 import time
 from collections import deque
 from datetime import datetime
+from math import isfinite
 from pathlib import Path
 
 import cv2
@@ -25,11 +25,13 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
     _screen_size_checked = False
     _screen_black_checked = False
     _minicap_uninstalled = False
-    _screenshot_interval = Timer(0.1)
-    _last_save_time = {}
     image: np.ndarray
 
     def __init__(self, *args, **kwargs):
+        if '_screenshot_interval' not in self.__dict__:
+            self._screenshot_interval = Timer(0.1)
+        if '_last_save_time' not in self.__dict__:
+            self._last_save_time = {}
         super().__init__(*args, **kwargs)
         if IS_WINDOWS:
             super(Window, self).__init__(*args, **kwargs)
@@ -88,7 +90,7 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
         Returns:
             np.ndarray:
         """
-        width, height = image_size(self.image)
+        width, height = image_size(image)
         if width == 1280 and height == 720:
             return image
 
@@ -128,12 +130,9 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
 
         if now - self._last_save_time.get(genre, 0) > interval:
             fmt = 'png'
-            file: str = '%s.%s' % (int(now * 1000), fmt)
-
             folder = Path('./log/screenshots')
             folder.mkdir(parents=True, exist_ok=True)
-            file: Path = folder / file
-            file = file.resolve()
+            file = (folder / f'{int(now * 1000)}.{fmt}').resolve()
             # folder = os.path.join(folder, genre)
             # if not os.path.exists(folder):
             #     os.mkdir(folder)
@@ -143,7 +142,6 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
             self._last_save_time[genre] = now
             return True
         else:
-            self._last_save_time[genre] = now
             return False
 
     def screenshot_last_save_time_reset(self, genre):
@@ -158,8 +156,8 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
         """
         if interval is None:
             origin = self.config.script.optimization.screenshot_interval
-            # 分支判断放在夹取之前：写回发生在各自的 clamp 之后，先夹取会按错误的
-            # 区间改写用户配置。桌面模式 BitBlt 单帧约 5ms，允许更小间隔
+            # 按运行环境夹取局部有效值，不写回共享配置。
+            # 桌面模式 BitBlt 单帧约 5ms，允许更小间隔
             if getattr(self, 'is_desktop', False):
                 interval = limit_in(origin, 0.05, 0.3)
             elif self.config.Emulator_ScreenshotMethod == 'nemu_ipc':
@@ -168,8 +166,7 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
             else:
                 interval = limit_in(origin, 0.1, 0.3)
             if interval != origin:
-                logger.warning(f'Optimization.ScreenshotInterval {origin} is revised to {interval}')
-                self.config.script.optimization.screenshot_interval = interval
+                logger.warning(f'Optimization.ScreenshotInterval {origin} is clamped to {interval} for this instance only')
         elif interval == 'combat':
             origin = self.config.script.optimization.combat_screenshot_interval
             if getattr(self, 'is_desktop', False):
@@ -178,11 +175,10 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
             else:
                 interval = limit_in(origin, 0.3, 1.0)
             if interval != origin:
-                logger.warning(f'Optimization.CombatScreenshotInterval {origin} is revised to {interval}')
-                self.config.script.optimization.combat_screenshot_interval = interval
+                logger.warning(f'Optimization.CombatScreenshotInterval {origin} is clamped to {interval} for this instance only')
         elif isinstance(interval, (int, float)):
-            # No limitation for manual set in code
-            pass
+            if isinstance(interval, bool) or interval <= 0 or not isfinite(interval):
+                raise ScriptError(f'Screenshot interval must be finite and > 0: {interval}')
         else:
             logger.warning(f'Unknown screenshot interval: {interval}')
             raise ScriptError(f'Unknown screenshot interval: {interval}')

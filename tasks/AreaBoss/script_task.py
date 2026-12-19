@@ -1,13 +1,8 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-import time
-
-import cv2
-import numpy as np
 import random
 from module.atom.click import RuleClick
-from tasks.base_task import BaseTask
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
 from tasks.Component.GeneralBattle.battle import Battle
 from tasks.Component.GeneralBattle.battle_wait import battle_wait_strategy, battle_wait_options
@@ -19,7 +14,6 @@ from tasks.AreaBoss.config_boss import AreaBossFloor
 from module.logger import logger
 from module.exception import TaskEnd
 from module.atom.image import RuleImage
-from typing import List
 
 
 class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
@@ -44,8 +38,9 @@ class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
         运行脚本
         :return:
         """
-        # 直接手动关闭这个锁定阵容的设置
-        self.config.area_boss.general_battle.lock_team_enable = False
+        # 地域鬼王不锁定阵容：用副本关闭该设置，不改写共享配置对象
+        self._battle_conf = self.config.area_boss.general_battle.model_copy(
+            update={'lock_team_enable': False})
         con = self.config.area_boss.boss
 
         if self.config.area_boss.switch_soul.enable:
@@ -84,7 +79,7 @@ class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
         self.set_next_run(task='AreaBoss', success=boss_fought == dynamic_count, finish=False)
 
         # 以抛出异常的形式结束
-        raise TaskEnd
+        raise TaskEnd(success=boss_fought == dynamic_count)
 
     def go_back(self) -> None:
         """
@@ -99,43 +94,6 @@ class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
                 continue
             if self.appear(self.I_CHECK_MAIN, threshold=0.6):
                 break
-
-    def boss(self, battle: RuleImage, collect: bool = False):
-
-        # 点击右上角的鬼王选择
-        logger.info("Script filter")
-        while 1:
-            self.screenshot()
-            # 如果筛选界面已经打开 点击热门按钮
-            if self.appear(self.I_AB_FILTER_OPENED):
-                self.click(self.C_AB_FAMOUS_BTN)
-                break
-            if self.appear_then_click(self.I_FILTER, interval=3):
-                continue
-
-        if collect:
-            self.switch_to_collect()
-        # 页面没有可挑战的BOSS
-        if not (self.appear(self.I_BATTLE_1) or self.appear(self.I_BATTLE_2) or self.appear(self.I_BATTLE_3)):
-            logger.error("There is no boss could be challenged")
-            return
-        # 点击第几个鬼王
-        logger.info(f'Script area boss {battle}')
-        self.ui_click(battle, self.I_AB_CLOSE_RED)
-        # 点击挑战
-        logger.info("Script fire ")
-        while 1:
-            self.screenshot()
-            if self.appear_then_click(self.I_FIRE, interval=1):
-                continue
-            if not self.appear(self.I_AB_CLOSE_RED):  # 如果这个红色的关闭不见了才可以进行继续
-                break
-        if not self.run_general_battle(self.config.area_boss.general_battle):
-            logger.info("地域鬼王第2只战斗失败")
-        # 红色关闭
-        logger.info("Script close red")
-        self.wait_until_appear(self.I_AB_CLOSE_RED)
-        self.ui_click(self.I_AB_CLOSE_RED, self.I_FILTER)
 
     def boss_fight(self, battle: RuleImage, fileter_open: bool = True, defeated: set[str] | None = None) -> bool:
         """
@@ -192,10 +150,11 @@ class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
                 continue
             if not self.appear(self.I_AB_CLOSE_RED):  # 如果这个红色的关闭不见了才可以进行继续
                 break
-        strategies, options = self.loadout_from_config(self.config.area_boss.general_battle)
+        battle_conf = getattr(self, '_battle_conf', self.config.area_boss.general_battle)
+        strategies, options = self.loadout_from_config(battle_conf)
         options['completion'].check_imgs = [self.I_FIRE, self.I_FILTER]
-        self.loadout_show((strategies, options))  # 使用的是默认的策略： strategies
-        with battle_wait_options(**options):
+        self.loadout_show((strategies, options))
+        with battle_wait_strategy(**strategies), battle_wait_options(**options):
             win = self.battle_wait()
             return win
 
@@ -404,7 +363,7 @@ class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
             return 0
         return self.O_AB_NUM_OF_CHALLENGE.ocr_digit(self.device.image)
 
-    def get_bossName(self, click_area):
+    def get_bossName(self, click_area) -> str:
         """
             获取鬼王名字
         @param click_area: 鬼王相应的挑战按钮
@@ -415,7 +374,7 @@ class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
         # 如果鬼王不可挑战(未解锁),限制3次尝试打开鬼王详情界面
         if not self.open_boss_detail(click_area, 3):
             logger.info("%s unavailable", str(click_area))
-            return 0
+            return ''
         return self.read_boss_name()
 
     def read_boss_name(self) -> str:
@@ -495,18 +454,17 @@ class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
                 self.click(self.C_AB_REWARD_BTN, 1.5)
                 continue
 
-    def check_common_chars(self, bossName, name):
-        # 将两个字符串转为集合，去除重复的字符
-        set_boss = set(bossName)
-        set_name = set(name)
-
-        # 计算交集，判断交集的元素个数
-        common_chars = set_boss & set_name  # & 是集合的交集运算符
-
-        if len(common_chars) >= 2:
-            return 1
-        else:
-            return 0  # 如果交集的字符少于2个，可以根据需要返回其他值
+    def check_common_chars(self, bossName, name) -> bool:
+        # 顺序敏感的名称匹配：仅数共同字会把「酒吞童子」与「茨木童子」
+        # 这类共享后缀的名字误判为同一鬼王。
+        boss_name = ''.join(str(bossName).split())
+        target_name = ''.join(str(name).split())
+        if not boss_name or not target_name:
+            return False
+        if boss_name == target_name or boss_name in target_name or target_name in boss_name:
+            return True
+        from difflib import SequenceMatcher
+        return SequenceMatcher(None, boss_name, target_name).ratio() >= 0.6
 
 
 if __name__ == '__main__':

@@ -6,6 +6,8 @@ import types
 import numpy as np
 
 from module.atom.image import RuleImage
+from module.base.utils import expand_roi
+from module.base.utils.utils import random_normal_distribution_int
 
 
 
@@ -22,6 +24,8 @@ class RuleGif:
         :param image_obj: 被挂载的RuleImage实例
         :param targets: 多帧RuleImage, 顺序即匹配优先级
         """
+        if not targets:
+            raise ValueError('RuleGif targets must not be empty')
         # GIF状态
         image_obj.targets = targets
         image_obj.roi_front = [0, 0, 0, 0]
@@ -41,6 +45,8 @@ class RuleGif:
         return self.targets[0].name
 
     def __init__(self, targets: list[RuleImage]):
+        if not targets:
+            raise ValueError('RuleGif targets must not be empty')
         self.targets = targets
         self.roi_front: list = [0, 0, 0, 0]
         self.roi_back: list = targets[0].roi_back
@@ -63,25 +69,33 @@ class RuleGif:
         image = self.pre_process(image)
         #
         threshold = self.targets[0].threshold if threshold is None else threshold
-        roi = self.targets[0].roi_back if roi is None else roi
+        roi = self.targets[0].roi_back if roi is None else expand_roi(roi, 2)
         for target in self.targets:
-            target.roi_back = roi
-            if target.match(image, threshold):
-                self.roi_front = target.roi_front
-                self.appear_target = target
-                return True, target
+            original_roi_back = target.roi_back
+            try:
+                target.roi_back = roi
+                if target.match(image, threshold):
+                    self.roi_front = list(target.roi_front)
+                    self.appear_target = target
+                    return True, target
+            finally:
+                target.roi_back = original_roi_back
         return False, None
 
     def search_with_multi_scale(self, image, roi=None, threshold=None, scales=None, scale_range=(0.8, 1.1, 0.05)):
         image = self.pre_process(image)
         threshold = self.targets[0].threshold if threshold is None else threshold
-        roi = self.targets[0].roi_back if roi is None else roi
+        roi = self.targets[0].roi_back if roi is None else expand_roi(roi, 2)
         for target in self.targets:
-            target.roi_back = roi
-            if target.match_multi_scale(image, threshold=threshold, scales=scales, scale_range=scale_range):
-                self.roi_front = target.roi_front
-                self.appear_target = target
-                return True, target
+            original_roi_back = target.roi_back
+            try:
+                target.roi_back = roi
+                if target.match_multi_scale(image, threshold=threshold, scales=scales, scale_range=scale_range):
+                    self.roi_front = list(target.roi_front)
+                    self.appear_target = target
+                    return True, target
+            finally:
+                target.roi_back = original_roi_back
         return False, None
 
     def match_multi_scale(self, image, threshold: float = None, scales: list = None, scale_range: tuple = None) -> bool:
@@ -93,7 +107,11 @@ class RuleGif:
 
     def coord(self) -> tuple:
         x, y, w, h = self.roi_front
-        return x + np.random.randint(0, w), y + np.random.randint(0, h)
+        if w <= 0 or h <= 0:
+            x, y, w, h = self.roi_back
+            if w <= 0 or h <= 0:
+                return x, y
+        return random_normal_distribution_int(x, x + w), random_normal_distribution_int(y, y + h)
 
     def front_center(self) -> tuple:
         x, y, w, h = self.roi_front

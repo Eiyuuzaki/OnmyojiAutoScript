@@ -132,6 +132,21 @@ class Benchmark(DaemonBase):
 
     def benchmark(self, screenshot: t.Tuple[str] = (), click: t.Tuple[str] = ()):
         logger.hr('Benchmark', level=1)
+        # 与设备实际支持的方法求交集，未知方法跳过避免 KeyError 中断整轮测试
+        for method in screenshot:
+            if method not in self.device.screenshot_methods:
+                logger.warning(f'Unknown screenshot method, skipped: {method}')
+        for method in click:
+            if method not in self.device.click_methods:
+                logger.warning(f'Unknown click method, skipped: {method}')
+        screenshot = tuple(
+            method for method in screenshot
+            if method in self.device.screenshot_methods
+        )
+        click = tuple(
+            method for method in click
+            if method in self.device.click_methods
+        )
         logger.info(f'Testing screenshot methods: {screenshot}')
         logger.info(f'Testing click methods: {click}')
 
@@ -176,22 +191,26 @@ class Benchmark(DaemonBase):
         screenshot = ['ADB', 'ADB_nc', 'uiautomator2', 'DroidCast_raw', 'DroidCast', 'window_background']
         click = ['ADB', 'uiautomator2', 'minitouch', 'window_message']
 
-        def remove(*args):
-            return [l for l in screenshot if l not in args]
+        excluded_screenshot = set()
+        excluded_click = set()
 
         # No ascreencap on Android > 9
         if device in ['emulator_android_12', 'android_phone_12']:
-            screenshot = remove('aScreenCap', 'aScreenCap_nc')
+            excluded_screenshot |= {'aScreenCap', 'aScreenCap_nc'}
         # No nc loopback
         if device in ['plone_cloud_with_adb']:
-            screenshot = remove('ADB_nc', 'aScreenCap_nc')
+            excluded_screenshot |= {'ADB_nc', 'aScreenCap_nc'}
         # VMOS
         if device == 'android_phone_vmos':
             screenshot = ['ADB', 'aScreenCap', 'DroidCast', 'DroidCast_raw']
             click = ['ADB', 'Hermit', 'MaaTouch']
         if not IS_WINDOWS:
-            screenshot = remove('window_background', 'nemu_ipc')
-            click = [l for l in click if l != 'window_message']
+            excluded_screenshot |= {'window_background', 'nemu_ipc'}
+            excluded_click |= {'window_message'}
+
+        # 集合用于筛选，保留原有测试顺序
+        screenshot = [method for method in screenshot if method not in excluded_screenshot]
+        click = [method for method in click if method not in excluded_click]
 
         # scene = self.config.Benchmark_TestScene
         # if 'screenshot' not in scene:

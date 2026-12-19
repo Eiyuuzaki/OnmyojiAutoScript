@@ -100,10 +100,14 @@ class Filter:
             bool: If an object satisfy a filter.
         """
 
+        _missing = object()
         for attr, value in zip(self.attr, filter):
             if not value:
                 continue
-            if str(obj.__getattribute__(attr)).lower() != str(value):
+            attr_value = getattr(obj, attr, _missing)
+            if attr_value is _missing:
+                return False
+            if str(attr_value).lower() != str(value):
                 return False
 
         return True
@@ -123,7 +127,10 @@ class Filter:
             return [string]
 
         if result and len(string) and result.span()[1]:
-            return [result.group(index + 1) for index, attr in enumerate(self.attr)]
+            return [
+                result.group(index + 1) if index < result.re.groups else None
+                for index, attr in enumerate(self.attr)
+            ]
         else:
             logger.warning(f'Invalid filter: "{string}". This selector does not match the regex, nor a preset.')
             # Invalid filter will be ignored.

@@ -1,7 +1,10 @@
 """Persistent, outcome-verified weighted voting. Scores are not win probabilities."""
+import contextlib
 import json
+import os
 import re
 import random
+import time
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -40,7 +43,47 @@ class OasHistory:
     def __init__(self, path):
         self.path = Path(path)
         self.events = []
-        if self.path.exists():
+        self._loaded_size = -1
+        self._refresh()
+
+    @contextlib.contextmanager
+    def _locked(self):
+        # Cross-process lock so check-then-append stays atomic between instances.
+        lock_path = self.path.with_suffix(self.path.suffix + '.lock')
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + 10
+        fd = None
+        while fd is None:
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                try:
+                    stale = time.time() - lock_path.stat().st_mtime > 30
+                except OSError:
+                    stale = False
+                if stale:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f'FrogBoss history lock timeout: {lock_path}')
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            os.close(fd)
+            lock_path.unlink(missing_ok=True)
+
+    def _refresh(self):
+        # Re-read when another process appended, so duplicate checks see fresh state.
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            size = -1
+        if size == self._loaded_size:
+            return
+        self._loaded_size = size
+        self.events = []
+        if size > 0:
             for line in self.path.read_text(encoding='utf-8').splitlines():
                 try:
                     event = json.loads(line)
@@ -52,11 +95,18 @@ class OasHistory:
     def append(self, kind, **data):
         event = dict(version=1, kind=kind, recorded_at=datetime.now().isoformat(), **data)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # Leading newline separates a possible truncated tail from the new event.
-        with self.path.open('a', encoding='utf-8') as stream:
-            stream.write('\n' + json.dumps(event, ensure_ascii=False) + '\n')
-            stream.flush()
+        # Single O_APPEND write: concurrent appends cannot interleave mid-line.
+        payload = ('\n' + json.dumps(event, ensure_ascii=False) + '\n').encode('utf-8')
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
         self.events.append(event)
+        try:
+            self._loaded_size = self.path.stat().st_size
+        except OSError:
+            pass
         return event
 
     def reliability(self, source):
@@ -75,6 +125,11 @@ class OasHistory:
         return correct / total if total else 0.5
 
     def settle(self, signature, winner=None, *, bet_won=None):
+        with self._locked():
+            return self._settle_locked(signature, winner, bet_won=bet_won)
+
+    def _settle_locked(self, signature, winner=None, *, bet_won=None):
+        self._refresh()
         if winner not in ('LEFT', 'RIGHT') and type(bet_won) is not bool:
             self.append('unverified_result', signature=signature,
                         reason='missing_winner_and_bet_outcome')
@@ -105,6 +160,11 @@ class OasHistory:
 
     def settle_record(self, time_text, bet_won, selected_side=None):
         """Associate the latest visible record by exact date and round, never lineup."""
+        with self._locked():
+            return self._settle_record_locked(time_text, bet_won, selected_side=selected_side)
+
+    def _settle_record_locked(self, time_text, bet_won, selected_side=None):
+        self._refresh()
         match = re.fullmatch(r'\s*(\d{4})[./-](\d{1,2})[./-](\d{1,2})\s+(\d{1,2})[:：](\d{2})\s*', str(time_text))
         played = None
         if match:
@@ -151,6 +211,11 @@ class OasHistory:
                            outcomes={s: v == winner for s, v in decision['votes'].items()})
 
     def choose(self, signature, left, right, predictions):
+        with self._locked():
+            return self._choose_locked(signature, left, right, predictions)
+
+    def _choose_locked(self, signature, left, right, predictions):
+        self._refresh()
         now = datetime.now()
         # Re-entry in the same slot reuses the original frozen decision.
         slot = f'{now.date()}:{now.hour // 2}'
@@ -158,7 +223,9 @@ class OasHistory:
             if e.get('kind') == 'decision' and e['slot'] == slot and same_lineup(e['signature'], signature):
                 return e
         crowd = ('LEFT' if left > right else 'RIGHT') if left != right and left + right > 0 else None
-        votes = {p['uid']: p['side'] for p in predictions if p.get('side') in ('LEFT', 'RIGHT')}
+        # Drop votes fetched for a previous slot (fetch may span a 2h boundary).
+        votes = {p['uid']: p['side'] for p in predictions
+                 if p.get('side') in ('LEFT', 'RIGHT') and p.get('slot', slot) == slot}
         expert_left = sum(v == 'LEFT' for v in votes.values())
         expert_right = sum(v == 'RIGHT' for v in votes.values())
         expert_side = ('LEFT' if expert_left > expert_right else 'RIGHT') if expert_left != expert_right else None
@@ -190,6 +257,7 @@ class OasHistory:
 
 def fetch_predictions(history):
     now = datetime.now()
+    slot = f'{now.date()}:{now.hour // 2}'
     used = {(e.get('uid'), e.get('feed_id')) for e in history.events
             if e.get('kind') == 'fetch' and e.get('accepted')}
     predictions = []
@@ -226,7 +294,7 @@ def fetch_predictions(history):
                                body=body, side=side, accepted=accepted,
                                reason='accepted' if accepted else 'stale_unknown_ambiguous_or_duplicate')
                 if accepted:
-                    predictions.append(dict(uid=uid, side=side, feed_id=feed_id))
+                    predictions.append(dict(uid=uid, side=side, feed_id=feed_id, slot=slot))
             except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
                 history.append('fetch', uid=uid, feed_id=feed_id, accepted=False,
                                reason='request_or_parse_error', error=str(exc))

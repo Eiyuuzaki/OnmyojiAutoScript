@@ -1,34 +1,25 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-from enum import Enum, auto
-from time import sleep
-from datetime import datetime, timedelta
-import cv2
-import numpy as np
+from datetime import datetime
 import random
-from typing import Any
 from cached_property import cached_property
 
 from module.atom.image import RuleImage
 from module.atom.click import RuleClick
-from module.atom.ocr import RuleOcr
 from module.base.protect import random_sleep
 from module.base.timer import Timer
 from module.exception import TaskEnd, GameStuckError
 from module.logger import logger
 
 from tasks.base_task import BaseTask
-from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig
 from tasks.ActivityShikigami.assets import ActivityShikigamiAssets
-from tasks.ActivityShikigami.config import SwitchSoulConfig, GeneralBattleConfig, ActivityShikigami
 from tasks.Component.BaseActivity.base_activity import BaseActivity
-from tasks.Component.BaseActivity.config_activity import GeneralClimb
 from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
 from tasks.GameUi.game_ui import GameUi
 import tasks.Component.GeneralBattle.config_general_battle
 import tasks.ActivityShikigami.page as game
-from tasks.BudokaiTournament.config import BudokaiTournament
+from tasks.BudokaiTournament.config import BudokaiTournament, GeneralBattleConfig
 from tasks.BudokaiTournament.assets import BudokaiTournamentAssets
 
 
@@ -135,11 +126,9 @@ class Foot(StateMachine, GameUi, BaseActivity, SwitchSoul, ActivityShikigamiAsse
         return self.run_general_battle(config=self.get_general_battle_conf())
 
     def battle_wait(self, random_click_swipt_enable: bool) -> bool:
-        func = getattr(self, f'battle_wait_daily_training', self.battle_wait_daily_training)
-        return func(random_click_swipt_enable)
+        return self.battle_wait_daily_training(random_click_swipt_enable)
 
     def battle_wait_daily_training(self, random_click_swipt_enable: bool):
-        self.C_REWARD_1.name, self.C_REWARD_2.name, self.C_REWARD_3.name = 'C_REWARD', 'C_REWARD', 'C_REWARD'
         self.device.stuck_record_add('BATTLE_STATUS_S')
         self.device.click_record_clear()
         logger.info(f"Start {self.climb_type} battle process")
@@ -175,24 +164,21 @@ class Foot(StateMachine, GameUi, BaseActivity, SwitchSoul, ActivityShikigamiAsse
                 self.random_click_swipt()
         return False
 
-    def battle_wait_cultivation_drills(self, random_click_swipt_enable: bool):
-        self.C_REWARD_1.name, self.C_REWARD_2.name, self.C_REWARD_3.name = 'C_REWARD', 'C_REWARD', 'C_REWARD'
-        self.device.stuck_record_add('BATTLE_STATUS_S')
-        self.device.click_record_clear()
-        logger.info(f"Start {self.climb_type} battle process")
-        while 1:
-            self.screenshot()
-
-
     def get_general_battle_conf(self) -> tasks.Component.GeneralBattle.config_general_battle.GeneralBattleConfig:
         from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig as gbc
         # self.conf.validate_switch_preset()
         enable_preset = getattr(self.conf.general_battle, f'enable_preset_{self.climb_type}', False)
-        group, team = getattr(self.conf.switch_soul_config, f'group_team_{self.climb_type}').split(',')
+        group, team = 1, 1
+        if enable_preset:
+            parts = [part.strip() for part in
+                     getattr(self.conf.switch_soul_config, f'group_team_{self.climb_type}').split(',')]
+            if len(parts) != 2 or not all(part.isdigit() for part in parts):
+                raise ValueError(f'Invalid switch soul group_team for {self.climb_type}: {parts}')
+            group, team = parts
         return gbc(lock_team_enable=not enable_preset,
                    preset_enable=enable_preset,
-                   preset_group=group if enable_preset else 1,
-                   preset_team=team if enable_preset else 1,
+                   preset_group=group,
+                   preset_team=team,
                    green_enable=getattr(self.conf.general_battle, f'enable_green_{self.climb_type}', False),
                    green_mark=getattr(self.conf.general_battle, f'green_mark_{self.climb_type}'),
                    random_click_swipt_enable=getattr(self.conf.general_battle,
@@ -234,8 +220,11 @@ class Foot(StateMachine, GameUi, BaseActivity, SwitchSoul, ActivityShikigamiAsse
 class ScriptTask(Foot):
 
     def run(self) -> None:
-        # self.limit_time: timedelta = self.conf.general_climb.limit_time_v
-        #
+        # Reset per-run state so a reused instance cannot inherit the
+        # previous run's climb index or counts.
+        self.run_idx = 0
+        self._count_map = None
+        self.current_count = 0
         for climb_type in self.conf.run_sequence():
             # 进入到活动的主页面，不是具体的战斗页面
             self.goto_page(game.page_climb_act)
@@ -269,7 +258,6 @@ class ScriptTask(Foot):
         self.switch_soul(self.I_BATTLE_MAIN_TO_RECORDS, self.I_CHECK_BATTLE_MAIN)
 
         ocr_limit_timer = Timer(1).start()
-        click_limit_timer = Timer(4).start()
         while 1:
             self.screenshot()
             self.put_status()
@@ -376,13 +364,19 @@ class ScriptTask(Foot):
         if self.climb_type == 'daily_training' and not self.wait_until_appear(self.O_FIRE, wait_time=3):
             logger.warning(f'Detect fire fail, try reidentify')
             return False
-        self.screenshot()
         remain_times = 0
-        if self.climb_type == 'daily_training':
-            remain_times = self.O_REMAIN_AP.ocr_digit(self.device.image)
-        if self.climb_type == 'cultivation_drills':
-            remain_times= self.O_REMAIN_BOSS.ocr_digit(self.device.image)
-        return remain_times > 0
+        for attempt in range(2):
+            self.screenshot()
+            if self.climb_type == 'daily_training':
+                remain_times = self.O_REMAIN_AP.ocr_digit(self.device.image)
+            if self.climb_type == 'cultivation_drills':
+                remain_times = self.O_REMAIN_BOSS.ocr_digit(self.device.image)
+            if remain_times > 0:
+                return True
+            # ocr_digit 用 0 表示识别失败：重试一次，避免把误读当作门票耗尽
+            if attempt == 0:
+                logger.warning('Ticket OCR read 0, retry once')
+        return False
 
 
 

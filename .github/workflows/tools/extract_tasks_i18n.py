@@ -58,7 +58,7 @@ def extract_from_zh_cn_xml():
 
 
 def extract_from_oasx():
-    """从 OASX 的 i18n_cn.dart 提取翻译"""
+    """从 OASX 的 i18n_cn.dart 提取翻译。返回 (translations, fetched_ok)。"""
     translations = {}
 
     try:
@@ -67,7 +67,7 @@ def extract_from_oasx():
             content = response.read().decode("utf-8")
     except Exception as e:
         print(f"Warning: Failed to fetch OASX i18n: {e}")
-        return translations
+        return translations, False
 
     # 格式1: I18n.daily_trifles: '每日琐事',  (snake_case key -> PascalCase)
     pattern1 = r"I18n\.([a-z_]+):\s*'([^']+)'"
@@ -84,7 +84,7 @@ def extract_from_oasx():
         if len(key) > 3 and key[0].isupper():
             translations[key] = value.strip()
 
-    return translations
+    return translations, True
 
 
 def merge_translations(tasks_dirs, zh_cn_translations, oasx_translations):
@@ -103,13 +103,21 @@ def merge_translations(tasks_dirs, zh_cn_translations, oasx_translations):
     return result
 
 
-def generate_markdown(translations):
-    """生成 Markdown 格式输出"""
+def generate_markdown(translations, oasx_fetched=True):
+    """生成 Markdown 格式输出。外部源获取失败时在产物内显式标记，
+    避免把网络失败的空缺表格误认为完整产物。"""
     lines = [
         "# Tasks 子目录翻译",
         "",
         "自动生成文件 - 请勿手动修改",
         "",
+    ]
+    if not oasx_fetched:
+        lines += [
+            "> 警告：OASX 外部翻译获取失败，本表数据未更新完整，仅含本仓库来源。",
+            "",
+        ]
+    lines += [
         "| 目录 | 中文 |",
         "|------|------|",
     ]
@@ -142,8 +150,10 @@ def main():
 
     # 3. 从 OASX 提取
     print("3. 从 OASX i18n_cn.dart 提取翻译...")
-    oasx_translations = extract_from_oasx()
+    oasx_translations, oasx_fetched = extract_from_oasx()
     print(f"   找到 {len(oasx_translations)} 条翻译")
+    if not oasx_fetched:
+        print("   警告：OASX 获取失败，产物将标记为数据未更新完整")
 
     # 4. 合并结果
     print("4. 合并翻译结果...")
@@ -152,7 +162,7 @@ def main():
     # 5. 生成输出
     OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
     print(f"5. 生成输出到 {OUTPUT_FILE}...")
-    output_content = generate_markdown(merged)
+    output_content = generate_markdown(merged, oasx_fetched=oasx_fetched)
     OUTPUT_FILE.write_text(output_content, encoding="utf-8")
 
     # 6. 统计

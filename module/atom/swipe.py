@@ -12,6 +12,26 @@ from module.base.utils.utils import random_normal_distribution_int
 from module.logger import logger
 
 
+def _generate_linear_trajectory(start_pos: tuple, end_pos: tuple, num_points: int) -> list:
+    """
+    生成线性轨迹
+    :param start_pos:
+    :param end_pos:
+    :param num_points:
+    :return:
+    """
+    if num_points < 2:
+        return [start_pos, end_pos]
+    trajectory = []
+    delta_x = (end_pos[0] - start_pos[0]) / (num_points - 1)
+    delta_y = (end_pos[1] - start_pos[1]) / (num_points - 1)
+    for i in range(num_points):
+        x = start_pos[0] + delta_x * i
+        y = start_pos[1] + delta_y * i
+        trajectory.append((x, y))
+    return trajectory
+
+
 class RuleSwipe:
 
     def __init__(self, roi_front: tuple, roi_back: tuple, mode: str, name: str =None) -> None:
@@ -66,9 +86,10 @@ class RuleSwipe:
         :return:
         """
         if self.is_default_mode:
-            start_pos, end_pos = self.coord()
+            x, y, x2, y2 = self.coord()
+            start_pos, end_pos = (x, y), (x2, y2)
             # 表示每秒移动1.5个像素点， 总的时间除以每个点10ms就得到总的点的个数
-            number_list: int = int(dist(start_pos, end_pos) / (1.5 * self.interval))
+            number_list: int = max(2, int(dist(start_pos, end_pos) / (1.5 * self.interval)))
             le = random.randint(2, 4)  #
             deviation = random.randint(20, 40)  # 幅度
             b_type = 3
@@ -85,28 +106,12 @@ class RuleSwipe:
 
         elif self.is_vector_mode:
             # 获取两个点的直线的规矩
-            start_pos, end_pos = self.coord()
+            x, y, x2, y2 = self.coord()
+            start_pos, end_pos = (x, y), (x2, y2)
             # 表示每秒移动1.5个像素点， 总的时间除以每个点10ms就得到总的点的个数
-            number_list: int = int(dist(start_pos, end_pos) / (1.5 * self.interval))
+            number_list: int = max(2, int(dist(start_pos, end_pos) / (1.5 * self.interval)))
 
-            def generate_linear_trajectory(start_pos: tuple, end_pos: tuple, num_points: int) -> list:
-                """
-                生成线性轨迹
-                :param start_pos:
-                :param end_pos:
-                :param num_points:
-                :return:
-                """
-                trajectory = []
-                delta_x = (end_pos[0] - start_pos[0]) / (num_points - 1)
-                delta_y = (end_pos[1] - start_pos[1]) / (num_points - 1)
-                for i in range(num_points):
-                    x = start_pos[0] + delta_x * i
-                    y = start_pos[1] + delta_y * i
-                    trajectory.append((x, y))
-                return trajectory
-
-            return generate_linear_trajectory(start_pos, end_pos, number_list)
+            return _generate_linear_trajectory(start_pos, end_pos, number_list)
 
         else:
             raise ValueError(f'Invalid mode: {self.mode}')

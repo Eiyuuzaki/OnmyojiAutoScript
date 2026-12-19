@@ -1,85 +1,20 @@
-import threading
 from enum import Enum
 
 import cv2
 import numpy as np
-from pydantic import BaseModel
 
+from module.atom.click import RuleClick
 from module.base.timer import Timer
 from module.logger import logger
 from tasks.Component.GeneralBattle.config_general_battle import GreenMarkType
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
 from tasks.Dokan.utils import retry
 
-
-#
-# def green_marker_detector(func):
-#     def wrapper(self, *args, **kwargs):
-#         event = threading.Event()
-#
-#         def detect_green_marker(image):
-#             hsv_image = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
-#             lower_green = np.array([67, 115, 110])
-#             upper_green = np.array([80, 255, 232])
-#             mask = cv2.inRange(hsv_image, lower_green, upper_green)
-#             result = cv2.bitwise_and(image, image, mask=mask)
-#             res = self.I_GREEN_MARKER.match(result)
-#             return res
-#
-#         def emit_exists():
-#             logger.info("Green marker detected!")
-#             unpack_screenshot()
-#             event.set()
-#
-#         def screenshot_and_detect():
-#             self.just_screenshot()
-#             exists = detect_green_marker(self.device.image)
-#             if exists:
-#                 emit_exists()
-#             return self.device.image
-#
-#         def pack_screenshot():
-#             self.just_screenshot = self.screenshot
-#             self.screenshot = screenshot_and_detect
-#
-#         def unpack_screenshot():
-#             self.screenshot = self.just_screenshot
-#
-#         def thread_run(self, detect_time=3, cb=None, cbargs=None):
-#             logger.info("detect thread running...")
-#             t = Timer(detect_time)
-#             t.start()
-#             while event.wait(detect_time):
-#                 logger.info("detect thread quit")
-#                 return
-#             unpack_screenshot()
-#             if cb:
-#                 logger.info(f"didn't detect green mark ,start running callback with arg:{cbargs}")
-#                 try:
-#                     cb(**cbargs)
-#                 except Exception as e:
-#                     logger.error(f"callback error:{e}")
-#
-#         # wrapper
-#         callback = kwargs.get('callback', None)
-#         cbargs = kwargs.get('cbargs', None)
-#         detect_time = kwargs.get('detect_time', 3.0)
-#
-#         if callback:
-#             logger.info("Green marker detector running...")
-#             pack_screenshot()
-#         # green mark 函数的参数列表
-#         kwarg_key = ['enable', 'mark_mode']
-#         func_kwargs = {key: kwargs[key] for key in kwarg_key if key in kwargs}
-#         if not event.is_set():
-#             func(self, *args, **func_kwargs)
-#
-#         if callback:
-#             thread = threading.Thread(target=thread_run, args=(self, detect_time, callback, cbargs), daemon=True)
-#             thread.start()
-#         return
-#
-#     return wrapper
+# 绿标 HSV 阈值（只读常量，避免每次检测重复创建数组）
+_GREEN_HSV_LOWER = np.array([67, 115, 110])
+_GREEN_HSV_UPPER = np.array([80, 255, 232])
+_GREEN_HSV_LOWER.setflags(write=False)
+_GREEN_HSV_UPPER.setflags(write=False)
 
 
 class GreenMarkState(int, Enum):
@@ -92,31 +27,32 @@ class GreenMarkState(int, Enum):
 
 
 class ExtendGreenMark(GeneralBattle):
-    # 式神名称
-    _shikigami_name = ""
-    # 绿标检测范围，x,y,w,h
-    _green_mark_detect_area: list[int] = None
-    # 式神名称范围，OCR检测出的式神名位置，x,y,w,h
-    _green_mark_click_roi: list[int] = None
     # 绿标消失临界值
     MAX_DISAPPEAR_COUNT = 40
     MAX_DISAPPEAR_TIME = 4
     # 尝试生成绿标的间隔
     GREEN_MARK_INTERVAL = 1
-    # 绿标消失后，screenshot的次数
-    _disappear_count = 0
-    # 绿标消失的时间
-    _disappear_timer = Timer(MAX_DISAPPEAR_TIME)
-    # 判断是否开始检测绿标
-    _state = GreenMarkState.NOT_INIT
-
-    #
 
     def __init__(self, config, device):
         super().__init__(config, device)
         self.super_green_mark = self.green_mark
+        # 运行时状态一律实例属性：类属性 Timer 会被多实例共享，
+        # 一个实例 start/reset/clear 会改变另一个实例的消失计时
+        # 式神名称
+        self._shikigami_name = ""
+        # 绿标检测范围，x,y,w,h
+        self._green_mark_detect_area: list[int] = None
+        # 式神名称范围，OCR检测出的式神名位置，x,y,w,h
+        self._green_mark_click_roi: list[int] = None
+        # 绿标消失后，screenshot的次数
+        self._disappear_count = 0
+        # 绿标消失的时间
+        self._disappear_timer = Timer(self.MAX_DISAPPEAR_TIME)
+        # 判断是否开始检测绿标
+        self._state = GreenMarkState.NOT_INIT
 
-    def init_green_mark_from_cfg(self, names: str = None, green_mark_type: GreenMarkType = None):
+    def init_green_mark_from_cfg(self, names: str = None,
+                                 green_mark_type: GreenMarkType = GreenMarkType.GREEN_MAIN):
         self._shikigami_name = names
         if self._shikigami_name is None or self._shikigami_name == "":
             # 使用默认的绿标模式
@@ -136,19 +72,10 @@ class ExtendGreenMark(GeneralBattle):
         self.start_green_mark()
         return
 
-    # @green_marker_detector
-    # def ex_green_mark(self, enable=True, mark_mode=GreenMarkType.GREEN_MAIN):
-    #     if not enable:
-    #         return
-    #     return self.super_green_mark(enable=enable, mark_mode=mark_mode)
-    #
-    # def ex_green_mark_3_retry(self, enable=True, mark_mode=GreenMarkType.GREEN_MAIN):
-    #     if not enable:
-    #         return
-    #     return self.ex_green_mark(enable=enable, mark_mode=mark_mode, detect_time=3, callback=self.super_green_mark,
-    #                               cbargs={'enable': enable, 'mark_mode': mark_mode})
 
     def generate_green_mark_area(self, mark_mode: GreenMarkType = GreenMarkType.GREEN_MAIN):
+        if mark_mode is None:
+            mark_mode = GreenMarkType.GREEN_MAIN
         result = None
         logger.info(mark_mode.name)
         match mark_mode:
@@ -170,7 +97,21 @@ class ExtendGreenMark(GeneralBattle):
             case GreenMarkType.GREEN_MAIN:
                 result = self.C_GREEN_MAIN
                 logger.info("Green main")
+        if result is None:
+            logger.error(f'Unknown green mark mode {mark_mode}, fall back to GREEN_MAIN')
+            result = self.C_GREEN_MAIN
         return result
+
+    def ex_green_mark_3_retry(self, enable: bool = False,
+                              mark_mode: GreenMarkType = GreenMarkType.GREEN_MAIN):
+        """
+        兼容入口：旧实现（带检测线程重试）已移除，这里只委托 GeneralBattle.green_mark。
+        change_green_mark() 会把 obj.green_mark 替换为本方法，
+        本方法经 __init__ 捕获的 super_green_mark 调用原实现，不会递归。
+        """
+        if not enable:
+            return
+        return self.super_green_mark(enable=enable, mark_mode=mark_mode)
 
     def detect_name_position(self, img, names: str) -> list[int]:
         def similarity(txt1, txt2):
@@ -178,21 +119,31 @@ class ExtendGreenMark(GeneralBattle):
             txtset2 = set(txt2)
             intersection = txtset1.intersection(txtset2)
             union = txtset1.union(txtset2)
+            if not union:
+                return 0.0
             return len(intersection) / len(union)
 
-        name_list = names.split(',')
+        if not names:
+            return None
+        name_list = [name for name in names.split(',') if name]
+        if not name_list:
+            return None
+        # 此处为了获取到OCR模型，随机选择一个了RuleOcr对象，可以使用任意的RuleOcr对象
+        # 同一截图对每个名字重复 OCR 没有意义，只识别一次（名字顺序仍为优先级）
+        res_list = self.O_EXP_50.model.detect_and_ocr(img, 0.7)
+        # 增加日志输出，方便纠错
+        output = [item.ocr_text for item in res_list]
+        logger.info(f"detect res_list:{output}")
         for name in name_list:
-            # 此处为了获取到OCR模型，随机选择一个了RuleOcr对象，可以使用任意的RuleOcr对象
-            res_list = self.O_EXP_50.model.detect_and_ocr(img, 0.7)
-            # 增加日志输出，方便纠错
-            output = [item.ocr_text for item in res_list]
-            logger.info(f"detect res_list:{output}")
-            res = [item for item in res_list if similarity(item.ocr_text, name) > 0.5]
-            res = sorted(res, key=lambda x: x.score)
-            if len(res) <= 0:
+            candidates = [(similarity(item.ocr_text, name), item.score, item)
+                          for item in res_list if item.ocr_text]
+            candidates = [c for c in candidates if c[0] > 0.5]
+            if not candidates:
                 continue
-            box = res[0].box
-            logger.info(f"detect{res[0].ocr_text} with name:{name} in {box}")
+            # 相似度优先、同相似度下选 OCR 置信度最高者（score 越高越好）
+            best = max(candidates, key=lambda c: (c[0], c[1]))
+            box = best[2].box
+            logger.info(f"detect{best[2].ocr_text} with name:{name} in {box}")
             # 经实验，点击式神名称位置，可能点击不到，故此做一个修正
             offset = [5, 30, -10, 0]
             # x,y,w,h
@@ -212,37 +163,31 @@ class ExtendGreenMark(GeneralBattle):
         """
         if roi is None:
             return [0, 0, 1280, 720]
-        result = [0, 0, 0, 0]
         if margin is None:
             margin = [160, 40, 20, 80]
-        result[0] = x if (x := roi[0] - margin[3]) > 0 else 0
-        result[1] = y if (y := roi[1] - margin[0]) > 0 else 0
-        result[2] = w if (w := roi[2] + margin[1] + margin[3]) + x <= 1280 else 1280 - x
-        result[3] = h if (h := roi[3] + margin[0] + margin[2]) + y <= 720 else 720 - y
-        return result
+        # 先把扩张后的区域与屏幕求交集再算宽高：
+        # 旧写法只裁剪起点、宽高仍按未裁剪的 x/y 计算，靠左/上边缘时区域会越界
+        x1 = min(1280, max(0, roi[0] - margin[3]))
+        y1 = min(720, max(0, roi[1] - margin[0]))
+        x2 = min(1280, max(0, roi[0] + roi[2] + margin[1]))
+        y2 = min(720, max(0, roi[1] + roi[3] + margin[2]))
+        return [x1, y1, max(0, x2 - x1), max(0, y2 - y1)]
 
     def detect_green_mark(self, img=None, area=None):
-        def init_green_marker_roi(roi):
-            self.I_GREEN_MARKER.roi_back = roi
-            self.I_GREEN_MARKER_LEFT_TOP.roi_back = roi
-            self.I_GREEN_MARKER_BOTTOM.roi_back = roi
-
-        # 初始化绿标相关变量的roi信息
+        # 确定本次检测的 roi（纯计算，不写共享规则）
         if area is not None:
-            init_green_marker_roi(area)
+            roi = area
         elif self._green_mark_detect_area is not None:
-            init_green_marker_roi(self._green_mark_detect_area)
+            roi = self._green_mark_detect_area
         else:
-            init_green_marker_roi((0, 0, 1280, 720))
+            roi = (0, 0, 1280, 720)
 
         if img is not None:
             self.device.image = img
 
         def detect_green_marker_base(image):
             hsv_image = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
-            lower_green = np.array([67, 115, 110])
-            upper_green = np.array([80, 255, 232])
-            mask = cv2.inRange(hsv_image, lower_green, upper_green)
+            mask = cv2.inRange(hsv_image, _GREEN_HSV_LOWER, _GREEN_HSV_UPPER)
             result = cv2.bitwise_and(image, image, mask=mask)
             # 伤害数字，御魂生效后弹出会遮挡绿标信息，目前的策略：尽量的延长检测到绿标的时间
             res = (self.I_GREEN_MARKER_LEFT_TOP.match(result)
@@ -250,9 +195,17 @@ class ExtendGreenMark(GeneralBattle):
                    or self.I_GREEN_MARKER.match(result))
             return res
 
-        if detect_green_marker_base(self.device.image):
-            return True
-        return False
+        # roi_back 是共享资产：临时赋值、检测后在 finally 还原，
+        # 避免一次带 area 的调用污染后续所有绿标检测区域
+        rules = (self.I_GREEN_MARKER, self.I_GREEN_MARKER_LEFT_TOP, self.I_GREEN_MARKER_BOTTOM)
+        saved_roi_backs = [rule.roi_back for rule in rules]
+        try:
+            for rule in rules:
+                rule.roi_back = list(roi)
+            return bool(detect_green_marker_base(self.device.image))
+        finally:
+            for rule, saved in zip(rules, saved_roi_backs):
+                rule.roi_back = saved
 
     def green_mark_screenshot(self, callback=None):
         """
@@ -290,7 +243,11 @@ class ExtendGreenMark(GeneralBattle):
                 self._disappear_timer.reset()
                 self._disappear_count = 0
                 if callback is not None:
-                    callback()
+                    # 回调只是附加通知，其异常不应中断截图/绿标检测流程
+                    try:
+                        callback()
+                    except Exception:
+                        logger.exception('Green mark callback failed')
         return self.device.image
 
     def need_green_mark(self):
@@ -314,11 +271,14 @@ class ExtendGreenMark(GeneralBattle):
         """
         if area is None:
             area = self._green_mark_click_roi
-        if area is None:
-            logger.warn("Green Mark with area None,give up")
+        if area is None or area[2] <= 0 or area[3] <= 0:
+            logger.warning("Green Mark with area None,give up")
             return False
-        self.C_GREEN_MARK_AREA.roi_front = area
-        if self.click(self.C_GREEN_MARK_AREA, interval=interval):
+        # 用局部 RuleClick 承载本次区域（name 沿用共享规则以保持 interval 计时语义），
+        # 不再把 area 写回共享的 C_GREEN_MARK_AREA.roi_front
+        click_rule = RuleClick(roi_front=list(area), roi_back=tuple(area),
+                               name=self.C_GREEN_MARK_AREA.name)
+        if self.click(click_rule, interval=interval):
             # NOTE 防止式神死亡导致的连续点击，程序退出
             self.device.click_record_clear()
             logger.info(f"green mark with area:{area}")

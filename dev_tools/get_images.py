@@ -27,21 +27,29 @@ class GetAnimation(BaseTask):
         return save_folder
 
     def run_screenshot(self):
-        self.config.model.script.device.screenshot_method = ScreenshotMethod.WINDOW_BACKGROUND
-        run_timer = Timer(3)
-        sho_timer = Timer(0.1)
-        run_timer.start()
-        sho_timer.start()
-        save_images = {}
-        while 1:
-            if run_timer.reached():
-                break
-            if sho_timer.reached():
-                sho_timer.reset()
-                image = self.device.screenshot_window_background()
-                # image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-                image = highlight(image)
-                time_now1 = int(time.time() * 1000)
-                save_images[time_now1] = image
-        for time_now, image in save_images.items():
-            cv2.imwrite(str(self.save_folder / f'all{time_now}.png'), image)
+        device_config = self.config.model.script.device
+        original_method = device_config.screenshot_method
+        device_config.screenshot_method = ScreenshotMethod.WINDOW_BACKGROUND
+        try:
+            run_timer = Timer(3)
+            sho_timer = Timer(0.1)
+            run_timer.start()
+            sho_timer.start()
+            save_images = {}
+            while 1:
+                if run_timer.reached():
+                    break
+                if sho_timer.reached():
+                    sho_timer.reset()
+                    image = self.device.screenshot_window_background()
+                    # image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+                    image = highlight(image)
+                    time_now1 = int(time.time() * 1000)
+                    save_images[time_now1] = image
+                # 轮询间短暂休眠，避免 3 秒采集期空转占满 CPU
+                time.sleep(0.05)
+            for time_now, image in save_images.items():
+                cv2.imwrite(str(self.save_folder / f'all{time_now}.png'), image)
+        finally:
+            # 恢复原截图方式：配置对象会被后续任务复用，不能遗留切换
+            device_config.screenshot_method = original_method

@@ -16,38 +16,32 @@ class Add(QObject):
         super(Add, self).__init__()
 
 
+    def _json_file_names(self, include_template: bool) -> list:
+        """
+        获取排序后的配置名，包含模板时将模板置于首位
+        """
+        config_path = Path.cwd() / 'config'
+        names = [
+            path.stem for path in config_path.glob('*.json')
+            if include_template or path.stem != 'template'
+        ]
+        return sorted(names, key=lambda name: (name != 'template', name))
+
     @Slot(result="QVariantList")
     def all_script_files(self) -> list:
         """
-        获取所有的脚本文件 除了tmplate
+        获取除模板外的所有脚本文件
         :return: ['oas1', 'oas2']
         """
-        # 获取某个路径的所有json文件名
-        config_path = Path.cwd() / 'config'
-        json_files = config_path.glob('*.json')
-        result = []
-        for json in json_files:
-            if json.stem == 'template':
-                continue
-            result.append(json.stem)
-        return result
+        return self._json_file_names(include_template=False)
 
     @Slot(result="QVariantList")
     def all_json_file(self) -> list:
         """
-        获取所有的json文件
-        :return: ['oas1', 'oas2']
+        获取所有的json文件，模板置于首位
+        :return: ['template', 'oas1', 'oas2']
         """
-        # 获取某个路径的所有json文件名
-        config_path = Path.cwd() / 'config'
-        json_files = config_path.glob('*.json')
-        result = []
-        for json in json_files:
-            if json.stem == 'template':
-                result.insert(0, json.stem)
-            else:
-                result.append(json.stem)
-        return result
+        return self._json_file_names(include_template=True)
 
 
     @Slot(str, str)
@@ -58,16 +52,23 @@ class Add(QObject):
         :param template:
         :return:
         """
-        config_path = Path.cwd() / 'config'
-        template_path = config_path / f'{template}.json'
-        file_path = config_path / f'{file}.json'
-        if file_path.exists():
-            logger.error(f'{file_path} is exists')
+        # 与服务端共用配置名校验，防止 ../ 等越界写
+        from module.server.config_manager import ConfigManager
+        try:
+            file_path = ConfigManager._config_file_path(file)
+            template_path = ConfigManager._config_file_path(template)
+        except Exception:
+            logger.exception(f'Invalid config name: {file}')
             return
-
         with open(template_path, 'r', encoding='utf-8') as f:
             template_content = f.read()
-        with open(file_path, 'w', encoding='utf-8') as f:
+        try:
+            # 独占创建，避免检查后被并发创建覆盖
+            f = open(file_path, 'x', encoding='utf-8')
+        except FileExistsError:
+            logger.error(f'{file_path} is exists')
+            return
+        with f:
             f.write(template_content)
         logger.info(f'copy {template_path} to {file_path}')
 

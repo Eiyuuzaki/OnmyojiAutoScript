@@ -1,7 +1,7 @@
 import re
-import time
 from module.logger import logger
 from module.base.timer import Timer
+from module.exception import GameStuckError
 from tasks.SixRealms.moon_sea.skills import MoonSeaSkills
 
 
@@ -12,7 +12,11 @@ class MoonSeaL101(MoonSeaSkills):
         self.wait_animate_stable(self.C_STORE_ANIMATE_KEEP, timeout=2)
         self.wait_until_appear(self.I_STORE_STABLE_FLAG)
         buy_try: int = 0
+        buy_timeout = Timer(60).start()
         while 1:
+            if buy_timeout.reached():
+                logger.warning('Buy skill 101 timed out')
+                return False
             self.screenshot()
             if self.appear_then_click(self.I_UI_CONFIRM_SAMLL, interval=1.5):
                 break
@@ -39,26 +43,28 @@ class MoonSeaL101(MoonSeaSkills):
         # 只会点击一次
         logger.info('Refresh store')
         text = self.O_STORE_REFRESH_TIME.ocr(self.device.image)
-        matches = re.search(f"剩\d+次", text)
+        matches = re.search(r"剩(\d+)次", text or "")
         if matches:
-            refresh_time = int(matches.group()[1])
+            refresh_time = int(matches.group(1))
             logger.info(f'Refresh time: {refresh_time}')
             if refresh_time <= 0:
                 logger.warning('Refresh time is 0')
                 return False
-        cnt_refresh = 0
-        # while 1:
-        #     self.screenshot()
-        #     if self.appear(self.I_UI_CONFIRM):
-        #         break
-        #     if self.appear_then_click(self.I_STORE_REFRESH, interval=1.5):
-        #         cnt_refresh += 1
-        #         continue
-        #     if cnt_refresh >= 1:
-        #         return False
-        # self.ui_click_until_disappear(self.I_UI_CONFIRM, interval=2)
-        # self.wait_until_appear(self.I_STORE_EXIT)
-        self.appear_then_click(self.I_STORE_REFRESH, interval=1.5)
+        # 先清掉残留的确认框，避免把旧确认框误判成刷新成功
+        self.screenshot()
+        if self.appear(self.I_UI_CONFIRM):
+            self.ui_click_until_disappear(self.I_UI_CONFIRM, interval=1)
+        # 点击刷新并等待确认框出现；点击或等待失败都返回 False
+        refresh_timeout = Timer(60).start()
+        while 1:
+            if refresh_timeout.reached():
+                logger.warning('Refresh store timed out')
+                return False
+            self.screenshot()
+            if self.appear(self.I_UI_CONFIRM):
+                break
+            if self.appear_then_click(self.I_STORE_REFRESH, interval=1.5):
+                continue
         self.wait_until_stable(self.I_UI_CONFIRM, timeout=Timer(2, count=10))
         logger.info('Refresh store done')
         return True
@@ -71,7 +77,10 @@ class MoonSeaL101(MoonSeaSkills):
         if self.appear(self.I_UI_CANCEL):
             # 有时候点击进入商店太快了，就进入会选随机的一个
             self.ui_click_until_disappear(self.I_UI_CANCEL, interval=1)
+        purchase_timeout = Timer(300).start()
         while 1:
+            if purchase_timeout.reached():
+                raise GameStuckError('Island 101 purchasing timed out')
             self.screenshot()
             coin = self.O_COIN_NUM.ocr(self.device.image)
             if coin < 300:
@@ -84,14 +93,19 @@ class MoonSeaL101(MoonSeaSkills):
             if self.appear(self.I_UI_CONFIRM):
                 self.ui_click_until_disappear(self.I_UI_CONFIRM, interval=1)
             if self.appear(self.I_STORE_SKILL_101):
-                self.buy_skill_101()
+                if not self.buy_skill_101():
+                    logger.warning('Purchase failed; leaving store')
+                    break
             elif coin < 400:
                 break
             elif not self.refresh_store():
                 break
 
         logger.info('Finish purchase skill 101')
+        exit_timeout = Timer(60).start()
         while 1:
+            if exit_timeout.reached():
+                raise GameStuckError('Island 101 store exit timed out')
             self.screenshot()
             if self.in_main():
                 break

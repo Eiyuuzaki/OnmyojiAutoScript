@@ -1,14 +1,10 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-import re
-import time
-
 from module.logger import logger
 
-from tasks.GameUi.page import page_main, page_guild, page_mall
+from tasks.GameUi.page import page_mall
 from tasks.GameUi.game_ui import GameUi
-from tasks.Component.Buy.buy import Buy
 from tasks.RichMan.assets import RichManAssets
 
 
@@ -107,8 +103,12 @@ class MallNavbar(GameUi, RichManAssets):
             6: self.O_MALL_RESOURCE_6,
             7: self.O_MALL_RESOURCE_7,
         }
+        ocr_rule = match.get(index)
+        if ocr_rule is None:
+            logger.warning(f'Invalid mall resource index: {index}')
+            return 0
         self.screenshot()
-        result = match[index].ocr(self.device.image)
+        result = ocr_rule.ocr(self.device.image)
         # match = re.search(r'\d+', result)
         # result = int(match.group())
         if not isinstance(result, int):
@@ -136,8 +136,12 @@ class MallNavbar(GameUi, RichManAssets):
             4: self.O_LEGACY_MALL_RESOURCE_4,
         }
 
+        ocr_rule = match.get(index)
+        if ocr_rule is None:
+            logger.warning(f'Invalid legacy mall resource index: {index}')
+            return False
         self.screenshot()
-        result = match[index].ocr(self.device.image)
+        result = ocr_rule.ocr(self.device.image)
 
         if not isinstance(result, int):
             logger.warning(f'Get mall resource {index} error, result: {result}')

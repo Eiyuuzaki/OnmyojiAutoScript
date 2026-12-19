@@ -2,7 +2,6 @@
 # @author runhey
 # github https://github.com/runhey
 from cached_property import cached_property
-from datetime import datetime
 from time import sleep
 
 
@@ -22,10 +21,8 @@ from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleCon
 from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
 from tasks.GameUi.game_ui import GameUi
 from tasks.GameUi.page import page_main, page_shikigami_records
-from tasks.MetaDemon.config import MetaDemon, DefaultStrategy, Strategy
+from tasks.MetaDemon.config import Strategy
 from tasks.MetaDemon.assets import MetaDemonAssets
-from tasks.Restart.assets import RestartAssets
-from tasks.ActivityShikigami.assets import ActivityShikigamiAssets
 
 
 
@@ -45,9 +42,9 @@ class Star56(GameUi, MetaDemonAssets):
             return True
         return False
 
-    def hp_threshold_low(self, image):
+    def hp_threshold_low(self):
         """
-        @param image:
+        基于当前截图判断（appear 使用 device.image）
         @return: 血量小于阈值返回True
         """
         return self.appear(self.I_STAR56_HP_THRESHOLD_F) and not self.appear(self.I_STAR56_HP_THRESHOLD_T)
@@ -128,6 +125,9 @@ class ScriptTask(RightActivity, Battle, GeneralBattle, SwitchSoul, Star56):
                 logger.info('Try to battle boss from self')
                 self.click(self.I_BOSS_EMPTY, interval=1.5)
                 battle_processing = True
+                # click 不刷新截图：等详情页出现并刷新后再判断星级，避免用点击前页面误判
+                self.wait_until_appear(self.I_BATTLE_DEMON, wait_time=5)
+                self.screenshot()
                 if self.is_star56():
                     is_hard_boss = True
             # 看别人的是否给我共享鬼王
@@ -168,7 +168,7 @@ class ScriptTask(RightActivity, Battle, GeneralBattle, SwitchSoul, Star56):
                     if not detect_full_name:
                         detect_full_name = ''
                     group_team = self.get_group_team(detect_full_name)
-                    if self.hp_threshold_low(self.device.image):
+                    if self.hp_threshold_low():
                         logger.info('Hp threshold low')
                         target_group_team = group_team[2:4]
                     else:
@@ -200,9 +200,15 @@ class ScriptTask(RightActivity, Battle, GeneralBattle, SwitchSoul, Star56):
         raise TaskEnd
 
     def current_exhaustion(self) -> int:
-        self.screenshot()
-        cu, res, total = self.O_MD_EXHAUSTION.ocr(self.device.image)
-        return int(cu)
+        """疲劳值；OCR 失败返回 -1（DigitCounter 失败为 (0,0,0)，total=0 即识别失败，
+        与真实疲劳 0 区分：真实读数形如 61/100，total 必大于 0）"""
+        for _ in range(2):
+            self.screenshot()
+            cu, res, total = self.O_MD_EXHAUSTION.ocr(self.device.image)
+            if total > 0:
+                return int(cu)
+        logger.warning('Exhaustion OCR failed, treat fatigue as unknown')
+        return -1
 
     def buy_tea(self):
         pass
@@ -300,7 +306,8 @@ class ScriptTask(RightActivity, Battle, GeneralBattle, SwitchSoul, Star56):
         self.boss_mark_reset()
         with battle_wait_strategy(**strategies), battle_wait_options(**options):
             win = self.battle_wait()
-        logger.info(f'Battle boss win: {win}, current count: {runtime.pub_ctx.per_task.count}')
+        count = runtime.pub_ctx.per_task.count if runtime.pub_ctx else 0
+        logger.info(f'Battle boss win: {win}, current count: {count}')
         return win
 
     # ------------------------------------------------------------------------------------------------------------------

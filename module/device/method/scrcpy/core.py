@@ -40,6 +40,24 @@ class ScrcpyCore(Connection):
     _scrcpy_stream_loop_thread = None
     _scrcpy_resolution: t.Tuple[int, int] = (1280, 720)
 
+    def __init__(self, *args, **kwargs):
+        # Instance attributes, class attributes above only serve as defaults
+        # for objects created without __init__.
+        # Device.__init__ may retry super().__init__(), stop the previous
+        # server first to avoid leaking sockets and the stream thread.
+        if '_scrcpy_control_socket_lock' in self.__dict__:
+            self._scrcpy_server_stop()
+        self._scrcpy_last_frame: t.Optional[np.ndarray] = None
+        self._scrcpy_last_frame_time: float = 0.
+        self._scrcpy_alive: bool = False
+        self._scrcpy_server_stream: t.Optional[_AdbStreamConnection] = None
+        self._scrcpy_video_socket: t.Optional[socket.socket] = None
+        self._scrcpy_control_socket: t.Optional[socket.socket] = None
+        self._scrcpy_control_socket_lock = threading.Lock()
+        self._scrcpy_stream_loop_thread = None
+        self._scrcpy_resolution: t.Tuple[int, int] = (1280, 720)
+        super().__init__(*args, **kwargs)
+
     @cached_property
     def _scrcpy_control(self) -> ControlSender:
         return ControlSender(self)
@@ -49,7 +67,7 @@ class ScrcpyCore(Connection):
 
         logger.hr('Scrcpy init')
         logger.info(f'pushing {self.config.SCRCPY_FILEPATH_LOCAL}')
-        self.adb_push(self.config.SCRCPY_FILEPATH_LOCAL, self.config.SCRCPY_FILEPATH_REMOTE)
+        self.adb_push_atomic(self.config.SCRCPY_FILEPATH_LOCAL, self.config.SCRCPY_FILEPATH_REMOTE)
 
         self._scrcpy_alive = False
         self.scrcpy_ensure_running()
@@ -58,6 +76,31 @@ class ScrcpyCore(Connection):
         if not self._scrcpy_alive:
             with self._scrcpy_control_socket_lock:
                 self._scrcpy_server_start()
+
+    def _scrcpy_recv_exact(self, size: int, timeout: float = 3.) -> bytes:
+        """
+        Receive exactly `size` bytes from video socket before timeout.
+
+        Raises:
+            ScrcpyError:
+        """
+        if self._scrcpy_video_socket is None:
+            raise ScrcpyError('Video socket is not connected')
+        deadline = time.monotonic() + timeout
+        ret = bytearray()
+        while len(ret) < size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ScrcpyError('Receive scrcpy video header timeout')
+            self._scrcpy_video_socket.settimeout(remaining)
+            try:
+                chunk = self._scrcpy_video_socket.recv(size - len(ret))
+            except socket.timeout as e:
+                raise ScrcpyError('Receive scrcpy video header timeout') from e
+            if not chunk:
+                raise ScrcpyError('Scrcpy video stream disconnected')
+            ret.extend(chunk)
+        return bytes(ret)
 
     def _scrcpy_server_start(self):
         """
@@ -107,8 +150,8 @@ class ScrcpyCore(Connection):
                 break
             except AdbError:
                 sleep(0.1)
-        dummy_byte = self._scrcpy_video_socket.recv(1)
-        if not len(dummy_byte) or dummy_byte != b"\x00":
+        dummy_byte = self._scrcpy_recv_exact(1)
+        if dummy_byte != b"\x00":
             raise ScrcpyError('Did not receive Dummy Byte from video stream')
 
         logger.info('Create control socket')
@@ -117,13 +160,15 @@ class ScrcpyCore(Connection):
         )
 
         logger.info('Fetch device info')
-        device_name = self._scrcpy_video_socket.recv(64).decode("utf-8").rstrip("\x00")
+        device_name = self._scrcpy_recv_exact(64).decode("utf-8", errors="replace").rstrip("\x00")
         if len(device_name):
             logger.attr('Scrcpy Device', device_name)
         else:
             raise ScrcpyError('Did not receive Device Name')
-        ret = self._scrcpy_video_socket.recv(4)
+        ret = self._scrcpy_recv_exact(4)
         self._scrcpy_resolution = struct.unpack(">HH", ret)
+        if self._scrcpy_resolution[0] <= 0 or self._scrcpy_resolution[1] <= 0:
+            raise ScrcpyError(f'Invalid scrcpy resolution: {self._scrcpy_resolution}')
         logger.attr('Scrcpy Resolution', self._scrcpy_resolution)
 
         self._scrcpy_video_socket.setblocking(False)
@@ -134,10 +179,13 @@ class ScrcpyCore(Connection):
             target=self._scrcpy_stream_loop, daemon=True
         )
         self._scrcpy_stream_loop_thread.start()
+        timeout = Timer(3).start()
         while 1:
-            if self._scrcpy_stream_loop_thread is not None and self._scrcpy_stream_loop_thread.is_alive():
-                break
-            self.sleep(0.001)
+            if timeout.reached():
+                raise ScrcpyError('Start scrcpy stream loop timeout')
+            if self._scrcpy_stream_loop_thread is None or not self._scrcpy_stream_loop_thread.is_alive():
+                raise ScrcpyError('_scrcpy_stream_loop_thread died')
+            break
 
         logger.info('Scrcpy server is up')
 
@@ -154,34 +202,55 @@ class ScrcpyCore(Connection):
         if self._scrcpy_server_stream is not None:
             try:
                 self._scrcpy_server_stream.close()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f'Failed to close scrcpy server stream: {e}')
+            finally:
+                self._scrcpy_server_stream = None
 
         if self._scrcpy_control_socket is not None:
             try:
                 self._scrcpy_control_socket.close()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f'Failed to close scrcpy control socket: {e}')
+            finally:
+                self._scrcpy_control_socket = None
 
         if self._scrcpy_video_socket is not None:
             try:
                 self._scrcpy_video_socket.close()
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning(f'Failed to close scrcpy video socket: {e}')
+            finally:
+                self._scrcpy_video_socket = None
+
+        stream_loop_thread = self._scrcpy_stream_loop_thread
+        if stream_loop_thread is not None and stream_loop_thread is not threading.current_thread():
+            stream_loop_thread.join(timeout=2)
+        self._scrcpy_stream_loop_thread = None
 
         logger.info('Scrcpy server stopped')
 
-    def _scrcpy_receive_from_server_stream(self):
+    def _scrcpy_receive_from_server_stream(self) -> bytes:
         if self._scrcpy_server_stream is not None:
             try:
                 return self._scrcpy_server_stream.conn.recv(4096)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.error(e)
+        return b''
 
     def _scrcpy_stream_loop(self) -> None:
         """
         Core loop for video parsing
         """
+        try:
+            self._scrcpy_stream_loop_impl()
+        finally:
+            # 仅当退出线程仍是登记线程时才清标志：stop() join 超时后旧线程
+            # 延迟退出时，登记已被置 None 或换成新线程，避免覆盖新一轮 True
+            if self._scrcpy_stream_loop_thread is threading.current_thread():
+                self._scrcpy_alive = False
+
+    def _scrcpy_stream_loop_impl(self) -> None:
         try:
             from av.codec import CodecContext
             from av.error import InvalidDataError
@@ -191,10 +260,15 @@ class ScrcpyCore(Connection):
             raise RequestHumanTakeover
 
         codec = CodecContext.create("h264", "r")
+        video_socket = self._scrcpy_video_socket
+        if video_socket is None:
+            return
         while self._scrcpy_alive:
             try:
-                raw_h264 = self._scrcpy_video_socket.recv(0x10000)
+                raw_h264 = video_socket.recv(0x10000)
                 if raw_h264 == b"":
+                    if not self._scrcpy_alive:
+                        return
                     raise ScrcpyError("Video stream is disconnected")
                 packets = codec.parse(raw_h264)
                 for packet in packets:
@@ -213,4 +287,6 @@ class ScrcpyCore(Connection):
                     logger.error(f'_scrcpy_stream_loop_thread: {repr(e)}')
                     raise
 
+        if not self._scrcpy_alive:
+            return
         raise ScrcpyError('_scrcpy_stream_loop stopped')

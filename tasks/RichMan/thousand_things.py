@@ -4,8 +4,9 @@
 import time
 
 from module.logger import logger
+from module.base.timer import Timer
 
-from tasks.GameUi.page import page_main, page_travel
+from tasks.GameUi.page import page_travel
 from tasks.GameUi.game_ui import GameUi
 from tasks.RichMan.assets import RichManAssets
 from tasks.RichMan.config import ThousandThings as ConfigThousandThings
@@ -28,7 +29,11 @@ class ThousandThings(GameUi, RichManAssets):
             logger.info('Start Earn Money')
             self.tt_earn_money()
 
+        enter_timeout = Timer(120).start()
         while 1:
+            if enter_timeout.reached():
+                logger.warning('Enter thousand things timeout')
+                return
             self.screenshot()
             if self.appear(self.I_TT_CHECK):
                 break

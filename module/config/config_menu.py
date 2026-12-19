@@ -55,9 +55,12 @@ class ConfigMenu:
 
     @cached_property
     def gui_menu_list(self) -> dict:
-        del self.menu['TaskList']
-        del self.menu['Tools']
-        return self.menu
+        # 缓存独立副本，避免删除或修改共享菜单项
+        return {
+            name: list(items)
+            for name, items in self.menu.items()
+            if name not in ('TaskList', 'Tools')
+        }
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ from time import sleep
 from datetime import timedelta, datetime, time
 from cached_property import cached_property
 
-from module.exception import TaskEnd
+from module.exception import GameStuckError, TaskEnd
 from module.logger import logger
 from module.base.timer import Timer
 
@@ -32,7 +32,10 @@ class ScriptTask(GameUi, SoulsTidyAssets):
         进入到御魂的主界面
         :return:
         """
+        enter_timeout = Timer(60).start()
         while 1:
+            if enter_timeout.reached():
+                raise GameStuckError('SoulsTidy: entering souls page timed out')
             self.screenshot()
             if self.appear(self.I_ST_GREED) and self.appear(self.I_ST_TIDY):
                 break
@@ -68,7 +71,10 @@ class ScriptTask(GameUi, SoulsTidyAssets):
             self.ui_click(self.I_ST_GREED_HABIT, self.I_ST_FEED_NOW)
             logger.info('Feed greed ghost')
             feed_count = 0
+            feed_timeout = Timer(60).start()
             while 1:
+                if feed_timeout.reached():
+                    raise GameStuckError('SoulsTidy: feeding greed ghost timed out')
                 self.screenshot()
                 if self.appear(self.I_ST_UNSELECTED):
                     self.ui_click_until_disappear(self.I_ST_UNSELECTED)
@@ -82,7 +88,10 @@ class ScriptTask(GameUi, SoulsTidyAssets):
                     continue
             logger.info('Feed greed ghost done')
         # 关闭贪吃鬼, 进入奉纳
+        close_timeout = Timer(60).start()
         while 1:
+            if close_timeout.reached():
+                raise GameStuckError('SoulsTidy: closing greed ghost timed out')
             self.screenshot()
             if self.appear(self.I_ST_CAT):
                 # 出现招财猫
@@ -104,13 +113,19 @@ class ScriptTask(GameUi, SoulsTidyAssets):
             """
             logger.hr('Enter bongna')
             # 确保已弃置界面
+            abandoned_timeout = Timer(60).start()
             while 1:
+                if abandoned_timeout.reached():
+                    raise GameStuckError('SoulsTidy: selecting abandoned souls timed out')
                 self.screenshot()
                 if self.appear(self.I_ST_ABANDONED_SELECTED):
                     break
                 self.click(self.I_ST_ABANDONED_SELECTED, interval=1.5)
             # 确保是按照等级来排序的
+            sort_timeout = Timer(60).start()
             while 1:
+                if sort_timeout.reached():
+                    raise GameStuckError('SoulsTidy: sorting souls timed out')
                 self.screenshot()
                 if self.ocr_appear(self.O_ST_SORT_LEVEL_1):
                     break
@@ -124,7 +139,11 @@ class ScriptTask(GameUi, SoulsTidyAssets):
                     continue
             logger.info('Sort by level')
             # 开始奉纳
+            # 奉纳数量不定，用无进展超时：成功奉纳一次后重置
+            bongna_progress_timeout = Timer(300).start()
             while 1:
+                if bongna_progress_timeout.reached():
+                    raise GameStuckError('SoulsTidy: no donation progress for 300 seconds')
                 if (self.wait_until_appear(self.I_ST_SOUL_STACK, wait_time=2) or
                         self.wait_until_appear(self.I_ST_SOUL_STACK_1, wait_time=2)):
                     # 方式1. 御魂堆叠奉纳
@@ -162,7 +181,11 @@ class ScriptTask(GameUi, SoulsTidyAssets):
                     logger.warning('Donate button not appear, skip')
                     continue
                 # 点击奉纳 及收取奖励
+                donate_clicked = False
+                donate_timeout = Timer(300).start()
                 while 1:
+                    if donate_timeout.reached():
+                        raise GameStuckError('SoulsTidy: donation/reward flow timed out')
                     self.screenshot()
                     if self.appear_then_click(self.I_UI_CONFIRM, interval=0.5):
                         continue
@@ -185,10 +208,13 @@ class ScriptTask(GameUi, SoulsTidyAssets):
                         self.click(self.C_ST_SOUL_OFFERING_REWARD, interval=2)
                         continue
                     if self.appear_then_click(self.I_ST_DONATE, interval=5.5):
+                        donate_clicked = True
                         self.wait_until_appear(self.I_ST_GOLD, True, wait_time=5)
                         continue
                     if not self.appear(self.I_ST_GOLD):
                         break
+                if donate_clicked:
+                    bongna_progress_timeout.reset()
                 logger.info('Donate one')
 
         logger.info('Bongna done')

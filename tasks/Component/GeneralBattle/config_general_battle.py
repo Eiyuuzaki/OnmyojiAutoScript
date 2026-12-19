@@ -2,8 +2,7 @@
 # @author runhey
 # github https://github.com/runhey
 from enum import Enum
-from datetime import datetime, time
-from pydantic import BaseModel, ValidationError, validator, Field
+from pydantic import BaseModel, Field, model_validator
 
 class GreenMarkType(str, Enum):
     GREEN_LEFT1 = 'green_left1'
@@ -28,8 +27,8 @@ class GeneralBattleConfig(BaseModel):
     preset_enable: bool = Field(default=False, description='preset_enable_help')
     # 选哪一个预设组
     preset_group: int = Field(default=1, description='preset_group_help', ge=1, le=7)
-    # 选哪一个队伍
-    preset_team: int = Field(default=1, description='preset_team_help', ge=1, le=5)
+    # 选哪一个队伍（资产只定义了 C_PRESET_TEAM_1..4）
+    preset_team: int = Field(default=1, description='preset_team_help', ge=1, le=4)
     # 是否启动开启buff
     # buff_enable: bool = Field(default=False, description='buff_enable_help')
     # 是否点击觉醒Buff
@@ -56,5 +55,13 @@ class GeneralBattleConfig(BaseModel):
 
     # 是否启动战斗时随机点击或者随机滑动
     random_click_swipt_enable: bool = Field(default=False, description='random_click_swipt_enable_help')
+
+    @model_validator(mode='after')
+    def _check_green_mark_name(self):
+        # 按式神名绿标时必须有名字，否则战斗中无 OCR 匹配目标
+        if self.green_enable and self.green_mark_type == GreenMarkEnum.NAME:
+            if not (self.green_mark_name or '').strip():
+                raise ValueError('green_mark_name must not be empty when green_mark_type is name')
+        return self
 
 

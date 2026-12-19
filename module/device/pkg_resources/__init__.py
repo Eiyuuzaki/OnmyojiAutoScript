@@ -36,6 +36,8 @@ def remove_suffix(s, suffix):
     Returns:
         str, bytes:
     """
+    if not suffix:
+        return s
     return s[:-len(suffix)] if s.endswith(suffix) else s
 
 
@@ -43,6 +45,14 @@ class FakeDistributionObject:
     def __init__(self, dist, version):
         self.dist = dist
         self.version = version
+
+    @property
+    def key(self):
+        return re.sub(r'[-_.]+', '-', self.dist).lower()
+
+    @property
+    def project_name(self):
+        return self.dist
 
     def __str__(self):
         return f'{self.__class__.__name__}({self.dist}={self.version})'
@@ -54,30 +64,36 @@ class PackageCache:
     @cached_property
     def site_packages(self):
         # Just whatever library to locate the `site-packages` directory
-        import requests
-        path = os.path.abspath(os.path.join(requests.__file__, '../../'))
-        return path
+        try:
+            import requests
+            path = os.path.abspath(os.path.join(requests.__file__, '../../'))
+            return path
+        except Exception:
+            import sysconfig
+            return sysconfig.get_paths()['purelib']
 
     @cached_property
     def dict_installed_packages(self):
         """
         Returns:
-            dict: Key: str, package name
+            dict: Key: str, normalized package name
                 Value: FakeDistributionObject
         """
         dic = {}
-        for file in os.listdir(self.site_packages):
+        try:
+            files = os.listdir(self.site_packages)
+        except OSError:
+            return dic
+        for file in files:
             # mxnet_cu101-1.6.0.dist-info
             # adbutils-0.11.0-py3.7.egg-info
-            res = re.match(r'^([a-zA-Z0-9._]+)-([a-zA-Z0-9._]+)-', file)
+            res = re.match(r'^(.+?)-([0-9][a-zA-Z0-9.!+]*)(?:-py[0-9.]+)?\.(?:dist-info|egg-info|egg)$', file)
             if res:
-                version = remove_suffix(res.group(2), '.dist')
-                # version = res.group(2)
                 obj = FakeDistributionObject(
                     dist=res.group(1),
-                    version=version,
+                    version=res.group(2),
                 )
-                dic[obj.dist] = obj
+                dic[obj.key] = obj
 
         return dic
 
@@ -86,24 +102,32 @@ PACKAGE_CACHE = PackageCache()
 
 
 def resource_filename(*args):
-    if args == ("adbutils", "binaries"):
-        path = os.path.abspath(os.path.join(PACKAGE_CACHE.site_packages, *args))
-        return path
+    if len(args) == 2:
+        return os.path.abspath(os.path.join(PACKAGE_CACHE.site_packages, *args))
+    return None
 
 
 def get_distribution(dist):
-    """Return a current distribution object for a Requirement or string"""
-    if dist == 'adbutils':
-        return PACKAGE_CACHE.dict_installed_packages.get(
-            'adbutils',
-            FakeDistributionObject('adbutils', '0.11.0'),
-        )
-    if dist == 'uiautomator2':
-        return PACKAGE_CACHE.dict_installed_packages.get(
-            'uiautomator2',
-            FakeDistributionObject('uiautomator2', '2.16.17'),
-        )
+    """
+    Return a current distribution object for a Requirement or string.
+
+    Raises:
+        DistributionNotFound: If the distribution is not installed,
+            matching the pkg_resources contract instead of returning None.
+    """
+    name = getattr(dist, 'key', None) or getattr(dist, 'project_name', None) or str(dist)
+    key = re.sub(r'[-_.]+', '-', name).lower()
+    obj = PACKAGE_CACHE.dict_installed_packages.get(key)
+    if obj is not None:
+        return obj
+    if key == 'adbutils':
+        return FakeDistributionObject('adbutils', '0.11.0')
+    if key == 'uiautomator2':
+        return FakeDistributionObject('uiautomator2', '2.16.17')
+    raise DistributionNotFound(
+        f'The {name!r} distribution was not found and is required by the application'
+    )
 
 
-class DistributionNotFound(Exception):
+class DistributionNotFound(ImportError):
     pass

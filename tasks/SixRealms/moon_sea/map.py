@@ -28,7 +28,7 @@ class MoonSeaMap(MoonSeaSkills):
 
     @staticmethod
     def contains_any_char(string, chars):
-        return not set(string).isdisjoint(set(chars))
+        return any(char in string for char in chars)
 
     def _marker_boxes(self, kind):
         marker = self.island_markers[kind]
@@ -189,11 +189,15 @@ class MoonSeaMap(MoonSeaSkills):
             logger.warning('Store is not active')
             return False
         cnt_act = 0
+        activation_timeout = Timer(60).start()
         while 1:
+            if activation_timeout.reached():
+                logger.warning('Store activation timeout')
+                return False
             self.screenshot()
             if self.appear(self.I_UI_CONFIRM):
                 self.ui_click_until_disappear(self.I_UI_CONFIRM, interval=2)
-                break
+                return True
             if cnt_act >= 3:
                 logger.warning('Store is not active')
                 return False

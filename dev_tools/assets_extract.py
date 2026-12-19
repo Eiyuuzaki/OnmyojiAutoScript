@@ -2,9 +2,8 @@
 # @author runhey
 # github https://github.com/runhey
 import json
-import numpy as np
+import os
 
-from tqdm.contrib.concurrent import process_map
 from pathlib import Path
 
 from module.logger import logger
@@ -51,9 +50,7 @@ class ImageExtractor:
         self.file = str(Path(file).resolve().relative_to((Path.cwd()).resolve()).as_posix())
         self.image_path = Path(self.file).parent.as_posix()
 
-        self._result = '\n\n\t# Image Rule Assets\n'
-        for item in data:
-            self._result += self.extract_item(item)
+        self._result = '\n\n\t# Image Rule Assets\n' + ''.join(self.extract_item(item) for item in data)
 
     @property
     def result(self) -> str:
@@ -82,9 +79,7 @@ class ClickExtractor:
         click rule 提取
         :param data:  json解析后的数据
         """
-        self._result = '\n\n\t# Click Rule Assets\n'
-        for item in data:
-            self._result += self.extract_item(item)
+        self._result = '\n\n\t# Click Rule Assets\n' + ''.join(self.extract_item(item) for item in data)
 
     @property
     def result(self) -> str:
@@ -111,9 +106,7 @@ class LongClickExtractor:
         long click rule 提取
         :param data:  json解析后的数据
         """
-        self._result = '\n\n\t# Long Click Rule Assets\n'
-        for item in data:
-            self._result += self.extract_item(item)
+        self._result = '\n\n\t# Long Click Rule Assets\n' + ''.join(self.extract_item(item) for item in data)
 
     @property
     def result(self) -> str:
@@ -141,9 +134,7 @@ class SwipeExtractor:
         swipe rule 提取
         :param data:  json解析后的数据
         """
-        self._result = '\n\n\t# Swipe Rule Assets\n'
-        for item in data:
-            self._result += self.extract_item(item)
+        self._result = '\n\n\t# Swipe Rule Assets\n' + ''.join(self.extract_item(item) for item in data)
 
     @property
     def result(self) -> str:
@@ -170,9 +161,7 @@ class OcrExtractor:
         swipe rule 提取
         :param data:  json解析后的数据
         """
-        self._result = '\n\n\t# Ocr Rule Assets\n'
-        for item in data:
-            self._result += self.extract_item(item)
+        self._result = '\n\n\t# Ocr Rule Assets\n' + ''.join(self.extract_item(item) for item in data)
 
     @property
     def result(self) -> str:
@@ -263,20 +252,17 @@ class AssetsExtractor:
 
         self.class_name = f'\nclass {self.task_name}Assets: \n'
 
-        self._result = ''
-        for import_exp in IMPORT_EXP:
-            self._result += import_exp
-        self._result += self.class_name
+        self._result = ''.join(IMPORT_EXP) + self.class_name
 
     def all_json_file(self) -> list:
         """
         获取所有json文件
         :return: json文件（带后缀）列表
         """
-        return [str(x) for x in self.task_path.rglob('*.json') if 'temp' not in str(x)]
+        return sorted(str(x) for x in self.task_path.rglob('*.json') if 'temp' not in str(x))
 
     @classmethod
-    def read_file(cls, file: str) -> list:
+    def read_file(cls, file: str) -> list | dict | None:
         """
         读文件并随带解析
         :param file:
@@ -290,26 +276,33 @@ class AssetsExtractor:
         return data
 
     @classmethod
+    def _first_item(cls, data):
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return data[0]
+        return None
+
+    @classmethod
     def is_image_file(cls, data: list) -> bool:
         """
         判断是不是imagerule 文件
         :param data: 解析后的json数据，是list
         :return:
         """
-        item = data[0]
-        if 'imageName' in item:
-            return True
-        return False
+        item = cls._first_item(data)
+        return item is not None and 'imageName' in item
 
     @classmethod
     def is_click_file(cls, data: list) -> bool:
         """
-        判断是不是clickrule 文件, 我这样的判断是有点不合规的
-        :param data: 解析后的json数据，是list
-        :return:
+        判断是不是clickrule 文件。按特征字段判定而非字段总数：
+        JSON 增加元数据字段时字段数会变，特征判定不受影响。
+        click = 有 roiFront/roiBack/itemName 且无 imageName/duration/mode/keyword
         """
-        item = data[0]
-        return len(item) == 4
+        item = cls._first_item(data)
+        if item is None:
+            return False
+        return ({'itemName', 'roiFront', 'roiBack'} <= set(item)
+                and not ({'imageName', 'duration', 'mode', 'keyword'} & set(item)))
 
     @classmethod
     def is_long_click_file(cls, data: list) -> bool:
@@ -318,22 +311,20 @@ class AssetsExtractor:
         :param data: 解析后的json数据，是list
         :return:
         """
-        item = data[0]
-        if 'duration' in item:
-            return True
-        return False
+        item = cls._first_item(data)
+        return item is not None and 'duration' in item
 
     @classmethod
     def is_swipe_file(cls, data: list) -> bool:
         """
-        判断是不是swipe rule 文件
-        :param data: 解析后的json数据，是list
-        :return:
+        判断是不是swipe rule 文件：有 mode 且无 keyword/duration/imageName
+        （OCR 同样有 mode，靠 keyword 区分；不依赖字段总数）
         """
-        item = data[0]
-        if 'mode' in item and len(item) == 5:
-            return True
-        return False
+        item = cls._first_item(data)
+        if item is None:
+            return False
+        return ('mode' in item
+                and not ({'keyword', 'duration', 'imageName'} & set(item)))
 
     @classmethod
     def is_ocr_file(cls, data: list) -> bool:
@@ -342,10 +333,8 @@ class AssetsExtractor:
         :param data: 解析后的json数据，是list
         :return:
         """
-        item = data[0]
-        if 'keyword' in item:
-            return True
-        return False
+        item = cls._first_item(data)
+        return item is not None and 'keyword' in item
 
     @classmethod
     def is_list_file(cls, data) -> bool:
@@ -360,36 +349,50 @@ class AssetsExtractor:
 
     def write_file(self) -> None:
         """
-        将自身的_resule写入文件
+        将自身的_resule写入文件（同目录临时文件 + 原子替换，中断时
+        不留下截断的 assets.py）
         :return:
         """
-        with open(self.assets_file, 'w', encoding='utf-8', newline='\n') as f:
-            f.write(self._result)
+        tmp = f'{self.assets_file}.tmp'
+        try:
+            with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
+                f.write(self._result)
+            os.replace(tmp, self.assets_file)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
     def extract(self) -> str:
         """
         生成一个assets.py文件
         :return:
         """
-        result = ''
+        parts = []
         for file in self.all_json_file():
             data = self.read_file(file)
             if not data:
                 continue
 
             if self.is_list_file(data):
-                result += ListExtractor(file, data).result
+                parts.append(ListExtractor(file, data).result)
                 continue
             if self.is_image_file(data):
-                result += ImageExtractor(file, data).result
+                parts.append(ImageExtractor(file, data).result)
             elif self.is_click_file(data):
-                result += ClickExtractor(file, data).result
+                parts.append(ClickExtractor(file, data).result)
             elif self.is_long_click_file(data):
-                result += LongClickExtractor(file, data).result
+                parts.append(LongClickExtractor(file, data).result)
             elif self.is_swipe_file(data):
-                result += SwipeExtractor(file, data).result
+                parts.append(SwipeExtractor(file, data).result)
             elif self.is_ocr_file(data):
-                result += OcrExtractor(file, data).result
+                parts.append(OcrExtractor(file, data).result)
+            else:
+                logger.error(f'{file} 无法识别的规则文件类型，已跳过')
+        result = ''.join(parts)
 
         if result == '':
             logger.error(f'There are no resource files under the {self.task_name} task')

@@ -2,6 +2,7 @@
 # @author runhey
 # github https://github.com/runhey
 import csv
+import heapq
 import re
 import difflib
 
@@ -61,34 +62,38 @@ class Answer:
         :return:
         """
         question, options = _normalize(question, options)
-        for index, option in enumerate(options):
-            if option == '其余选项皆对':
-                result_index = index + 1
-                # 缓存问题和答案字符串
-                self._cache_store(question, option, option)
-                logger.debug('Answer strategy: special option hit.')
-                return result_index
         # 1) 优先命中缓存
         cached_index = self._cache_hit(question, options)
         if cached_index is not None:
             return cached_index
-        # 2) 题目命中：精确或相似选项匹配
+        # 2) 题目命中：题库权威优先于“其余选项皆对”捷径
         if question in self.question_answer:
             return self._handle_known_question(question, options)
-        # 3) 相似题：先精确，再相似匹配
+        # 3) 题库未知时，“其余选项皆对”在题库样本中恒为正确答案，可作捷径
+        for index, option in enumerate(options):
+            if option == '其余选项皆对':
+                result_index = index + 1
+                self._cache_store(question, option, option)
+                logger.debug('Answer strategy: special option hit.')
+                return result_index
+        # 4) 相似题：先精确，再相似匹配
         result = self._handle_similar_questions(question, options)
         if result is not None:
             return result
-        # 4) 选项是否存在于答案集合
+        # 5) 选项是否存在于答案集合
         result = self._handle_answer_option_match(question, options)
         if result is not None:
             return result
-        # 5) 完全未知：返回 None
+        # 6) 完全未知：返回 None
         logger.error('Unknown question: %s', question)
         return None
 
+    _cache_max_size = 512
+
     def _cache_store(self, question: str, std_answer: str, chosen: str) -> None:
-        # 更新缓存，便于下一次直接命中
+        # 更新缓存，便于下一次直接命中；缓存有界，避免 OCR 噪声无限增长
+        if question not in self.question_cache and len(self.question_cache) >= self._cache_max_size:
+            self.question_cache.pop(next(iter(self.question_cache)))
         cache = self.question_cache.setdefault(question, set())
         if std_answer:
             cache.add(std_answer)
@@ -136,9 +141,10 @@ class Answer:
                 candidate_scores[key] = candidate_scores.get(key, 0) + 1
         if not candidate_scores:
             return []
-        candidates = sorted(candidate_scores.items(), key=lambda x: x[1], reverse=True)
-        if self.top_n and len(candidates) > self.top_n:
-            candidates = candidates[:self.top_n]
+        if self.top_n and len(candidate_scores) > self.top_n:
+            candidates = heapq.nlargest(self.top_n, candidate_scores.items(), key=lambda x: x[1])
+        else:
+            candidates = sorted(candidate_scores.items(), key=lambda x: x[1], reverse=True)
         scored = []
         for key, _ in candidates:
             score = difflib.SequenceMatcher(None, question, key).ratio()

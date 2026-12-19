@@ -59,4 +59,6 @@ class RequestHumanTakeover(Exception):
     pass
 
 class TaskEnd(Exception):
-    pass
+    def __init__(self, *args, success=True):
+        super().__init__(*args)
+        self.success = success

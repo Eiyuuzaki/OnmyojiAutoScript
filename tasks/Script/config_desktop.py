@@ -1,7 +1,12 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-from pydantic import BaseModel, Field
+import re
+
+from pydantic import BaseModel, Field, field_validator
+
+_WINDOW_POS_RE = re.compile(r'-?\d+,-?\d+')
+_CONTROL_CHAR_RE = re.compile(r'[\x00-\x1f]')
 
 
 class Desktop(BaseModel):
@@ -27,3 +32,23 @@ class Desktop(BaseModel):
     # Restart 遇到桌面客户端时，窗口存在也强制重启（杀进程重拉）
     restart_when_window_exists: bool = Field(
         default=False, description='restart_when_window_exists_help')
+
+    @field_validator('window_pos')
+    @classmethod
+    def validate_window_pos(cls, value):
+        if value is None or value == '':
+            return value
+        if _WINDOW_POS_RE.fullmatch(value) is None:
+            raise ValueError('window_pos must be in "x,y" format, e.g. "0,0" or "660,0"')
+        return value
+
+    @field_validator('game_path', 'profile_dir', 'window_title')
+    @classmethod
+    def validate_no_control_chars(cls, value):
+        # 路径/标题会被下游用于启动进程与窗口操作，拒绝控制字符避免注入面；
+        # 不做 strip、不强制文件存在，保持原有配置语义
+        if value is None:
+            return value
+        if _CONTROL_CHAR_RE.search(str(value)) is not None:
+            raise ValueError('config value must not contain control characters')
+        return value

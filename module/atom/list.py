@@ -2,6 +2,8 @@
 # @author runhey
 # github https://github.com/runhey
 
+from pathlib import Path
+
 import cv2
 import random
 import numpy as np
@@ -32,6 +34,8 @@ class RuleList:
         self.is_ocr = mode == "ocr"
         self.roi_back: list = list(roi_back)
         self.size: list = list(size)
+        if not (self.size[0] > 0 and self.size[1] > 0):
+            raise ValueError(f'size dimensions must both be greater than zero, got {size!r}')
         # 这个表示一个区域中一次所能显示的最大数量
         self.max_show: int = self.roi_back[3] // self.size[1] if self.is_vertical else self.roi_back[2] // self.size[0]
 
@@ -101,6 +105,9 @@ class RuleList:
         # if roi_front is None:
         #     logger.error(f'Not found {name} in {self.array}')
         #     return False
+        if "/" in name or "\\" in name or ".." in name:
+            logger.error(f'Invalid target name: {name!r}')
+            return False
         file = self.folder + "/" + name + ".png"
 
         # 保证匹配的目标 是正确的
@@ -108,7 +115,7 @@ class RuleList:
             if self._target is None or isinstance(self._target, RuleOcr):
                 self._target = RuleImage(roi_front=self.roi_back, roi_back=self.roi_back, method="Template matching", threshold=0.8, file=file)
             # 如果不对的话，就重新构建
-            elif self._target.name != name:
+            elif self._target.name != Path(file).stem.upper():
                 self._target = RuleImage(roi_front=self.roi_back, roi_back=self.roi_back, method="Template matching", threshold=0.8, file=file)
             else:
                 pass
@@ -122,6 +129,7 @@ class RuleList:
         else:
             logger.error(f'Not found {name} in {self.array}')
             return False
+        return True
 
     def targets_check(self, targets: list):
         """
@@ -132,6 +140,8 @@ class RuleList:
         for item in targets:
             if item in self.targets:
                 continue
+            if "/" in item or "\\" in item or ".." in item:
+                raise ValueError(f'Invalid target name: {item!r}')
             # 如果还没有缓存的话就先缓存
             file = self.folder + "/" + item + ".png"
             self.targets[item] = RuleImage(roi_front=self.roi_back, roi_back=self.roi_back,
@@ -145,7 +155,8 @@ class RuleList:
         :return: 如果在当前的显示中，返回可以点击的坐标.如果不是出现就是返回False
         """
         if self.is_image and isinstance(name, str):
-            self.target_check(name)
+            if not self.target_check(name):
+                return False
             appear = self._target.match(image)
             if appear:
                 return self._target.coord()
@@ -173,13 +184,14 @@ class RuleList:
         """
         if self.is_image:
             return False
-        self.target_check(name)
+        if not self.target_check(name):
+            return False
 
         # 开始一次ocr的检测
         boxed_results: list[BoxedResult] = self._target.detect_and_ocr(image)
         if not boxed_results:
             logger.warning(f'Not angy result in image')
-            return 0, 0
+            return 2
 
         # 判断所有的结果，给获取的列表建立引索
         # index_list = self._target.filter(boxed_results, name)
@@ -212,12 +224,12 @@ class RuleList:
                 logger.warning(f'Not found {name} in {self.array}')
                 return 2
 
+            if name not in self.array:
+                logger.warning(f'Target {name!r} not found in array')
+                return 2
+
             start_index = self.array.index(keyword_list[0])
             end_index = self.array.index(keyword_list[-1])
-            if name in keyword_list:
-                distance_start = 0
-                distance_end = 0
-
             current_index = self.array.index(name)
             distance_start = 0
             distance_end = 0

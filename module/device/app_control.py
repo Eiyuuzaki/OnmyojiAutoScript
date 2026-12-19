@@ -28,7 +28,7 @@ class AppControl(Adb, Uiautomator2):
         return package == self.package
 
     def app_start(self):
-        method = self.config.script.device.screenshot_method
+        method = self.config.script.device.control_method
         logger.info(f'App start: {self.package}')
         # if self.config.Emulator_Serial == 'wsa-0':
         #     self.app_start_wsa(display=0)
@@ -38,7 +38,7 @@ class AppControl(Adb, Uiautomator2):
             self.app_start_adb()
 
     def app_stop(self):
-        method = self.config.script.device.screenshot_method
+        method = self.config.script.device.control_method
         logger.info(f'App stop: {self.package}')
         if method in AppControl._app_u2_family:
             self.app_stop_uiautomator2()

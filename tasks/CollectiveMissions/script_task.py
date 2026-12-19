@@ -12,9 +12,10 @@ from module.exception import TaskEnd, RequestHumanTakeover
 from module.logger import logger
 from module.base.timer import Timer
 from module.atom.ocr import RuleOcr
+from module.atom.image import RuleImage
 
 from tasks.GameUi.game_ui import GameUi
-from tasks.GameUi.page import page_main, page_guild
+from tasks.GameUi.page import page_guild
 from tasks.CollectiveMissions.assets import CollectiveMissionsAssets
 
 
@@ -57,7 +58,7 @@ class ScriptTask(GameUi, CollectiveMissionsAssets):
         if current == total == 30:
             logger.warning('Today\'s missions have been completed')
             self.set_next_run(task='CollectiveMissions', success=False, finish=True)
-            raise TaskEnd('CollectiveMissions')
+            raise TaskEnd('CollectiveMissions', success=False)
         #切换为目标任务
         mission_name = self.config.collective_missions.missions_config.missions_select
         self.select_mission(mission_name)
@@ -65,9 +66,10 @@ class ScriptTask(GameUi, CollectiveMissionsAssets):
         mission, index = self.detect_best()
         logger.info(f'Best mission is {mission}')
         logger.info(f'Best mission index is {index}')
+        custom_scheduled = False
         if mission == MC.BL:
-            # 契灵单独处理
-            self._bondling_fairyland(index)
+            # 契灵单独处理（未完成时会自行安排 2 小时后重跑）
+            custom_scheduled = bool(self._bondling_fairyland(index))
         elif mission == MC.FEED:
             # 单独喂一个 N 卡
             self._feed(index)
@@ -89,18 +91,21 @@ class ScriptTask(GameUi, CollectiveMissionsAssets):
             if self.appear_then_click(self.I_UI_BACK_YELLOW, interval=1):
                 continue
 
-        self.set_next_run(task='CollectiveMissions', success=True, finish=True)
+        # 契灵未完成时已设置 2 小时后重跑，不能再被默认成功间隔覆盖
+        if not custom_scheduled:
+            self.set_next_run(task='CollectiveMissions', success=True, finish=True)
         raise TaskEnd('CollectiveMissions')
 
 
-    def detect_one(self, ocr_1: RuleOcr, ocr_2: RuleOcr) -> MC:
+    def detect_one(self, ocr_1: RuleOcr, ocr_2: RuleOcr, screenshot: bool = True) -> MC:
         """
         检测某一个位置是什么的任务
         :param ocr_1:
         :param ocr_2:
         :return:
         """
-        self.screenshot()
+        if screenshot:
+            self.screenshot()
         result_1 = ocr_1.ocr(self.device.image)
         result_2 = ocr_2.ocr(self.device.image)
         result_1 = result_1.replace('·', '')
@@ -134,9 +139,11 @@ class ScriptTask(GameUi, CollectiveMissionsAssets):
         自动寻找最好的任务并返回，期间记录三个任务的类型
         :return: 任务类型, 0/1/2
         """
-        first_class = self.detect_one(self.O_CM_1, self.O_CM_2)
-        second_class = self.detect_one(self.O_CM_3, self.O_CM_4)
-        third_class = self.detect_one(self.O_CM_5, self.O_CM_6)
+        # 三个位置在同一帧上识别，避免三次截图
+        self.screenshot()
+        first_class = self.detect_one(self.O_CM_1, self.O_CM_2, screenshot=False)
+        second_class = self.detect_one(self.O_CM_3, self.O_CM_4, screenshot=False)
+        third_class = self.detect_one(self.O_CM_5, self.O_CM_6, screenshot=False)
         first_order = self.rule.index(first_class) if first_class in self.rule else 100
         second_order = self.rule.index(second_class) if second_class in self.rule else 101
         third_order = self.rule.index(third_class) if third_class in self.rule else 102
@@ -157,9 +164,13 @@ class ScriptTask(GameUi, CollectiveMissionsAssets):
         否则将契灵之境的任务设置为当前，同时两个小时后继续执行当前的任务收菜
         :return:
         """
+        # 奖励按钮按任务列定位：I_CM_REWARDS 的 roi_back 横跨三列，
+        # 不按 index 收窄会把其他任务的奖励误判为契灵已完成
+        reward_rule = self._scoped_reward_rule(index)
+
         def bondling_finish():
             self.screenshot()
-            if self.appear(self.I_CM_REWARDS):
+            if self.appear(reward_rule):
                 return True
             return False
         if not bondling_finish():
@@ -179,12 +190,23 @@ class ScriptTask(GameUi, CollectiveMissionsAssets):
             if self.ui_reward_appear_click(True):
                 check_timer.reset()
                 continue
-            if self.appear_then_click(self.I_CM_REWARDS, interval=1):
+            if self.appear_then_click(reward_rule, interval=1):
                 check_timer.reset()
                 continue
             if check_timer.reached():
                 break
         logger.info('Finish to collect bondling rewards')
+
+    def _scoped_reward_rule(self, index: int) -> RuleImage:
+        """将奖励按钮规则的搜索区域收窄到指定任务列。"""
+        column_roi_back = {
+            0: (200, 458, 250, 88),
+            1: (540, 458, 240, 88),
+            2: (880, 458, 234, 88),
+        }.get(index, self.I_CM_REWARDS.roi_back)
+        base = self.I_CM_REWARDS
+        return RuleImage(roi_front=base.roi_front, roi_back=column_roi_back,
+                         threshold=base.threshold, method=base.method, file=base.file)
 
     def _donate(self, index: int):
         """
@@ -295,8 +317,8 @@ class ScriptTask(GameUi, CollectiveMissionsAssets):
         click_cnt = 0
         while 1:
             self.screenshot()
-            # 识别当前任务
-            missions = self.detect_one(self.O_CM_1, self.O_CM_2)
+            # 识别当前任务（复用本轮截图）
+            missions = self.detect_one(self.O_CM_1, self.O_CM_2, screenshot=False)
             logger.info(f"当前任务: {missions}")
             logger.info(f"目标任务: {missions_select}")
 
@@ -310,7 +332,6 @@ class ScriptTask(GameUi, CollectiveMissionsAssets):
                 self.device.click_record_clear()
 
             if not (self.I_CM_SWITCH.match_brightness(self.device.image) and
-                self.I_CM_SWITCH.match_brightness(self.device.image) and
                 self.I_CM_SWITCH.match_mean_color(self.device.image, color=(134, 107, 83))
             ):
                 # 无法刷新

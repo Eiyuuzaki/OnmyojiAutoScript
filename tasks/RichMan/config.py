@@ -1,7 +1,6 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-from datetime import timedelta
 from pydantic import BaseModel, Field
 
 from tasks.Component.config_scheduler import Scheduler
@@ -25,11 +24,11 @@ class Consignment(BaseModel):
 class Scales(BaseModel):
     # 密卷屋 蛇皮
     enable: bool = Field(title='Enable', default=False)
-    orochi_scales: int = Field(title='Orochi Scales', default=40, description='orochi_scales_help')
-    demon_souls: int = Field(title='Demon Souls', default=50, description='demon_souls_help')
+    orochi_scales: int = Field(title='Orochi Scales', default=40, ge=0, description='orochi_scales_help')
+    demon_souls: int = Field(title='Demon Souls', default=50, ge=0, description='demon_souls_help')
     demon_class: DemonClass = Field(title='DemonClass', default=DemonClass.TSUCHIGUMO, description='demon_class_help')
-    demon_position: int = Field(title='Demon Position', default=1, description='demon_position_help')
-    picture_book_scrap: int = Field(title='Picture Book Scrap', default=30, description='picture_book_scrap_help')
+    demon_position: int = Field(title='Demon Position', default=1, ge=1, le=6, description='demon_position_help')
+    picture_book_scrap: int = Field(title='Picture Book Scrap', default=30, ge=0, description='picture_book_scrap_help')
     enable_book_auto: bool = Field(title='Enable Book Auto', default=False, description='enable_book_auto_help')
     picture_book_rule: str = Field(title='Picture Book Rule', default='auto', description='picture_book_rule_help')
 
@@ -38,8 +37,8 @@ class SpecialRoom(BaseModel):
     # 杂货铺 特殊购买
     enable: bool = Field(title='Enable', default=False)
     totem_pass: bool = Field(title='Totem Pass', default=False)
-    medium_bondling_discs: int = Field(title='Medium Bondling Discs', default=0, description='medium_bondling_discs_special')
-    low_bondling_discs: int = Field(title='Low Bondling Discs', default=0, description='low_bondling_discs_special')
+    medium_bondling_discs: int = Field(title='Medium Bondling Discs', default=0, ge=0, description='medium_bondling_discs_special')
+    low_bondling_discs: int = Field(title='Low Bondling Discs', default=0, ge=0, description='low_bondling_discs_special')
 
 class HonorRoom(BaseModel):
     # 杂货铺 荣誉购买
@@ -51,8 +50,8 @@ class FriendshipPoints(BaseModel):
     # 杂货铺 友情点
     enable: bool = Field(title='Enable', default=False)
     white_daruma: bool = Field(title='White Daruma', default=False)
-    red_daruma: int = Field(title='Red Daruma', default=0)
-    broken_amulet: int = Field(title='Broken Amulet', default=0)
+    red_daruma: int = Field(title='Red Daruma', default=0, ge=0)
+    broken_amulet: int = Field(title='Broken Amulet', default=0, ge=0)
 
 class MedalRoom(BaseModel):
     # 杂货铺 勋章购买
@@ -62,9 +61,9 @@ class MedalRoom(BaseModel):
     ap_100: bool = Field(title='AP 100', default=False)
     random_soul: bool = Field(title='Random Soul', default=False)
     white_daruma: bool = Field(title='White Daruma', default=False)
-    challenge_pass: int = Field(title='Challenge Pass', default=0, description='challenge_pass_help')
-    red_daruma: int = Field(title='Red Daruma', default=0)
-    broken_amulet: int = Field(title='Broken Amulet', default=0)
+    challenge_pass: int = Field(title='Challenge Pass', default=0, ge=0, description='challenge_pass_help')
+    red_daruma: int = Field(title='Red Daruma', default=0, ge=0)
+    broken_amulet: int = Field(title='Broken Amulet', default=0, ge=0)
 
 class Charisma(BaseModel):
     # 杂货铺 魅力购买
@@ -82,17 +81,17 @@ class Shrine(BaseModel):
 class Bondlings(BaseModel):
     # 契灵商店 契忆
     enable: bool = Field(title='Enable', default=False)
-    random_soul: int = Field(title='Random Soul', default=0, description='random_soul_help')
-    bondling_stone: int = Field(title='Bondling Stone', default=0, description='bondling_stone_help')
-    high_bondling_discs: int = Field(title='High Bondling Discs', default=0, description='high_bondling_discs_help')
-    medium_bondling_discs: int = Field(title='Medium Bondling Discs', default=0, description='medium_bondling_discs_help')
+    random_soul: int = Field(title='Random Soul', default=0, ge=0, description='random_soul_help')
+    bondling_stone: int = Field(title='Bondling Stone', default=0, ge=0, description='bondling_stone_help')
+    high_bondling_discs: int = Field(title='High Bondling Discs', default=0, ge=0, description='high_bondling_discs_help')
+    medium_bondling_discs: int = Field(title='Medium Bondling Discs', default=0, ge=0, description='medium_bondling_discs_help')
 
 class GuildStore(BaseModel):
     # 寮商店
     enable: bool = Field(title='Enable', default=False)
     mystery_amulet: bool = Field(title='Mystery Amulet', default=False)
     black_daruma_scrap: bool = Field(title='Black Daruma Scrap', default=False)
-    skin_ticket: int = Field(title='Skin Ticket', default=0, description='skin_ticket_help')
+    skin_ticket: int = Field(title='Skin Ticket', default=0, ge=0, description='skin_ticket_help')
 
 
 

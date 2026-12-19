@@ -2,7 +2,6 @@
 # @author runhey
 # github https://github.com/runhey
 from module.logger import logger
-from module.base.timer import Timer
 
 from tasks.GameUi.page import page_kekkai_toppa
 from tasks.Component.GeneralBattle.config_general_battle import GreenMarkType, GeneralBattleConfig
@@ -40,10 +39,13 @@ class ScriptTask(ScriptTaskBase):
             return False
 
         rcl = area_map[index].get("rule_click")
-        click_failure_count = 0
+        # Counts fire-button clicks that did not leave the record page:
+        # appear_then_click returning True means the button was seen and
+        # clicked, so reaching this branch again means no progress was made.
+        click_without_progress_count = 0
         while True:
             self.screenshot()
-            if click_failure_count >= 3:
+            if click_without_progress_count >= 3:
                 logger.warning("Click failure, check your click position")
                 return False
             if not self.appear(self.I_TOPPA_RECORD, threshold=0.85):
@@ -55,7 +57,7 @@ class ScriptTask(ScriptTaskBase):
                 return self.run_general_battle_back(config=self.battle_config)
 
             if self.appear_then_click(RealmRaidAssets.I_FIRE, interval=2, threshold=0.8):
-                click_failure_count += 1
+                click_without_progress_count += 1
                 continue
             if self.click(rcl, interval=5):
                 continue

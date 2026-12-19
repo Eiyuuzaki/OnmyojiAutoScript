@@ -1,13 +1,14 @@
 import pytest
 
 from tasks.Component.GeneralBattle.battle_wait import (
+    BattleResult,
     BattleWait,
     BattleWaitPlan,
     HookSignal,
+    PerBattleState,
     runtime,
     battle_wait_options,
     battle_wait_strategy,
-    _DEFAULT_PER_BATTLE,
 )
 
 
@@ -15,9 +16,11 @@ from tasks.Component.GeneralBattle.battle_wait import (
 def reset_battle_wait_plan(monkeypatch):
     monkeypatch.setattr(battle_wait_strategy, 'battle_wait_plan', None)
     monkeypatch.setattr(battle_wait_options, 'options', None)
-    runtime.task_owner = None
-    runtime.pub_ctx = None
-    runtime.pri_ctx = {}
+    # runtime 是跨测试共享单例：用 monkeypatch 管理赋值，测试结束自动
+    # 还原原值，避免本文件留下的状态污染后续未使用此夹具的测试
+    monkeypatch.setattr(runtime, 'task_owner', None)
+    monkeypatch.setattr(runtime, 'pub_ctx', None)
+    monkeypatch.setattr(runtime, 'pri_ctx', {})
 
 
 def test_default_plan_contains_default_hooks_and_sequence():
@@ -394,15 +397,17 @@ def test_runtime_reset_per_battle_keeps_cross_and_per_task():
     getattr(battle_wait, '_bw_setup_probe')()
     runtime.pub_ctx.cross['c'] = 1
     runtime.pub_ctx.per_task['t'] = 1
-    runtime.pub_ctx.per_battle['b'] = 1
+    runtime.pub_ctx.per_battle.success = BattleResult.SUCCESS
+    runtime.pub_ctx.per_battle.hook_enabled.add('completion')
     runtime.pri_ctx['_bw_setup_probe'].per_battle['b'] = 1
 
     runtime.reset_per_battle()
 
     assert runtime.pub_ctx.cross == {'c': 1}
     assert runtime.pub_ctx.per_task == {'t': 1}
-    assert runtime.pub_ctx.per_battle == _DEFAULT_PER_BATTLE()
-    assert 'b' not in runtime.pub_ctx.per_battle
+    assert runtime.pub_ctx.per_battle == PerBattleState()
+    assert runtime.pub_ctx.per_battle.success is BattleResult.FAILURE
+    assert 'completion' not in runtime.pub_ctx.per_battle.hook_enabled
     assert runtime.pri_ctx['_bw_setup_probe'].per_battle == {}
 
 

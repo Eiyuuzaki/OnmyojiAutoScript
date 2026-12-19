@@ -33,7 +33,7 @@ def _read_location_info(rule: RuleOcr, image):
     # 数量可能被单行 OCR 漏读；只收紧上下留白，保留完整地点名。
     retry = copy(rule)
     x, y, w, h = rule.roi
-    retry.roi = [x, y + 7, w, h - 14]
+    retry.roi = [x, y + 7, w, max(1, h - 14)]
     return re.match(pattern, retry.ocr(image))
 
 
@@ -46,7 +46,6 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
         con = self.config.model.wanted_quests
         unwanted_boss_names = con.wanted_quests_config.unwanted_boss_names
         if unwanted_boss_names is not None and unwanted_boss_names != '':
-            import re
             self.unwanted_boss_name_list = re.split(r"[，,]", unwanted_boss_names)
 
         # 自动换御魂
@@ -72,25 +71,32 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
         self.screenshot()
         number_challenge = self.O_WQ_NUMBER.ocr(self.device.image)
         error_count = 0
+        reward_stuck_count = 0
         while 1:
             self.screenshot()
             if not self.is_wq_remained():
                 logger.info("no more wq remained")
                 break
+            # 退出检查必须在奖励分支之前，否则奖励弹窗反复出现会绕过所有上限
+            if error_count > 3:
+                logger.warning('failed too many times, exit')
+                break
+            if reward_stuck_count >= 5:
+                logger.warning('reward claim made no progress 5 times, exit')
+                break
+            if self.current_count >= 30:
+                logger.error(f'current count {self.current_count} >= 30, exit')
+                raise Exception('current count >= 30, exit')
             if self.appear(self.I_WQ_BOX):
                 logger.info("get reward")
                 self.ui_get_reward(self.I_WQ_BOX)
+                reward_stuck_count += 1
                 continue
             if self.appear(self.I_TREASURE_BOX_CLICK):
                 logger.info("get treasure")
                 self.ui_get_reward(self.I_TREASURE_BOX_CLICK)
+                reward_stuck_count += 1
                 continue
-            if error_count > 3:
-                logger.warning('failed too many times, exit')
-                break
-            if self.current_count >= 30:
-                logger.error(f'current count {self.current_count} >= 20, exit')
-                raise Exception('current count >= 20, exit')
             cu, re, total, area = self.find_wq(self.device.image)
             logger.info(f"find_wq result: current {cu} remain {re} total {total} area {area}")
             if re == -2:
@@ -102,8 +108,9 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
                 self.swipe(self.S_WQ_LIST_UP, interval=1)
                 sleep(1)
                 continue
-            # 找到任务,执行
+            # 找到任务,执行（实际进展，重置无进展计数）
             error_count = 0
+            reward_stuck_count = 0
             self.O_WQ_TEXT_ALL.area = area
             self.execute_mission(self.O_WQ_TEXT_ALL, total - cu, number_challenge)
             sleep(1.5)
@@ -131,6 +138,10 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
             # 如果是在0点到5点之间，那就设定下一次运行的时间为今天的18点 + before_end
             next_run_datetime = datetime.combine(now_datetime.date(), time(hour=18))
             next_run_datetime = next_run_datetime + time_delta
+        # before_end 过大时算出的时间可能已过去：顺延一天，避免调度器立即重跑形成忙循环
+        if next_run_datetime <= now_datetime:
+            logger.warning(f'Computed next run {next_run_datetime} is in the past, move to next day')
+            next_run_datetime += timedelta(days=1)
         self.set_next_run(task='WantedQuests', target=next_run_datetime)
 
     def pre_work(self):
@@ -242,6 +253,14 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
         self.ui_click_until_smt_disappear(self.I_UI_BACK_RED, stop=self.I_WQ_TRACE_ONE_CHECK_OPENED,
                                           interval=1.5)
 
+    @cached_property
+    def _wq_lists(self):
+        return (
+            [self.O_WQ_TYPE_1, self.O_WQ_TYPE_2, self.O_WQ_TYPE_3, self.O_WQ_TYPE_4],
+            [self.O_WQ_INFO_1, self.O_WQ_INFO_2, self.O_WQ_INFO_3, self.O_WQ_INFO_4],
+            [self.I_GOTO_1, self.I_GOTO_2, self.I_GOTO_3, self.I_GOTO_4],
+        )
+
     def execute_mission(self, ocr, num_want: int, num_challenge: int):
         """
 
@@ -250,9 +269,7 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
         :param num_challenge: 现在有的挑战卷数量
         :return:
         """
-        OCR_WQ_TYPE = [self.O_WQ_TYPE_1, self.O_WQ_TYPE_2, self.O_WQ_TYPE_3, self.O_WQ_TYPE_4]
-        OCR_WQ_INFO = [self.O_WQ_INFO_1, self.O_WQ_INFO_2, self.O_WQ_INFO_3, self.O_WQ_INFO_4]
-        GOTO_BUTTON = [self.I_GOTO_1, self.I_GOTO_2, self.I_GOTO_3, self.I_GOTO_4]
+        OCR_WQ_TYPE, OCR_WQ_INFO, GOTO_BUTTON = self._wq_lists
         name_funcs: dict = {
             '式神': self.challenge,
             '探索': self.explore,
@@ -276,7 +293,12 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
             if user_limit == "无限制":
                 layer_limit = set()
             else:
-                start_idx = all_layers.index(user_limit) if user_limit in all_layers else 6
+                if user_limit in all_layers:
+                    start_idx = all_layers.index(user_limit)
+                else:
+                    # LayerLimit 枚举保证取值合法，走到这里说明配置已损坏
+                    logger.warning(f'Unknown layer_limit {user_limit!r}, fall back to 柒层')
+                    start_idx = 6
                 # 截取该层及之后的所有层
                 layer_limit = set(all_layers[start_idx:])
 
@@ -339,9 +361,9 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
         # sort
         info_wq_list.sort(key=lambda x: x[0])
         filtered = list(filter(lambda x: (x[5] == '秘闻' or x[5] == '式神') and x[2] >= 3, info_wq_list))
-        if not filtered and len(filtered) != 0:
+        if filtered:
             info_wq_list = filtered
-        best_type, destination, once_number, goto_button, func, _ = info_wq_list[0]
+        _, destination, once_number, goto_button, func, _ = info_wq_list[0]
         do_number = 1 if once_number >= num_want else num_want // once_number + (1 if num_want % once_number > 0 else 0)
         try:
             func(goto_button, do_number)
@@ -386,7 +408,7 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
                         click_count = 0
                         self.device.click_record_clear()
                     continue
-            success = self.run_general_battle(self.battle_config)
+            self.run_general_battle(self.battle_config)
         while 1:
             self.screenshot()
             if self.appear(self.I_CHECK_SECRET_ZONES):
@@ -449,7 +471,6 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
         if len(ret) == 0:
             logger.info("no Cooperation found")
             return False
-        typeMask = 15
         typeMask = CooperationSelectMask[(self.get_config()).cooperation_type.value]
         for item in ret:
             # 该任务是需要邀请的任务类型
@@ -540,7 +561,6 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
         """
         self.screenshot()
         retList = []
-        i = 0
         for index in range(3):
             btn = self.__getattribute__("I_WQ_INVITE_" + str(index + 1))
             if not self.appear(btn):
@@ -625,23 +645,6 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
 
         return True
 
-    def process_ocr(self, txt):
-        def detect_spliter(txt):
-            index = txt.find('/')
-            if index != -1:
-                return index
-            # 由于斜杠'/'经常被误识别为'7',且悬赏封印悬赏怪物总数没有与‘7’相关的数字
-            reg = re.compile(r'^(\d+)([7/])(\d+)$')
-            match = reg.match(txt)
-            if match:
-                return match.start(2)
-            return -1
-
-        index = detect_spliter(txt)
-        if index < 0:
-            return 0, 0, 0
-        return int(txt[:index]), 1, int(txt[index + 1:])
-
     def txt_ocr_appear(self, ocr_item: RuleOcr, reg, img):
         res = ocr_item.ocr(img)
         regex = re.compile(reg)
@@ -658,7 +661,6 @@ class ScriptTask(WQExplore, SecretScriptTask, WantedQuestsAssets):
             return [x, y, w, h]
 
         res_list = self.O_WQ_TEXT_ALL.detect_and_ocr(img)
-        import re
         reg_time = re.compile(r'^([01]?[0-9]|2[0-3]):([0-5]?[0-9]):?([0-5]?[0-9])?$')
         reg_fengyin = re.compile(r'.*[封|野]印.*')
         # 由于斜杠'/'经常被误识别为'7',且悬赏封印悬赏怪物总数没有与‘7’相关的数字

@@ -31,46 +31,77 @@ def is_port_using(port_num):
 
 
 def random_port(port_range):
-    """ get a random port from port set """
-    new_port = random.choice(list(range(*port_range)))
-    if is_port_using(new_port):
-        return random_port(port_range)
-    else:
-        return new_port
+    """Probe up to 100 candidate ports; the returned port is not reserved."""
+    ports = range(*port_range)
+    if not ports:
+        raise ValueError('Port range is empty')
+    for _ in range(100):
+        new_port = random.choice(ports)
+        if not is_port_using(new_port):
+            return new_port
+    raise OSError('No available port found after 100 attempts')
 
 
-def recv_all(stream, chunk_size=4096, recv_interval=0.000) -> bytes:
+def recv_all(stream, chunk_size=4096, recv_interval=0.000,
+             total_timeout=30.0, max_bytes=32 * 1024 * 1024) -> bytes:
     """
+    Read until EOF without closing the caller-owned stream.
+
     Args:
         stream:
         chunk_size:
         recv_interval (float): Default to 0.000, use 0.001 if receiving as server
+        total_timeout (float): Total receive deadline in seconds, default 30.
+        max_bytes (int): Maximum raw bytes received, default 32 MiB.
 
     Returns:
         bytes:
 
     Raises:
-        AdbTimeout
+        AdbTimeout: Idle timeout, total deadline exceeded, or size limit exceeded.
+        ValueError: Invalid limits.
     """
+    if chunk_size <= 0 or recv_interval < 0 or max_bytes < 0:
+        raise ValueError('Invalid receive size or interval')
+    if not 0 < total_timeout < float('inf'):
+        raise ValueError('total_timeout must be positive and finite')
+
     if isinstance(stream, _AdbStreamConnection):
         stream = stream.conn
-        stream.settimeout(10)
-    else:
-        stream.settimeout(10)
 
+    deadline = time.monotonic() + total_timeout
+    original_timeout = stream.gettimeout()
+    fragments = []
+    received = 0
     try:
-        fragments = []
-        while 1:
-            chunk = stream.recv(chunk_size)
-            if chunk:
-                fragments.append(chunk)
-                # See https://stackoverflow.com/questions/23837827/python-server-program-has-high-cpu-usage/41749820#41749820
-                time.sleep(recv_interval)
-            else:
-                break
-        return remove_shell_warning(b''.join(fragments))
-    except socket.timeout:
-        raise AdbTimeout('adb read timeout')
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AdbTimeout('adb read total timeout')
+            stream.settimeout(min(10.0, remaining))
+            chunk = stream.recv(min(chunk_size, max_bytes - received + 1))
+            if time.monotonic() >= deadline:
+                raise AdbTimeout('adb read total timeout')
+            if not chunk:
+                return remove_shell_warning(b''.join(fragments))
+
+            received += len(chunk)
+            if received > max_bytes:
+                raise AdbTimeout(f'adb read exceeds {max_bytes} bytes')
+            fragments.append(chunk)
+
+            if recv_interval:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AdbTimeout('adb read total timeout')
+                time.sleep(min(recv_interval, remaining))
+    except socket.timeout as e:
+        raise AdbTimeout('adb read timeout') from e
+    finally:
+        try:
+            stream.settimeout(original_timeout)
+        except OSError:
+            pass
 
 
 def possible_reasons(*args):
@@ -253,9 +284,17 @@ class Device(u2.Device):
         pass
 
 
-# Monkey patch
-u2.init.Initer = IniterNoMinicap
-u2.Device = Device
+_uiautomator2_patches_applied = False
+
+
+def apply_uiautomator2_patches():
+    """Apply process-wide uiautomator2 patches once."""
+    global _uiautomator2_patches_applied
+    if _uiautomator2_patches_applied:
+        return
+    u2.init.Initer = IniterNoMinicap
+    u2.Device = Device
+    _uiautomator2_patches_applied = True
 
 
 class HierarchyButton:
@@ -310,3 +349,6 @@ class HierarchyButton:
             return self.nodes[0].attrib.get("focused").lower() == 'true'
         else:
             return False
+
+
+apply_uiautomator2_patches()

@@ -33,6 +33,8 @@ def detect_safe_area(image, target_gray_value=255, tolerance=0):
     # 将图片转换为灰度图
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     _, img_arr = cv2.threshold(gray, 127, 255, cv2.THRESH_BINARY)
+    # 转有符号类型再做像素差：uint8 减法会回绕（如 0-255 得 1），容差比较会误判
+    img_arr = img_arr.astype(np.int16)
 
     # 初始化结果列表
     solid_regions = []
@@ -80,8 +82,9 @@ def detect_safe_area2(image, safe_color_lower, safe_color_upper, num_areas=3, de
     """
     找出当前截图里最大的纯色区域，找出来的这个区域将被用于随机点击的区域。
     :note:          注意拿到这个区域后要马上点击，不要sleep！
-    :param image:   截图图像
-    :return:        最大纯色区域的坐标
+    :param image:   截图图像（numpy 图像数组，BGR 通道顺序）
+    :return:        成功返回最大纯色区域的 (x, y, w, h)；无可用轮廓返回 None，
+                    调用方必须先判 None 再解包/点击
     """
     # 将图片从BGR转换到HSV色彩空间
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
@@ -98,21 +101,14 @@ def detect_safe_area2(image, safe_color_lower, safe_color_upper, num_areas=3, de
     # 查找轮廓
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    # 计算每个轮廓的面积并排序
-    # areas = [(cv2.contourArea(contour), contour) for contour in contours]
-    areas = []
-    for contour in contours:
-        area = cv2.contourArea(contour)
-        print(f"area={area}")
-        areas.append((area, contour))
-
-    # areas.sort(reverse=True)
-    # 按面积降序排序
-    areas_sorted = sorted(areas, key=lambda x: x[0], reverse=True)
-
     if debug:
+        # 面积排序只服务于调试绘制，正常路径不排序、只取最大轮廓
+        areas_sorted = sorted(
+            ((cv2.contourArea(contour), contour) for contour in contours),
+            key=lambda x: x[0], reverse=True)
         # 绘制面积排名前3的区域
         for area, contour in areas_sorted[:num_areas]:
+            logger.debug(f"area={area}")
             x1, y1, w1, h1 = cv2.boundingRect(contour)
             # 使用蓝色边框，线宽为4
             cv2.rectangle(image, (x1, y1), (x1 + w1, y1 + h1), (255, 0, 0), 4)
@@ -130,7 +126,8 @@ def detect_safe_area2(image, safe_color_lower, safe_color_upper, num_areas=3, de
 
         return (x, y, w, h)
 
-    return (0, 0, 0, 0)
+    # 无可用轮廓返回 None：(0,0,0,0) 是真值元组，调用方用 if 判断会误当命中
+    return None
 
 
 def test_ocr_locate_dokan_target():

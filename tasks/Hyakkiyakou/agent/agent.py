@@ -74,14 +74,16 @@ class Agent:
         self.invite_friend: bool = strategy.get('invite_friend', False)
         self.auto_bean: bool = strategy.get('auto_bean', False)
         #
-        self.last_throw_time = datetime.now()
+        self.last_throw_time = time.monotonic()
         self.dbg_throw: int = 0
         self.dbg_throw_n: int = 0
 
     @classmethod
     def gamma(cls, tracks: list[tuple],
               weights: list[float],
-              priorities: list[int] = []) -> np.ndarray:
+              priorities: list[int] = None) -> np.ndarray:
+        if priorities is None:
+            priorities = []
         """
         @param tracks:
         @param weights: sp, ssr, sr, r, n, g
@@ -132,9 +134,9 @@ class Agent:
         not_decision = [-1, -1, False, -1]
         if not tracks:
             return not_decision
-        # Cache the time interval for scattering beans
-        new_time = datetime.now()
-        delta_time = 1000 * (new_time - self.last_throw_time).total_seconds()  # ms
+        # Cache the time interval for scattering beans（单调时钟，避免系统校时影响冷却判断）
+        new_time = time.monotonic()
+        delta_time = 1000 * (new_time - self.last_throw_time)  # ms
         self.check_observe(tracks=tracks)
         if self.focus is None:
             return not_decision

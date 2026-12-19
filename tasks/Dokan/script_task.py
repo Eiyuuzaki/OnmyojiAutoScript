@@ -13,7 +13,6 @@ import cv2
 import numpy as np
 from cached_property import cached_property
 from future.backports.datetime import datetime
-from sympy.plotting.intervalmath import interval
 
 from module.atom.click import RuleClick
 from module.atom.gif import RuleGif
@@ -21,7 +20,7 @@ from module.atom.image import RuleImage
 from module.atom.image_grid import ImageGrid
 from module.atom.ocr import RuleOcr
 from module.base.timer import Timer
-from module.exception import TaskEnd
+from module.exception import GameStuckError, TaskEnd
 from module.logger import logger
 from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
@@ -33,7 +32,6 @@ from tasks.Dokan.ex_green_mark import ExtendGreenMark
 from tasks.Dokan.utils import detect_safe_area2
 from tasks.GameUi.game_ui import GameUi
 from tasks.GameUi.page import page_shikigami_records, page_guild, page_main, random_click
-from tasks.Hyakkiyakou.utils.fast_device import FastDevice
 
 
 class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
@@ -56,6 +54,12 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
 
         :return:
         """
+        # 运行状态每轮重置：任务实例可能被复用，残留 True 会跳过选优先/切御魂
+        self.attack_priority_selected = False
+        self.team_switched = False
+        self.green_mark_done = False
+        self.switch_soul_done = False
+
         cfg: Dokan = self.config.dokan
 
         # 攻击优先顺序
@@ -103,6 +107,28 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
 
         # 是否已击败馆主第一阵容
         first_master_killed = False
+        # 未处理场景连续计时（场景变化只记日志不重置，避免未知场景交替出现绕过超时）
+        unhandled_since = None
+        last_unhandled_scene = None
+        handled_scenes = {
+            DokanScene.RYOU_DOKAN_SCENE_BATTLE_OVER,
+            DokanScene.RYOU_DOKAN_SCENE_WIN,
+            DokanScene.RYOU_DOKAN_SCENE_TOPPA_RANK,
+            DokanScene.RYOU_DOKAN_SCENE_FINDING_DOKAN,
+            DokanScene.RYOU_DOKAN_SCENE_FOUND_DOKAN,
+            DokanScene.RYOU_DOKAN_SCENE_GATHERING,
+            DokanScene.RYOU_DOKAN_SCENE_BOSS_WAITING,
+            DokanScene.RYOU_DOKAN_SCENE_MASTER_BATTLING,
+            DokanScene.RYOU_DOKAN_SCENE_START_CHALLENGE,
+            DokanScene.RYOU_DOKAN_SCENE_BATTLE_MASTER_FIRST,
+            DokanScene.RYOU_DOKAN_SCENE_BATTLE_MASTER_SECOND,
+            DokanScene.RYOU_DOKAN_SCENE_IN_FIELD,
+            DokanScene.RYOU_DOKAN_SCENE_CD,
+            DokanScene.RYOU_DOKAN_SCENE_FIGHTING,
+            DokanScene.RYOU_DOKAN_SCENE_ABANDON_VOTE,
+            DokanScene.RYOU_DOKAN_SCENE_FAILED_VOTE,
+            DokanScene.RYOU_DOKAN_SCENE_FINISHED,
+        }
         # 开始道馆流程
         while is_dokan_activated:
             self.screenshot()
@@ -110,6 +136,9 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
             # 检测当前界面的场景（时间关系，暂时没有做庭院、町中等主界面的场景检测, 应考虑在GameUI.game_ui.ui_get_current_page()里实现）
             in_dokan, current_scene = self.get_current_scene(True)
             logger.info(f"in_dokan={in_dokan}, current_scene={current_scene}")
+            if in_dokan and current_scene in handled_scenes:
+                unhandled_since = None
+                last_unhandled_scene = None
 
             # 检测到不在道馆场景, 则等待2秒再继续循环
             if not in_dokan:
@@ -163,6 +192,9 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
             # 场景状态：道馆集结中
             if current_scene == DokanScene.RYOU_DOKAN_SCENE_GATHERING:
                 logger.debug(f"Ryou DOKAN gathering...")
+                # 道馆可能已被寮友开启而跳过寻找流程：确保当前道馆上下文已建立，
+                # 馆主次数按上下文序号取，不靠 remain 猜测
+                cfg.attack_count_config.ensure_dokan_context(callback=self.config.save)
                 # 如果还未选择优先攻击，选一下
                 if not self.attack_priority_selected:
                     self.dokan_choose_attack_priority(attack_priority=attack_priority)
@@ -298,10 +330,21 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
                 logger.info("Dokan challenge finished, exit Dokan")
                 # 更新配置
                 self.update_remain_attack_count()
+                cfg.attack_count_config.finish_dokan(callback=self.config.save)
 
                 break
 
-            logger.info(f"scene Without handler, skipped")
+            # 未处理场景：连续 120 秒没有进入任何已处理场景则判定卡死，
+            # 交调度层 Restart 恢复，不再无界空转
+            now = time.monotonic()
+            if unhandled_since is None:
+                unhandled_since = now
+            if current_scene != last_unhandled_scene:
+                logger.warning(f"scene Without handler: {current_scene}")
+                last_unhandled_scene = current_scene
+            if now - unhandled_since >= 120:
+                raise GameStuckError(f'Unhandled dokan scene {current_scene} for 120 seconds')
+            sleep(2)
 
             # 防封，随机移动，随机点击（安全点击），随机时延
             # if not self.anti_detect(True, True, True):
@@ -315,113 +358,6 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
         self.next_run(skip_today=False, is_dokan_activated=is_dokan_activated)
         raise TaskEnd
 
-    def dokan_battle_1(self, cfg: Dokan, count=None):
-        """ 道馆战斗
-        道馆集结结束后会自动进入战斗，打完一个也会自动进入下一个，因此直接点击右下角的开始
-
-        :return: 战斗成功(True) or 战斗失败(False) or 区域不可用（False）
-        @type count: int 战斗次数限制
-        """
-        battle_config: GeneralBattleConfig = cfg.general_battle_config
-        if not count:
-            count = 999
-        # 正式进攻会设定 2s - 10s 的随机延迟，避免攻击间隔及其相近被检测为脚本。
-        if cfg.dokan_config.random_delay:
-            self.anti_detect(False, False, True)
-            self.device.stuck_record_add("BATTLE_STATUS_S")
-
-        # 上面可能睡了一觉，重新截图
-        self.screenshot()
-        win = False
-
-        # # 更换队伍
-        # if not self.team_switched:
-        #     logger.info(f"switch team preset: enable={battle_config.preset_enable},"
-        #                 f" preset_group={battle_config.preset_group}, preset_team={battle_config.preset_team}")
-        #     self.switch_preset_team(battle_config.preset_enable, battle_config.preset_group, battle_config.preset_team)
-        #     self.team_switched = True
-        #     # 切完队伍后有时候会卡顿，先睡一觉，防止快速跳到绿标流程，导致未能成功绿标
-        #     time.sleep(3)
-
-        # 等待准备按钮的出现
-        self.wait_until_appear(self.I_PREPARE_HIGHLIGHT)
-
-        while count >= 0:
-            self.screenshot()
-
-            # 击败馆主后出现的 带成功失败的 突破排名 列表
-            if self.appear(self.I_RYOU_DOKAN_TOPPA_RANK):
-                logger.info("Dokan challenge success / failed")
-                # 只是点击尝试关闭改弹窗
-                self.click(self.C_DOKAN_TOPPA_RANK_CLOSE_AREA, interval=2)
-                continue
-
-            # 如果出现赢 就点击
-            if self.appear(GeneralBattle.I_WIN):
-                logger.info("Dokan guards eliminated, boss is on the way")
-                win = True
-                break
-
-            # 如果出现打败馆主的赢，就点击
-            if self.appear(self.I_RYOU_DOKAN_WIN):
-                logger.info("We've defeated the boss, and win the final game.")
-                win = True
-                break
-
-            # 如果出现失败 就点击，返回False。 TODO 不知道挑战馆主失败是不是同一个画面？
-            if self.appear(GeneralBattle.I_FALSE):
-                logger.info("Battle failed")
-                win = False
-                break
-
-            # 如果领奖励
-            if self.appear(self.I_RYOU_DOKAN_BATTLE_OVER, threshold=0.6):
-                logger.info("Battle over")
-                win = True
-                break
-
-            # 如果领奖励出现金币
-            if self.appear(GeneralBattle.I_REWARD_GOLD):
-                win = True
-                break
-
-            # 如果开启战斗过程随机滑动
-            if battle_config.random_click_swipt_enable:
-                logger.info("random swipt ...")
-                self.random_click_swipt()
-                self.device.stuck_record_add('BATTLE_STATUS_S')
-
-            # 打完一个小朋友，自动进入下一个小朋友
-            if self.appear(self.I_RYOU_DOKAN_IN_FIELD):
-                self.device.click_record_clear()
-                self.device.stuck_record_clear()
-                if count > 0:
-                    logger.info("--------New battle starts---------")
-                    # 长延时防止过快点击
-                    self.ui_click_until_disappear(self.I_RYOU_DOKAN_IN_FIELD, interval=1.3)
-                    self.device.stuck_record_add('BATTLE_STATUS_S')
-                    count -= 1
-                    # 绿标式神, should we check there's a green marked role?
-                    # 原代码: if not self.green_mark_done and self.is_in_battle(False):
-                    # 不判断是否在战斗中了,遇到过因为这,没执行绿标的情况
-                    if not self.green_mark_done:
-                        logger.info(
-                            f"green mark: enable={battle_config.green_enable}, green_mark={battle_config.green_mark}")
-                        self.ex_green_mark_3_retry(battle_config.green_enable, battle_config.green_mark)
-                        self.green_mark_done = True
-                        self.device.stuck_record_add('BATTLE_STATUS_S')
-
-                    continue
-                if count <= 0:
-                    win = True
-                    break
-
-            sleep(0.2)
-            continue
-
-        logger.info(f"Win: {win}")
-        return win
-
     def dokan_choose_attack_priority(self, attack_priority: int) -> bool:
         """ 选择优先攻击
         : return
@@ -434,15 +370,17 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
             return False
 
         logger.info(f"start select attack priority: {attack_priority}, remain try: {max_try}")
-        try:
+        # 显式范围判断：负数索引不会抛错，会静默选中错误优先级
+        if type(attack_priority) is int and 0 <= attack_priority < len(self._attack_priorities):
             target_attack = self._attack_priorities[attack_priority]
-        except:
+        else:
+            logger.warning(f'Invalid dokan attack priority {attack_priority!r}, fall back to 0')
             target_attack = self._attack_priorities[0]
 
         while 1:
             self.screenshot()
             if max_try <= 0:
-                logger.warn("give up priority selection!")
+                logger.warning("give up priority selection!")
                 break
 
             if self.appear_then_click(target_attack, interval=1.8):
@@ -488,7 +426,15 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
                 safe_color_upper = np.array([90, 255, 255])  # HSV颜色空间的绿色上界
                 pos = detect_safe_area2(self.device.image, safe_color_lower, safe_color_upper, 3, True)
                 logger.info(f"random click area: {pos}, delay: {sleep_time}")
-                self.click(pos)
+                if pos is None or pos[2] <= 0 or pos[3] <= 0:
+                    logger.warning('No safe area detected, skip random click')
+                else:
+                    # pos 是 (x, y, w, h) 元组，不能直接传给 click（会因 .coord() 崩溃），
+                    # 用局部 RuleClick 承载；click 返回 False 表示 interval 未到未实际点击
+                    safe_rule = RuleClick(roi_front=tuple(pos), roi_back=tuple(pos),
+                                          name='dokan_safe_area')
+                    if not self.click(safe_rule, interval=sleep_time):
+                        logger.info('Safe area click skipped by interval')
 
             result = True
         if random_delay:
@@ -505,10 +451,13 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
 
             任意庭院->道馆的界面返回庭院
         """
+        timeout_timer = Timer(120).start()
         while 1:
             self.screenshot()
             if self.appear(self.I_CHECK_MAIN):
                 break
+            if timeout_timer.reached():
+                raise GameStuckError('Goto main from dokan timeout')
             if self.appear(self.I_RYOU_DOKAN_QUIT_BATTLE_ENSURE):
                 # 借用下,猜测是一样的确定按钮,如果不一样,会卡住
                 self.ui_click_until_disappear(self.I_RYOU_DOKAN_QUIT_BATTLE_ENSURE, interval=2)
@@ -526,21 +475,26 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
     def goto_dokan_scene(self):
         # 截图速度太快会导致在道馆-神社之间一直循环无法退出,故设置截图间隔
         self.device.screenshot_interval_set(0.3)
-        while 1:
-            self.screenshot()
-            in_dokan, cur_scene = self.get_current_scene()
-            if in_dokan:
-                break
-            if cur_scene == DokanScene.RYOU_DOKAN_RYOU:
-                self.ui_click_until_disappear(self.I_RYOU_SHENSHE)
-                continue
-            if cur_scene == DokanScene.RYOU_DOKAN_SHENSHE:
-                self.ui_click_until_disappear(self.I_RYOU_DOKAN, interval=1)
-                continue
-            if not in_dokan:
-                self.goto_page(page_guild)
-                continue
-        self.device.screenshot_interval_set()
+        timeout_timer = Timer(180).start()
+        try:
+            while 1:
+                self.screenshot()
+                in_dokan, cur_scene = self.get_current_scene()
+                if in_dokan:
+                    break
+                if timeout_timer.reached():
+                    raise GameStuckError('Goto dokan scene timeout')
+                if cur_scene == DokanScene.RYOU_DOKAN_RYOU:
+                    self.ui_click_until_disappear(self.I_RYOU_SHENSHE)
+                    continue
+                if cur_scene == DokanScene.RYOU_DOKAN_SHENSHE:
+                    self.ui_click_until_disappear(self.I_RYOU_DOKAN, interval=1)
+                    continue
+                if not in_dokan:
+                    self.goto_page(page_guild)
+                    continue
+        finally:
+            self.device.screenshot_interval_set()
         return True
 
     def enter_dokan(self):
@@ -562,7 +516,7 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
                 # 往上偏移20
                 y = pos[1] - 20
 
-                logger.info("ocr detect result pos={pos}, try click pos, x={x}, y={y}")
+                logger.info(f"ocr detect result pos={pos}, try click pos, x={x}, y={y}")
                 self.device.click(x=x, y=y)
             try_count += 1
             time.sleep(1)
@@ -622,9 +576,16 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
                 # 因此需要在此处多点几次,直到挑战按钮消失,
                 # 又因为出现挑战按钮动画时长较长,因此需要耗时
                 self.screenshot()
+                cancel_clicks = 0
+                cancel_timer = Timer(60).start()
                 while self.appear(self.I_CENTER_CHALLENGE):
-                    self.click(self.C_DOKAN_CANCEL_SELECT_DOKAN, interval=1.5)
+                    if cancel_timer.reached() or cancel_clicks >= 20:
+                        logger.warning('Cancel dokan selection timeout, move to next candidate')
+                        break
+                    if self.click(self.C_DOKAN_CANCEL_SELECT_DOKAN, interval=1.5):
+                        cancel_clicks += 1
                     self.wait_animate_stable(self.C_DOKAN_CANCEL_SELECT_DOKAN_CHECK_ANIMATE, interval=0.5, timeout=1.5)
+                    self.screenshot()
 
                 # 获取赏金金额
                 self.O_DOKAN_RIGHTPAD_BOUNTY.roi = self.position_offset(item, (0, 0, 100, 0))
@@ -662,13 +623,8 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
                             f"===================")
 
                 item_score = bounty / p_num
-                if item_score < min_score:
-                    min_score = item_score
-                    idx_selected = idx
-                # 大于系数 或者 系数过小(文字识别错误导致)
-                if item_score > score or item_score < 1.5:
-                    logger.info("click to making challenge disappear")
-                    continue
+                # 硬条件先判：兜底候选也必须满足人数/赏金/馆主等级，
+                # ignore_score 只允许放宽系数(score)门槛
                 if p_num < self.config.dokan.dokan_config.min_people_num:
                     logger.info("people num too small")
                     continue
@@ -678,15 +634,29 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
                 # 馆主不是修习等级的
                 if not self.appear(self.I_CENTER_GUANZHU_XIUXI):
                     continue
+                if item_score < min_score:
+                    min_score = item_score
+                    idx_selected = idx
+                # 大于系数 或者 系数过小(文字识别错误导致)
+                if item_score > score or item_score < 1.5:
+                    logger.info("click to making challenge disappear")
+                    continue
                 logger.info(f"find_dokan: bounty:{bounty},people_num:{p_num},score:{bounty / p_num}")
                 return True
             # 在所有列表中都没有符合的,且忽略系数限制,那么就选择最低分数的那个,点击显示挑战按钮
             if ignore_score:
+                if idx_selected < 0 or not bounty_list:
+                    logger.warning('No fallback dokan candidate passes hard constraints')
+                    return False
                 x, y, w, h = bounty_list[idx_selected]
+                timeout_timer = Timer(60).start()
                 while 1:
                     self.screenshot()
                     if self.appear(self.I_CENTER_CHALLENGE):
                         return True
+                    if timeout_timer.reached():
+                        logger.warning('Fallback dokan selection timeout')
+                        return False
                     self.device.click(x, y)
                     sleep(0.5)
             return False
@@ -729,8 +699,12 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
         # 点击创建道馆
         # 当 成功建立道馆并关闭道馆信息窗口后退出
         #  或 点击创建道馆按钮无反应(道馆已经建立的情况下),5秒后退出
+        timeout_timer = Timer(120).start()
         while True:
             self.screenshot()
+            if timeout_timer.reached():
+                logger.error('Create dokan timeout')
+                break
             if self.appear(self.I_RYOU_DOKAN_DOKAN_INFO_CLOSE):
                 self.ui_click_until_disappear(self.I_RYOU_DOKAN_DOKAN_INFO_CLOSE)
                 logger.info("Create Dokan Success")
@@ -774,10 +748,43 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
             item.roi_back = self.position_offset(item.roi_back, offset)
         return res_list
 
+    @staticmethod
+    def _parse_countdown_seconds(cd_text: str):
+        """解析失败 CD 倒计时文本为秒数，无法解析返回 None。"""
+        if not cd_text:
+            return None
+        # 全角数字/冒号归一化
+        text = cd_text.translate(str.maketrans('０１２３４５６７８９：', '0123456789:'))
+        match = re.search(r'(\d+):(\d{1,2}):(\d{1,2})', text)
+        if match:
+            hours, minutes, seconds = (int(g) for g in match.groups())
+            if minutes < 60 and seconds < 60:
+                return hours * 3600 + minutes * 60 + seconds
+            return None
+        match = re.search(r'(\d+):(\d{1,2})', text)
+        if match:
+            minutes, seconds = int(match.group(1)), int(match.group(2))
+            if seconds < 60:
+                return minutes * 60 + seconds
+            return None
+        match = re.search(r'(\d+)\s*分(?:钟)?\s*(?:(\d+)\s*秒?)?', text)
+        if match:
+            minutes = int(match.group(1))
+            seconds = int(match.group(2)) if match.group(2) else 0
+            if seconds < 60:
+                return minutes * 60 + seconds
+            return None
+        match = re.search(r'(\d+)\s*秒', text)
+        if match:
+            return int(match.group(1))
+        match = re.fullmatch(r'\s*(\d+)\s*', text)
+        if match:
+            return int(match.group(1))
+        return None
+
     def start_cheering(self):
         cd_text = self.O_DOKEN_FAIL_CD.detect_text(self.device.image)
-        match = re.search(r'\d+', cd_text)
-        remain_seconds = int(match.group()) if match else None
+        remain_seconds = self._parse_countdown_seconds(cd_text)
         if not remain_seconds:
             logger.info(f'No remain seconds, exit cheering, cd_text[{cd_text}]')
             return
@@ -858,10 +865,13 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
             综上,点击左上角退出按钮区域
         """
         logger.info("try to quit battle...")
+        timeout_timer = Timer(120).start()
         while True:
             self.screenshot()
             if self.appear(self.I_RYOU_DOKAN_CENTER_TOP):
                 break
+            if timeout_timer.reached():
+                raise GameStuckError('Quit dokan battle timeout')
             if self.appear(self.I_RYOU_DOKAN_QUIT_BATTLE_ENSURE):
                 self.ui_click_until_disappear(self.I_RYOU_DOKAN_QUIT_BATTLE_ENSURE)
                 break
@@ -964,18 +974,27 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
         return (src[0] + offset[0], src[1] + offset[1]
                 , src[2] + offset[2], src[3] + offset[3])
 
-    def click_until_smt_disappear(self, click, stop, interval: float = 1):
-        if stop is None and (isinstance(click, RuleImage) or isinstance(click, RuleGif)):
-            stop = click
+    def click_until_smt_disappear(self, click, stop=None, interval: float = 1):
+        if stop is None:
+            if isinstance(click, (RuleImage, RuleGif, RuleOcr)):
+                # 目标自身可检测：以它作为消失判定对象
+                stop = click
+            else:
+                # 纯坐标点击规则无从判定消失：只点击一次（appear(None) 会抛 AttributeError）
+                self.click(click, interval=interval)
+                return
+        timeout_timer = Timer(120).start()
         while 1:
             self.screenshot()
             if not self.appear(stop):
                 break
+            if timeout_timer.reached():
+                raise GameStuckError(f'Wait for {stop} to disappear timeout in click_until_smt_disappear')
             if isinstance(click, RuleImage) or isinstance(click, RuleGif):
                 self.appear_then_click(click, interval=interval)
                 continue
             if isinstance(click, RuleClick):
-                self.click(click, interval)
+                self.click(click, interval=interval)
                 continue
             if isinstance(click, RuleOcr):
                 self.click(click)
@@ -992,11 +1011,11 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
         :param timeout: 总的超时时间（秒）。默认为10秒。
         :return: 如果在超时时间内找到目标元素，则返回True，否则返回False。
         """
-        start_time = time.time()
-        while (time.time() - start_time) < timeout:
+        start_time = time.monotonic()
+        while (time.monotonic() - start_time) < timeout:
             sleep(0.3)
             self.screenshot()
-            if self.appear(stop):
+            if stop is not None and self.appear(stop):
                 return True
             if isinstance(click, RuleImage) and self.appear_then_click(click, interval=interval):
                 continue
@@ -1033,109 +1052,110 @@ class ScriptTask(ExtendGreenMark, GameUi, SwitchSoul, DokanSceneDetector):
         # 绿标区域初始化标识，只初始化一次绿标区域
         need_init_green_mark_area = battle_config.green_enable
 
-        while True:
-            if cfg.general_battle_config.green_enable:
-                self.green_mark_screenshot(anti_wait_long_time)
-            else:
-                self.screenshot()
+        def is_battle_end() -> tuple[bool, bool]:
+            if battle_count_limit < 0:
+                logger.info(f"battle_count_limit:{battle_count_limit}")
+                return True, True
 
-            def is_battle_end() -> (bool, bool):
+            # 如果出现赢 就点击
+            if self.appear(GeneralBattle.I_WIN):
+                logger.info("Dokan guards eliminated, boss is on the way")
+                return True, True
 
-                if battle_count_limit < 0:
-                    logger.info(f"battle_count_limit:{battle_count_limit}")
-                    win = True
-                    return win, True
+            # 如果出现打败馆主的赢，就点击
+            if self.appear(self.I_RYOU_DOKAN_WIN):
+                logger.info("We've defeated the boss, and win the final game.")
+                return True, True
 
-                # 如果出现赢 就点击
-                if self.appear(GeneralBattle.I_WIN):
-                    logger.info("Dokan guards eliminated, boss is on the way")
-                    win = True
-                    return win, True
+            # 如果出现失败 就点击，返回False。 TODO 不知道挑战馆主失败是不是同一个画面？
+            if self.appear(GeneralBattle.I_FALSE):
+                logger.info("Battle failed")
+                return False, True
 
-                # 如果出现打败馆主的赢，就点击
-                if self.appear(self.I_RYOU_DOKAN_WIN):
-                    logger.info("We've defeated the boss, and win the final game.")
-                    win = True
-                    return win, True
+            # 如果领奖励
+            if self.appear(self.I_RYOU_DOKAN_BATTLE_OVER, threshold=0.6):
+                logger.info("Battle over")
+                return True, True
 
-                # 如果出现失败 就点击，返回False。 TODO 不知道挑战馆主失败是不是同一个画面？
-                if self.appear(GeneralBattle.I_FALSE):
-                    logger.info("Battle failed")
-                    win = False
-                    return win, True
+            # 如果领奖励出现金币
+            if self.appear(GeneralBattle.I_REWARD_GOLD):
+                logger.info("Reward gold")
+                return True, True
 
-                # 如果领奖励
-                if self.appear(self.I_RYOU_DOKAN_BATTLE_OVER, threshold=0.6):
-                    logger.info("Battle over")
-                    win = True
-                    return win, True
+            # 如果出现 寮境顶部“道馆突破”字样，表示已不再战斗中
+            # 可能是截图时绿标，导致没有检测到战斗结束
+            if self.appear(self.I_RYOU_DOKAN_CENTER_TOP):
+                logger.info("Exit Battle already")
+                # 因为不确定战斗成功还是失败，姑且当作成功
+                return True, True
 
-                # 如果领奖励出现金币
-                if self.appear(GeneralBattle.I_REWARD_GOLD):
-                    logger.info("Reward gold")
-                    win = True
-                    return win, True
+            return False, False
 
-                # 如果出现 寮境顶部“道馆突破”字样，表示已不再战斗中
-                # 可能是截图时绿标，导致没有检测到战斗结束
-                if self.appear(self.I_RYOU_DOKAN_CENTER_TOP):
-                    logger.info("Exit Battle already")
-                    # 因为不确定战斗成功还是失败，姑且当作成功
-                    win = True
-                    return win, True
+        # 无进展看门狗：新一轮战斗开始（IN_FIELD）时重置；
+        # 600 秒没有任何新轮次且未结束，判定卡死交 Restart 恢复（超时不伪装成战败）
+        progress_timer = Timer(600).start()
+        try:
+            while True:
+                if cfg.general_battle_config.green_enable:
+                    self.green_mark_screenshot(anti_wait_long_time)
+                else:
+                    self.screenshot()
 
-                return False, False
+                if progress_timer.reached():
+                    raise GameStuckError('Dokan battle made no progress for 600 seconds')
 
-            win, is_battle_end_and_exit = is_battle_end()
-            if is_battle_end_and_exit:
-                break
-
-            # 击败馆主后出现的 带成功失败的 突破排名 列表
-            if self.appear(self.I_RYOU_DOKAN_TOPPA_RANK):
-                logger.info("Dokan challenge success / failed")
-                # 只是点击尝试关闭改弹窗
-                self.click(self.C_DOKAN_TOPPA_RANK_CLOSE_AREA, interval=2)
-                continue
-
-            # 如果开启战斗过程随机滑动-如果启用绿标则禁止滑动
-            if battle_config.random_click_swipt_enable and not battle_config.green_enable:
-                logger.info("random swipt ...")
-                self.random_click_swipt()
-
-            # 打完一个小朋友，自动进入下一个小朋友
-            if self.appear(self.I_RYOU_DOKAN_IN_FIELD):
-                # 在此处判断战斗次数,防止开启额外的战斗
-                if battle_count_limit <= 0:
-                    win = True
+                win, is_battle_end_and_exit = is_battle_end()
+                if is_battle_end_and_exit:
                     break
-                self.device.click_record_clear()
-                self.device.stuck_record_clear()
 
-                logger.info("--------New battle starts---------")
+                # 击败馆主后出现的 带成功失败的 突破排名 列表
+                if self.appear(self.I_RYOU_DOKAN_TOPPA_RANK):
+                    logger.info("Dokan challenge success / failed")
+                    # 只是点击尝试关闭改弹窗
+                    self.click(self.C_DOKAN_TOPPA_RANK_CLOSE_AREA, interval=2)
+                    continue
 
-                if need_init_green_mark_area:
-                    need_init_green_mark_area = False
-                    # 初始化 green_mark
-                    self.init_green_mark_from_cfg(self.config.dokan.dokan_config.green_mark_shikigami_name,
-                                                  self.config.dokan.general_battle_config.green_mark)
-                if need_green_mark:
-                    need_green_mark = False
-                    # 缩短第一次绿标的检测时间，在短时间内触发标记动作
-                    self.set_disappear_count(self.MAX_DISAPPEAR_COUNT - 10)
+                # 如果开启战斗过程随机滑动-如果启用绿标则禁止滑动
+                if battle_config.random_click_swipt_enable and not battle_config.green_enable:
+                    logger.info("random swipt ...")
+                    self.random_click_swipt()
 
-                # 正式进攻会设定 2s - 10s 的随机延迟，避免攻击间隔及其相近被检测为脚本。
-                if cfg.dokan_config.random_delay:
-                    self.anti_detect(False, False, True)
+                # 打完一个小朋友，自动进入下一个小朋友
+                if self.appear(self.I_RYOU_DOKAN_IN_FIELD):
+                    # 在此处判断战斗次数,防止开启额外的战斗
+                    if battle_count_limit <= 0:
+                        win = True
+                        break
+                    self.device.click_record_clear()
+                    self.device.stuck_record_clear()
 
-                self.ui_click_until_disappear(self.I_RYOU_DOKAN_IN_FIELD, interval=0.4)
-                anti_wait_long_time()
-                battle_count_limit -= 1
+                    logger.info("--------New battle starts---------")
+                    progress_timer.reset()
+
+                    if need_init_green_mark_area:
+                        need_init_green_mark_area = False
+                        # 初始化 green_mark
+                        self.init_green_mark_from_cfg(self.config.dokan.dokan_config.green_mark_shikigami_name,
+                                                      self.config.dokan.general_battle_config.green_mark)
+                    if need_green_mark:
+                        need_green_mark = False
+                        # 缩短第一次绿标的检测时间，在短时间内触发标记动作
+                        self.set_disappear_count(self.MAX_DISAPPEAR_COUNT - 10)
+
+                    # 正式进攻会设定 2s - 10s 的随机延迟，避免攻击间隔及其相近被检测为脚本。
+                    if cfg.dokan_config.random_delay:
+                        self.anti_detect(False, False, True)
+
+                    self.ui_click_until_disappear(self.I_RYOU_DOKAN_IN_FIELD, interval=0.4)
+                    anti_wait_long_time()
+                    battle_count_limit -= 1
+                    continue
+
+                sleep(0.02)
                 continue
 
-            sleep(0.02)
-            continue
-
-        self.stop_green_mark()
+        finally:
+            self.stop_green_mark()
         logger.info(f"Win: {win}")
         return win
 

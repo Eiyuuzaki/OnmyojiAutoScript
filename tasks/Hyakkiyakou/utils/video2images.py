@@ -59,7 +59,7 @@ class TransformVideo(HyakkiyakouAssets):
             save_path = Path(save_path)
         save_path.mkdir(parents=True, exist_ok=True)
         # 获取时间戳的str形式，用来命名图片
-        datetime_now = datetime.now().strftime('%Y%m%dT%H%M%S')
+        datetime_now = datetime.now().strftime('%Y%m%dT%H%M%S%f')
         logger.info(f'Start transform video {video}')
 
         cap = cv2.VideoCapture(str(video))
@@ -67,7 +67,24 @@ class TransformVideo(HyakkiyakouAssets):
             logger.error(f'{video} open failed')
             return
         fps = cap.get(cv2.CAP_PROP_FPS)
-        frame_skip = int(fps * self.interval)
+        if not fps or fps <= 0:
+            logger.error(f'{video} has invalid fps: {fps}')
+            cap.release()
+            return
+        if not self.interval or self.interval <= 0:
+            logger.error(f'interval must be positive, got {self.interval}')
+            cap.release()
+            return
+        frame_skip = max(1, int(fps * self.interval))
+        count_frame = 0  # 抽帧用的
+        index_frame = 0  # 记录
+        try:
+            self._parse_frames(cap, video, save_path, datetime_now, frame_skip, mode)
+        finally:
+            cap.release()
+        logger.info(f'{video} done')
+
+    def _parse_frames(self, cap, video: Path, save_path: Path, datetime_now: str, frame_skip: int, mode: int):
         count_frame = 0  # 抽帧用的
         index_frame = 0  # 记录
         while 1:
@@ -75,7 +92,7 @@ class TransformVideo(HyakkiyakouAssets):
             if not ret:
                 break
 
-                # 抽帧
+            # 抽帧
             count_frame += 1
             if count_frame % frame_skip != 0:
                 continue
@@ -110,13 +127,14 @@ class TransformVideo(HyakkiyakouAssets):
                     img_b = frame[h-640:, 640:1280]
                 case _:
                     raise ValueError('mode must be 0, 1, or 2')
+            # 文件名带视频名，避免同一秒批量处理多个视频时互相覆盖
+            prefix = f'{video.stem}_{datetime_now}_{index_frame:05d}'
             if img_a is not None:
-                cv2.imwrite(str(save_path / f'{datetime_now}_{index_frame:05d}a.png'), img_a)
+                if not cv2.imwrite(str(save_path / f'{prefix}a.png'), img_a):
+                    logger.error(f'Failed to write {prefix}a.png')
             if img_b is not None:
-                cv2.imwrite(str(save_path / f'{datetime_now}_{index_frame:05d}b.png'), img_b)
-
-        cap.release()
-        logger.info(f'{video} done')
+                if not cv2.imwrite(str(save_path / f'{prefix}b.png'), img_b):
+                    logger.error(f'Failed to write {prefix}b.png')
 
 
 if __name__ == '__main__':

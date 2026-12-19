@@ -4,16 +4,13 @@
 import cv2
 import numpy as np
 
-from pathlib import Path
 from cached_property import cached_property
 
-from module.base.utils import color_similarity_2d, load_image, save_image
+from module.base.utils import color_similarity_2d
 from module.atom.gif import RuleGif
-from module.atom.image import RuleImage
 
 from tasks.base_task import BaseTask
 from tasks.Exploration.assets import ExplorationAssets
-from dev_tools.assets_test import detect_image
 
 
 class Version(BaseTask):
@@ -87,7 +84,6 @@ if __name__ == '__main__':
     # targe = ExplorationAssets.I_UP_COIN
     # print(targe.test_match(image))
 
-    from dev_tools.get_images import GetAnimation
     from module.logger import logger
     from module.config.config import Config
     from module.device.device import Device

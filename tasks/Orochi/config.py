@@ -1,9 +1,8 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-from pydantic import BaseModel, Field
+from pydantic import Field
 from enum import Enum
-from datetime import datetime, time
 
 from tasks.Component.SwitchSoul.switch_soul_config import SwitchSoulConfig as BaseSwitchSoulConfig
 from tasks.Component.config_scheduler import Scheduler
@@ -42,7 +41,7 @@ class OrochiConfig(ConfigBase):
     # 限制时间
     limit_time: Time = Field(default=Time(minute=30), description='limit_time_help')
     # 限制次数
-    limit_count: int = Field(default=30, description='limit_count_help')
+    limit_count: int = Field(default=30, ge=1, description='limit_count_help')
     # 是否开启御魂加成
     soul_buff_enable: bool = Field(default=False, description='soul_buff_enable_help')
     # 是否御魂结束检测是否出现真蛇

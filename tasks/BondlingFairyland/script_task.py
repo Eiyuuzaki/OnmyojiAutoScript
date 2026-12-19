@@ -13,13 +13,13 @@ from module.exception import TaskEnd
 from module.logger import logger
 from tasks.BondlingFairyland.assets import BondlingFairylandAssets
 from tasks.BondlingFairyland.battle import BondlingBattle
-from tasks.BondlingFairyland.config import BondlingMode, BondlingClass, BondlingSwitchSoul, BondlingConfig, UserStatus
+from tasks.BondlingFairyland.config import BondlingMode, BondlingClass, BondlingConfig, UserStatus
 from tasks.BondlingFairyland.config_battle import BattleConfig
 from tasks.BondlingFairyland.general_invite import GeneralInvite
 from tasks.Component.GeneralBattle.assets import GeneralBattleAssets
 from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig
 from tasks.Component.GeneralRoom.general_room import GeneralRoom
-from tasks.Component.SwitchSoul.switch_soul import SwitchSoul, switch_parser
+from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
 from tasks.GameUi.game_ui import GameUi
 from tasks.GameUi.page import page_main, page_bondling_fairyland, page_shikigami_records, page_mall
 from tasks.RichMan.assets import RichManAssets
@@ -182,11 +182,9 @@ class ScriptTask(GameUi, GeneralInvite, GeneralRoom, BondlingBattle, SwitchSoul,
                         continue
         # 当结束或者是失败退出循环的时候只有两个UI的可能，在房间或者是在组队界面
         # 如果在房间就退出
-        if self.exit_room():
-            pass
+        self.exit_room()
         # 如果在组队界面就退出
-        if self.exit_team():
-            pass
+        self.exit_team()
 
         self.goto_page(page_bondling_fairyland)
         # 引用配置
@@ -247,11 +245,9 @@ class ScriptTask(GameUi, GeneralInvite, GeneralRoom, BondlingBattle, SwitchSoul,
             if self.appear(self.I_GI_HOME) or self.appear(self.I_GI_EXPLORE) or self.appear(self.I_BALL_AREA) or self.appear(self.I_BALL_HELP) :
                 break
             # 如果可能在房间就退出
-            if self.exit_room():
-                pass
+            self.exit_room()
             # 如果还在战斗中，就退出战斗
-            if self.exit_battle():
-                pass
+            self.exit_battle()
                 # 引用配置
         if UserStatus.MEMBER == self.config.bondling_fairyland.bondling_config.user_status:
             self.goto_page(page_main)
@@ -474,9 +470,11 @@ class ScriptTask(GameUi, GeneralInvite, GeneralRoom, BondlingBattle, SwitchSoul,
 
     def is_room_dead(self) -> bool:
         # 如果在探索界面或者是出现在组队界面，那就是可能房间死了
-        sleep(0.5)
+        # 两次判断之间必须重新截图，否则第二次看的还是同一帧
+        self.screenshot()
         if self.appear(self.I_MATCHING) or self.appear(self.I_CHECK_EXPLORATION):
             sleep(0.5)
+            self.screenshot()
             if self.appear(self.I_MATCHING) or self.appear(self.I_CHECK_EXPLORATION):
                 return True
         return False
@@ -528,7 +526,10 @@ class ScriptTask(GameUi, GeneralInvite, GeneralRoom, BondlingBattle, SwitchSoul,
             if self.appear_then_click(self.I_BALL_AREA, interval=1.2):
                 continue
         # 点击对应地域并返回契灵主界面
-        self.ui_click(get_click_area(index), self.I_BALL_AREA, interval=0.8)
+        click_area = get_click_area(index)
+        if click_area is None:
+            raise ValueError(f'Invalid bondling area index: {index}, expected 1-8')
+        self.ui_click(click_area, self.I_BALL_AREA, interval=0.8)
 
     def capture_setting(self, mode: BondlingMode) -> None:
         """
@@ -601,7 +602,7 @@ class ScriptTask(GameUi, GeneralInvite, GeneralRoom, BondlingBattle, SwitchSoul,
             if self.appear_then_click(self.I_BF_UNLOCK, interval=1):
                 continue
 
-    def get_bondling_class(self) -> BondlingClass or None:
+    def get_bondling_class(self) -> BondlingClass | None:
         """
         获取契灵的种类 (这个不应该一开始就调用因为这些会有出场动画)
         :return:
@@ -617,7 +618,7 @@ class ScriptTask(GameUi, GeneralInvite, GeneralRoom, BondlingBattle, SwitchSoul,
             return BondlingClass.AZURE_BASAN
         return None
 
-    @cached_property
+    @property
     def limit_time(self) -> timedelta:
         if not self.config.bondling_fairyland.bondling_config.limit_time:
             return timedelta(minutes=20)
@@ -763,7 +764,8 @@ class ScriptTask(GameUi, GeneralInvite, GeneralRoom, BondlingBattle, SwitchSoul,
 
             if accept_timer.reached():
                 logger.info(f"队员点击接受超时:{accept_timer.current()}, 退出")
-                break
+                # 超时不等于接受成功：返回 False 让调用方继续做房间/接管检测
+                return False
 
             if self.is_in_room():
                 logger.info("契灵：已经在组队房间中")

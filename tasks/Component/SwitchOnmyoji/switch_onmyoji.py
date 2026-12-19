@@ -13,14 +13,25 @@ class SwitchOnmyoji(BaseTask, SwitchOnmyojiAssets):
     SWITCH_TAB_TIMEOUT = 20
     SWITCH_BATTLE_TIMEOUT = 20
 
+    _HEROES = frozenset({Onmyoji.YORIMITSU, Onmyoji.MICHINAGA})
+    _ONMYOJI_BATTLE_DICT = {
+        Onmyoji.SEIMI: SwitchOnmyojiAssets.I_SEIMI_BATTLE,
+        Onmyoji.KAGURA: SwitchOnmyojiAssets.I_KAGURA_BATTLE,
+        Onmyoji.HIROMASA: SwitchOnmyojiAssets.I_HIROMASA_BATTLE,
+        Onmyoji.YAO_BIKUNI: SwitchOnmyojiAssets.I_YAO_BIKUNI_BATTLE,
+    }
+    _HERO_BATTLE_DICT = {
+        Onmyoji.YORIMITSU: SwitchOnmyojiAssets.I_YORIMITSU_BATTLE,
+        Onmyoji.MICHINAGA: SwitchOnmyojiAssets.I_MICHINAGA_BATTLE,
+    }
+
     def switch_onmyoji(self, onmyoji: Onmyoji):
         """
         切换阴阳师, 要求已经进入阴阳术界面, 最后会留在阴阳术界面
         :param onmyoji: 阴阳师
         """
         logger.hr('Switch onmyoji', 2)
-        hero = [Onmyoji.YORIMITSU, Onmyoji.MICHINAGA]
-        if onmyoji in hero:
+        if onmyoji in self._HEROES:
             self.ui_click(self.I_ONMYOJI_CHECK, self.I_HERO_CHECK, interval=0.8)
             self.switch_role(onmyoji, self._get_hero_battle_dict(), self.I_HERO_CHECK)
         else:
@@ -60,25 +71,23 @@ class SwitchOnmyoji(BaseTask, SwitchOnmyojiAssets):
             if self.appear(check_img, interval=0.8):
                 break
             if self.appear(battle_img, interval=0.8):
-                self.ui_click(self.I_UI_BACK_BLUE, check_img, interval=1.2)
+                # ui_click only returns True once check_img is seen; bound
+                # it with a timeout and verify, instead of relying solely
+                # on the device stuck detector to break an endless loop.
+                if not self.ui_click(self.I_UI_BACK_BLUE, check_img, interval=1.2,
+                                     timeout=self.SWITCH_BATTLE_TIMEOUT):
+                    raise ScriptError(f'Switch onmyoji: cannot confirm return to the '
+                                      f'onmyoji page after selecting {role}')
                 break
             self.click(battle_img, interval=1.2)
 
     def _get_onmyoji_battle_dict(self):
         """获取阴阳师出战图标映射"""
-        return {
-            Onmyoji.SEIMI: self.I_SEIMI_BATTLE,
-            Onmyoji.KAGURA: self.I_KAGURA_BATTLE,
-            Onmyoji.HIROMASA: self.I_HIROMASA_BATTLE,
-            Onmyoji.YAO_BIKUNI: self.I_YAO_BIKUNI_BATTLE,
-        }
+        return self._ONMYOJI_BATTLE_DICT
 
     def _get_hero_battle_dict(self):
         """获取英杰出战图标映射"""
-        return {
-            Onmyoji.YORIMITSU: self.I_YORIMITSU_BATTLE,
-            Onmyoji.MICHINAGA: self.I_MICHINAGA_BATTLE,
-        }
+        return self._HERO_BATTLE_DICT
 
 
 if __name__ == '__main__':

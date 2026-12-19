@@ -1,6 +1,8 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
+from datetime import timedelta
+
 from pydantic import Field
 
 from tasks.Component.config_base import ConfigBase, TimeDelta, DateTime, Time
@@ -10,8 +12,11 @@ class Scheduler(ConfigBase):
     next_run: DateTime = Field(default=DateTime.fromisoformat("2023-01-01 00:00:00"), description='next_run_help')
     priority: int = Field(default=5, description='priority_help')
 
-    success_interval: TimeDelta = Field(default=TimeDelta(days=1), description='success_interval_help')
-    failure_interval: TimeDelta = Field(default=TimeDelta(days=1), description='failure_interval_help')
+    # gt=0: a zero/negative interval would reschedule the task immediately
+    # (or into the past). ConfigBase substitutes the 1-day default on
+    # greater_than range errors instead of failing config load.
+    success_interval: TimeDelta = Field(default=TimeDelta(days=1), gt=timedelta(0), description='success_interval_help')
+    failure_interval: TimeDelta = Field(default=TimeDelta(days=1), gt=timedelta(0), description='failure_interval_help')
     server_update: Time = Field(default=Time(hour=9, minute=0, second=0), description='server_update_help')
     delay_date: int = Field(default=1, description='delay_date_help', ge=1, le=31)
     float_time: Time = Field(default=Time(hour=0, minute=0, second=0), description='float_time_help')

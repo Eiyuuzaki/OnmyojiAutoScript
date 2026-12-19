@@ -20,6 +20,18 @@ class ActionSequence:
     actions: tuple[ActionLike, ...]
     success_index: int = 0
 
+    def __post_init__(self):
+        if not self.actions:
+            raise ValueError("ActionSequence requires at least one action")
+        if not isinstance(self.success_index, int) or isinstance(self.success_index, bool):
+            raise ValueError(f"success_index must be an int, got {self.success_index!r}")
+        # Negative indices follow Python semantics; anything outside
+        # [-len(actions), len(actions)) would IndexError in the executor.
+        if not -len(self.actions) <= self.success_index < len(self.actions):
+            raise ValueError(
+                f"success_index {self.success_index} out of range for "
+                f"{len(self.actions)} actions")
+
 
 @dataclass(frozen=True)
 class ConditionalAction:

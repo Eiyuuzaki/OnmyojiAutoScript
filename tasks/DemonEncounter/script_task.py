@@ -5,7 +5,6 @@ import time
 from time import sleep
 
 from enum import Enum
-from cached_property import cached_property
 from datetime import datetime, timedelta
 
 from module.logger import logger
@@ -13,12 +12,11 @@ from module.exception import GameStuckError, TaskEnd
 from module.base.timer import Timer
 
 from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
-from tasks.DemonEncounter.config import BossType, DemonEncounter, convert_to_general_battle_config
+from tasks.DemonEncounter.config import BossType, DemonEncounter, convert_to_general_battle_config, parse_group_team
 from tasks.GameUi.game_ui import GameUi
 from tasks.GameUi.page import page_town, page_demon_encounter_realworld, page_shikigami_records
 from tasks.DemonEncounter.assets import DemonEncounterAssets
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
-from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig
 from tasks.DemonEncounter.data.answer import Answer
 
 
@@ -53,6 +51,13 @@ class ScriptTask(GameUi, GeneralBattle, DemonEncounterAssets, SwitchSoul):
             self.set_next_run(task='DemonEncounter', success=True, finish=False)
             raise TaskEnd('DemonEncounter')
         self.execute_lantern()
+        # 灯笼里可能已经打掉今日大鬼王：重新确认剩余次数，避免无谓搜寻到卡死
+        self.goto_page(page_demon_encounter_realworld)
+        self.screenshot()
+        if self.check_challenge_done():
+            logger.info('Challenge count exhausted after lanterns, skip boss search')
+            self.set_next_run(task='DemonEncounter', success=True, finish=False)
+            raise TaskEnd('DemonEncounter')
         self.execute_boss()
 
         self.set_next_run(task='DemonEncounter', success=True, finish=False)
@@ -77,9 +82,9 @@ class ScriptTask(GameUi, GeneralBattle, DemonEncounterAssets, SwitchSoul):
         """
         select_best_demon = getattr(self.conf.best_demon_boss_config, f'{self.boss_type}_select', False)
         if select_best_demon:
-            group, team = getattr(self.conf.best_demon_soul_config, self.boss_type).split(",")
+            group, team = parse_group_team(getattr(self.conf.best_demon_soul_config, self.boss_type, ''))
         else:
-            group, team = getattr(self.conf.demon_soul_config, self.boss_type).split(",")
+            group, team = parse_group_team(getattr(self.conf.demon_soul_config, self.boss_type, ''))
         if group and team:
             self.run_switch_soul_by_name(group, team)
             return
@@ -156,10 +161,11 @@ class ScriptTask(GameUi, GeneralBattle, DemonEncounterAssets, SwitchSoul):
                                 break
                             time.sleep(0.2)
 
-                # 3次搜索都没找到: 重进地图清状态, 最多3轮
-                logger.info(f'Boss not found, re-enter demon encounter map (round {reenter_round}/3)')
-                self.goto_page(page_town)
-                self.goto_page(page_demon_encounter_realworld)
+                # 3次搜索都没找到: 重进地图清状态, 最多3轮（最后一轮后不再重进）
+                if reenter_round < 3:
+                    logger.info(f'Boss not found, re-enter demon encounter map (round {reenter_round}/3)')
+                    self.goto_page(page_town)
+                    self.goto_page(page_demon_encounter_realworld)
 
             raise GameStuckError(
                 f'Cannot enter {boss_name} after 3 re-enter rounds'
@@ -197,7 +203,7 @@ class ScriptTask(GameUi, GeneralBattle, DemonEncounterAssets, SwitchSoul):
                     logger.warning('Boss battle already done')
                     self.set_next_run(task='DemonEncounter', success=False, finish=True, server=True)
                     self.ui_click_until_disappear(self.I_UI_BACK_RED)
-                    raise TaskEnd('DemonEncounter')
+                    raise TaskEnd('DemonEncounter', success=False)
 
                 if (self.appear_then_click(self.I_BOSS_FIRE, interval=3)
                         or self.appear_then_click(self.I_BEST_BOSS_FIRE, interval=3)):
@@ -276,11 +282,11 @@ class ScriptTask(GameUi, GeneralBattle, DemonEncounterAssets, SwitchSoul):
         ocr_timer = Timer(0.8)
         ocr_timer.start()
         while 1:
-            self.screenshot()
             if not ocr_timer.reached():
+                time.sleep(0.1)
                 continue
-            else:
-                ocr_timer.reset()
+            ocr_timer.reset()
+            self.screenshot()
             cu, re, total = self.O_DE_COUNTER.ocr(self.device.image)
             if cu + re != total:
                 logger.warning('Lantern count error')
@@ -419,15 +425,8 @@ class ScriptTask(GameUi, GeneralBattle, DemonEncounterAssets, SwitchSoul):
             answer_1 = self.O_LETTER_ANSWER_1.detect_text(self.device.image)
             answer_2 = self.O_LETTER_ANSWER_2.detect_text(self.device.image)
             answer_3 = self.O_LETTER_ANSWER_3.detect_text(self.device.image)
-            if answer_1 == '其余选项皆对':
-                index = 1
-            elif answer_2 == '其余选项皆对':
-                index = 2
-            elif answer_3 == '其余选项皆对':
-                index = 3
-            if not index:
-                index = Answer().answer_one(question=question, options=[answer_1, answer_2, answer_3])
-            if index is None:
+            index = Answer().answer_one(question=question, options=[answer_1, answer_2, answer_3])
+            if index not in click_match:
                 index = 1
             logger.info(f'Question: {question}, Answer: {index}')
             return click_match[index]
@@ -541,9 +540,9 @@ class ScriptTask(GameUi, GeneralBattle, DemonEncounterAssets, SwitchSoul):
             target_time = datetime(now.year, now.month, now.day, 17, 30, 0)
             self.set_next_run(task='DemonEncounter', success=False, finish=False, target=target_time)
             return False
-        elif now.hour >= 23:
-            # 23点之后，推迟到第二天的17:30
-            logger.info('After 23:00, wait to 17:30')
+        elif now.hour >= 22:
+            # 22点之后首领已消失，推迟到第二天的17:30
+            logger.info('After 22:00, wait to 17:30')
             target_time = datetime(now.year, now.month, now.day, 17, 30, 0) + timedelta(days=1)
             self.set_next_run(task='DemonEncounter', success=False, finish=False, target=target_time)
             return False
@@ -603,8 +602,6 @@ class ScriptTask(GameUi, GeneralBattle, DemonEncounterAssets, SwitchSoul):
         :param target: 图片规则
         :return: 点击成功返回True
         """
-        from module.base.timer import Timer
-        from module.exception import TaskEnd
         timeout = 60
         timer = Timer(timeout)
         timer.start()

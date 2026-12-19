@@ -1,11 +1,11 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from tasks.Component.GeneralBattle.config_general_battle import GreenMarkType
 from tasks.Component.config_scheduler import Scheduler
-from tasks.Component.config_base import ConfigBase, TimeDelta
+from tasks.Component.config_base import ConfigBase
 from tasks.Component.BaseActivity.config_activity import GeneralClimb
 
 
@@ -19,8 +19,14 @@ def check_soul_by_number(enable_switch: bool, group_team: str, label: str):
     parts = group_team.split(',')
     if len(parts) != 2:
         raise ValueError(f"[{label}]The length of the switch soul configuration must be equal to 2")
-    if not all(p.strip().isdigit() for p in parts):
+    try:
+        group, team = (int(part.strip()) for part in parts)
+    except ValueError:
         raise ValueError(f"[{label}]Switching soul configurations must be numeric")
+    # Downstream switch_soul_one only accepts group 1-7 and team 1-4;
+    # reject out-of-range values here instead of mid-switch.
+    if not 1 <= group <= 7 or not 1 <= team <= 4:
+        raise ValueError(f"[{label}]Switch soul group must be 1-7 and team 1-4, got {group},{team}")
 
 
 def check_soul_by_ocr(enable_switch: bool, group_team: str, label: str):
@@ -61,16 +67,20 @@ class SwitchSoulConfig(BaseModel):
         label_set = self.get_label_set()
         for label in label_set:
             enable_num = getattr(self, f"enable_switch_{label}", False)
-            team = getattr(self, f"{label}_group_team", None)
-            check_soul_by_number(enable_num, team, label=label.upper())
-
             enable_ocr = getattr(self, f"enable_switch_{label}_by_name", False)
-            team_name = getattr(self, f"{label}_group_team_name", None)
-            check_soul_by_ocr(enable_ocr, team_name, label=label.upper())
+            # Runtime priority: by-name switching wins when both are on
+            # (see ScriptTask.switch_soul), so only validate the path
+            # that will actually run.
+            if enable_ocr:
+                team_name = getattr(self, f"{label}_group_team_name", None)
+                check_soul_by_ocr(enable_ocr, team_name, label=label.upper())
+            else:
+                team = getattr(self, f"{label}_group_team", None)
+                check_soul_by_number(enable_num, team, label=label.upper())
         return self
 
     def get_label_set(self):
-        return {field.replace("enable_switch_", "") for field in self.model_fields if
+        return {field.replace("enable_switch_", "") for field in type(self).model_fields if
                      field.startswith("enable_switch_") and not field.endswith("by_name")}
 
 

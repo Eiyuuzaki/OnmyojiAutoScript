@@ -5,18 +5,18 @@ import time
 import re
 from cached_property import cached_property
 
-from tasks.base_task import BaseTask
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
 from tasks.GameUi.game_ui import GameUi
 from tasks.GameUi.page import page_realm_raid, page_main, page_shikigami_records
 from tasks.RealmRaid.assets import RealmRaidAssets
-from tasks.RealmRaid.config import RealmRaid, RaidMode, AttackNumber, WhenAttackFail
+from tasks.RealmRaid.config import RealmRaid, RaidMode, WhenAttackFail
 from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
 from tasks.Component.GeneralBattle.battle_wait import battle_wait_strategy
 
 
 from module.logger import logger
-from module.exception import TaskEnd
+from module.base.timer import Timer
+from module.exception import TaskEnd, GameStuckError
 from module.atom.image_grid import ImageGrid
 from module.atom.image import RuleImage
 from module.atom.click import RuleClick
@@ -49,14 +49,20 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         # 点击勋章的挑战 和挑战
         time.sleep(0.2)
         is_click = False
+        medal_timeout = Timer(60).start()
         while 1:
+            if medal_timeout.reached():
+                raise GameStuckError('RealmRaid medal challenge button not found')
             self.screenshot()
 
             if self.appear(self.I_FIRE, threshold=0.8):
                 break
 
             if self.appear_then_click(self.I_SOUL_RAID, interval=1.5):
+                soul_raid_timeout = Timer(60).start()
                 while 1:
+                    if soul_raid_timeout.reached():
+                        raise GameStuckError('RealmRaid reward popup did not close')
                     self.screenshot()
                     if self.appear_then_click(self.I_SOUL_RAID, interval=1.5):
                         continue
@@ -75,7 +81,10 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
 
         # 点击挑战
         self.wait_until_appear(self.I_FIRE)
+        fire_timeout = Timer(60).start()
         while 1:
+            if fire_timeout.reached():
+                raise GameStuckError('RealmRaid challenge button did not close')
             self.screenshot()
             if self.appear_then_click(self.I_FIRE, interval=2):
                 continue
@@ -133,7 +142,10 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         self.screenshot()
         if self.appear(self.I_FROG_RAID):
             logger.info(f'Click {self.I_FROG_RAID.name}')
+            frog_popup_timeout = Timer(60).start()
             while 1:
+                if frog_popup_timeout.reached():
+                    raise GameStuckError('RealmRaid frog popup did not close')
                 self.screenshot()
                 if not self.appear(self.I_FROG_RAID):
                     break
@@ -151,7 +163,11 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         success = True
         last_battle = True  # 记录上一次战斗的结果
         # 更改循环顺序
+        # 主循环跨多场战斗，用无进展超时：每完成一场战斗（或一次成功刷新）重置
+        progress_timeout = Timer(900).start()
         while 1:
+            if progress_timeout.reached():
+                raise GameStuckError('RealmRaid no battle progress timeout')
             self.screenshot()
             #看到弹窗点掉，不然会卡死
             if self.appear(self.I_UI_CONFIRM):
@@ -172,6 +188,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
                 if con.raid_config.when_attack_fail == WhenAttackFail.CONTINUE:
                     logger.info('No one can attack and then refresh')
                     if self.check_refresh():
+                        progress_timeout.reset()
                         continue
                     else:
                         success = False
@@ -187,25 +204,28 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
                     break
             # 判断是不是左上角第一个
             lock_before = con.general_battle_config.lock_team_enable
-            if index == 1:
-                logger.info('Now is the first one')
-                if con.raid_config.exit_four:
-                    logger.info('Exit four enable')
-                    self.fire(index)
-                    self.run_general_battle_back(con.general_battle_config, exit_four=True)
-                    self.fire(index)
-                    self.run_general_battle_back(con.general_battle_config, exit_four=True)
-                    self.fire(index)
-                    self.run_general_battle_back(con.general_battle_config, exit_four=True)
-                    self.fire(index)
-                    self.run_general_battle_back(con.general_battle_config, exit_four=True)
-            elif self.check_medal_is_frog(frog, medal, index):
-                # 如果挑战的这只是呱太的话，就要把锁定改为不锁定
-                con.general_battle_config.lock_team_enable = False
-            self.fire(index)
-            last_battle = self.run_general_battle(con.general_battle_config)
-            if lock_before:
+            try:
+                if index == 1:
+                    logger.info('Now is the first one')
+                    if con.raid_config.exit_four:
+                        logger.info('Exit four enable')
+                        self.fire(index)
+                        self.run_general_battle_back(con.general_battle_config, exit_four=True)
+                        self.fire(index)
+                        self.run_general_battle_back(con.general_battle_config, exit_four=True)
+                        self.fire(index)
+                        self.run_general_battle_back(con.general_battle_config, exit_four=True)
+                        self.fire(index)
+                        self.run_general_battle_back(con.general_battle_config, exit_four=True)
+                elif self.check_medal_is_frog(frog, medal, index):
+                    # 如果挑战的这只是呱太的话，就要把锁定改为不锁定
+                    con.general_battle_config.lock_team_enable = False
+                self.fire(index)
+                last_battle = self.run_general_battle(con.general_battle_config)
+            finally:
+                # 无论战斗是否抛异常都恢复阵容锁定配置
                 con.general_battle_config.lock_team_enable = lock_before
+            progress_timeout.reset()
             # 检查是否每三次领一个奖励
             if self.reward_detect_click(False):
                 logger.info('Rewards of three wins')
@@ -235,7 +255,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         self.ui_click(self.I_BACK_RED, self.I_CHECK_EXPLORATION)
         self.goto_page(page_main)
         self.set_next_run(task='RealmRaid', success=success, finish=True)
-        raise TaskEnd
+        raise TaskEnd(success=success)
 
 
 
@@ -254,7 +274,10 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         :return:
         """
         if lock_team_enable:
+            lock_timeout = Timer(60).start()
             while 1:
+                if lock_timeout.reached():
+                    raise GameStuckError('RealmRaid failed to lock team')
                 self.screenshot()
                 if self.appear_then_click(self.I_UNLOCK, interval=1):
                     continue
@@ -266,7 +289,10 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
                     break
             logger.info(f'Click {self.I_UNLOCK.name}')
         else:
+            unlock_timeout = Timer(60).start()
             while 1:
+                if unlock_timeout.reached():
+                    raise GameStuckError('RealmRaid failed to unlock team')
                 self.screenshot()
                 if self.appear_then_click(self.I_LOCK, interval=1):
                     continue
@@ -424,7 +450,10 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         # 识别突破卷区域，如果识别到了且其中含有文字，即有聊天框遮挡则进入循环，等待三胜奖励出现并点击，循环退出条件为识别到票（即*/*的形式）
         if text != "":
             if re.search(r'[\u4e00-\u9fff]', text):
+                reward_timeout = Timer(60).start()
                 while 1:
+                    if reward_timeout.reached():
+                        return False
                     self.screenshot()
                     result = self.O_TEXT.ocr(self.device.image)
                     if not re.search(r'[\u4e00-\u9fff]', result) and re.search(r'(\d+)/(\d+)', result):
@@ -444,6 +473,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         #             return True
         #         if self.appear_then_click(self.I_SOUL_RAID, interval=1.5):
         #             continue
+        return False
 
     def check_refresh(self, screenshot: bool=True) -> bool:
         """
@@ -457,13 +487,21 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         if not self.appear(self.I_FRESH):
             logger.info(f'No find refresh button and it is in CD')
             return False
+        confirm_appear_timeout = Timer(60).start()
         while 1:
+            if confirm_appear_timeout.reached():
+                logger.warning('Refresh confirm dialog did not appear')
+                return False
             self.screenshot()
             if self.appear(self.I_UI_CONFIRM):
                 break
             if self.appear_then_click(self.I_FRESH, interval=1):
                 continue
+        confirm_disappear_timeout = Timer(60).start()
         while 1:
+            if confirm_disappear_timeout.reached():
+                logger.warning('Refresh confirm dialog did not disappear')
+                return False
             self.screenshot()
             if not self.appear(self.I_UI_CONFIRM):
                 return True
@@ -477,7 +515,10 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         :return:
         """
         retry_clean = 0
+        clean_timeout = Timer(60).start()
         while not self.appear(self.I_RR_PERSON):
+            if clean_timeout.reached():
+                raise GameStuckError('RealmRaid raid title did not appear')
             if retry_clean > 20:
                 logger.warning("Stuck too long, try force quit or random click")
             
@@ -502,7 +543,10 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         click = self.partition[order - 1]
         
         # 进攻循环
+        attack_timeout = Timer(60).start()
         while 1:
+            if attack_timeout.reached():
+                raise GameStuckError('RealmRaid attack UI did not close')
             self.screenshot()
             
             # 双重保险：如果在进攻阶段又弹出了窗口，也把它关掉

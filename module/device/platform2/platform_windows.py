@@ -12,12 +12,56 @@ from module.device.platform2.platform_base import PlatformBase
 from module.device.platform2.emulator_windows import Emulator, EmulatorInstance, EmulatorManager
 from module.logger import logger
 
-import ctypes
 from ctypes import wintypes
 
 
 class EmulatorUnknown(Exception):
     pass
+
+
+def _configure_user32():
+    """
+    Declare pointer-sized HWND signatures so 64-bit handles are not
+    truncated to the ctypes default c_int.
+    """
+    try:
+        user32 = ctypes.windll.user32
+    except AttributeError:
+        return
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetForegroundWindow.argtypes = []
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.FlashWindow.restype = wintypes.BOOL
+    user32.FlashWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+    user32.EnumWindows.restype = wintypes.BOOL
+
+
+_configure_user32()
+
+# Instance names come from folders and config files; only allow characters
+# that cannot break out of a command line argument.
+_INSTANCE_NAME_RE = re.compile(r'^[A-Za-z0-9_.\-]+$')
+
+
+def _validate_instance_name(name) -> str:
+    if not isinstance(name, str) or not _INSTANCE_NAME_RE.match(name):
+        raise EmulatorUnknown(f'Invalid emulator instance name: {name!r}')
+    return name
+
+
+def _validate_instance_id(instance_id, kind: str) -> int:
+    if isinstance(instance_id, bool) or not isinstance(instance_id, int) or instance_id < 0:
+        raise EmulatorUnknown(f'Cannot get {kind} instance index: {instance_id!r}')
+    return instance_id
 
 def _window_keyword(window_name) -> str:
     """窗口标题关键字，空标题返回空串（调用方需自行跳过，否则会匹配所有窗口）"""
@@ -37,19 +81,21 @@ def minimize_by_name(window_name, convert_hidden=True):
         return
 
     def callback(hwnd, lParam):
-        title = get_window_title(hwnd)
-        if keyword in title.lower():
-            # 检查窗口当前状态
-            is_visible = ctypes.windll.user32.IsWindowVisible(hwnd)
-            
-            if is_visible:
-                # 可见窗口 → 最小化
-                minimize_window(hwnd)
-                logger.info(f'最小化可见窗口: {title}')
-            elif convert_hidden:
-                # 隐藏窗口 → 改为最小化不激活
-                ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_SHOWMINNOACTIVE
-                logger.info(f'隐藏窗口改为最小化: {title}')
+        try:
+            title = get_window_title(hwnd)
+            if keyword in title.lower():
+                # 检查窗口当前状态
+                is_visible = ctypes.windll.user32.IsWindowVisible(hwnd)
+                if is_visible:
+                    # 可见窗口 → 最小化
+                    minimize_window(hwnd)
+                    logger.info(f'最小化可见窗口: {title}')
+                elif convert_hidden:
+                    # 隐藏窗口 → 改为最小化不激活
+                    ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_SHOWMINNOACTIVE
+                    logger.info(f'隐藏窗口改为最小化: {title}')
+        except Exception as e:
+            logger.warning(f'最小化窗口失败，hwnd={hwnd}: {e}')
         return True
     
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, ctypes.POINTER(ctypes.c_int))
@@ -66,11 +112,14 @@ def find_hwnd_by_name(window_name):
 
     target = None
     def callback(hwnd, lParam):
-        title = get_window_title(hwnd)
-        if keyword in title.lower():
-            nonlocal target
-            target = hwnd
-            return False  # 停止枚举
+        nonlocal target
+        try:
+            title = get_window_title(hwnd)
+            if keyword in title.lower():
+                target = hwnd
+                return False  # 停止枚举
+        except Exception as e:
+            logger.warning(f'查找窗口失败，hwnd={hwnd}: {e}')
         return True
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, ctypes.POINTER(ctypes.c_int))
@@ -105,6 +154,9 @@ def minimize_window(hwnd):
 def get_window_title(hwnd):
     """Returns the window title as a string."""
     text_len_in_characters = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+    if text_len_in_characters <= 0:
+        return ''
+    text_len_in_characters = min(text_len_in_characters, 8192)
     string_buffer = ctypes.create_unicode_buffer(
         text_len_in_characters + 1)  # +1 for the \0 at the end of the null-terminated string.
     ctypes.windll.user32.GetWindowTextW(hwnd, string_buffer, text_len_in_characters + 1)
@@ -148,7 +200,7 @@ class PlatformWindows(PlatformBase, EmulatorManager):
             startupinfo.wShowWindow = 1  # SW_SHOWNORMAL - 正常显示
 
 
-        command = command.replace(r"\\", "/").replace("\\", "/").replace('"', '"')
+        command = command.replace(r"\\", "/").replace("\\", "/")
         logger.info(f'Execute: {command}')
         return subprocess.Popen(
         command,
@@ -171,10 +223,17 @@ class PlatformWindows(PlatformBase, EmulatorManager):
         count = 0
 
         for proc in psutil.process_iter():
-            cmdline = DataProcessInfo(proc=proc, pid=proc.pid).cmdline
+            try:
+                cmdline = DataProcessInfo(proc=proc, pid=proc.pid).cmdline
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
             if re.search(regex, cmdline):
                 logger.info(f'Kill emulator: {cmdline}')
-                proc.kill()
+                try:
+                    proc.kill()
+                except (psutil.NoSuchProcess, psutil.AccessDenied, OSError) as e:
+                    logger.warning(f'Failed to kill process {proc.pid}: {e}')
+                    continue
                 count += 1
 
         return count
@@ -187,33 +246,38 @@ class PlatformWindows(PlatformBase, EmulatorManager):
         exe: str = instance.emulator.path
         if instance == Emulator.MuMuPlayer:
             # NemuPlayer.exe
-            self.execute(exe, show_window=show_window)
+            self.execute(f'"{exe}"', show_window=show_window)
         elif instance == Emulator.MuMuPlayerX:
             # NemuPlayer.exe -m nemu-12.0-x64-default
-            self.execute(f'"{exe}" -m {instance.name}', show_window=show_window)
+            name = _validate_instance_name(instance.name)
+            self.execute(f'"{exe}" -m {name}', show_window=show_window)
         elif instance == Emulator.MuMuPlayer12:
             # MuMuPlayer.exe -v 0
-            if instance.MuMuPlayer12_id is None:
-                logger.warning(f'Cannot get MuMu instance index from name {instance.name}')
+            instance_id = _validate_instance_id(instance.MuMuPlayer12_id, 'MuMu')
             if re.search(r'MuMuPlayer(?:Global)?-15\.0-\d+', instance.name):
-                self.execute(f'"{Emulator.single_to_console(exe)}" control -v {instance.MuMuPlayer12_id} --version 15 launch', show_window=show_window)
+                self.execute(f'"{Emulator.single_to_console(exe)}" control -v {instance_id} --version 15 launch', show_window=show_window)
             else:
-                self.execute(f'"{exe}" -v {instance.MuMuPlayer12_id}', show_window=show_window)
+                self.execute(f'"{exe}" -v {instance_id}', show_window=show_window)
         elif instance == Emulator.LDPlayerFamily:
             # ldconsole.exe launch --index 0
-            self.execute(f'"{Emulator.single_to_console(exe)}" launch --index {instance.LDPlayer_id}', show_window=show_window)
+            instance_id = _validate_instance_id(instance.LDPlayer_id, 'LDPlayer')
+            self.execute(f'"{Emulator.single_to_console(exe)}" launch --index {instance_id}', show_window=show_window)
         elif instance == Emulator.NoxPlayerFamily:
             # Nox.exe -clone:Nox_1
-            self.execute(f'"{exe}" -clone:{instance.name}', show_window=show_window)
+            name = _validate_instance_name(instance.name)
+            self.execute(f'"{exe}" -clone:{name}', show_window=show_window)
         elif instance == Emulator.BlueStacks5:
             # HD-Player.exe --instance Pie64
-            self.execute(f'"{exe}" --instance {instance.name}', show_window=show_window)
+            name = _validate_instance_name(instance.name)
+            self.execute(f'"{exe}" --instance {name}', show_window=show_window)
         elif instance == Emulator.BlueStacks4:
             # Bluestacks.exe -vmname Android_1
-            self.execute(f'"{exe}" -vmname {instance.name}', show_window=show_window)
+            name = _validate_instance_name(instance.name)
+            self.execute(f'"{exe}" -vmname {name}', show_window=show_window)
         elif instance == Emulator.MEmuPlayer:
             # MEmu.exe MEmu_0
-            self.execute(f'"{exe}" {instance.name}', show_window=show_window)
+            name = _validate_instance_name(instance.name)
+            self.execute(f'"{exe}" {name}', show_window=show_window)
         else:
             raise EmulatorUnknown(f'Cannot start an unknown emulator instance: {instance}')
 
@@ -231,11 +295,11 @@ class PlatformWindows(PlatformBase, EmulatorManager):
             # "C:\Program Files\NemuVbox\Hypervisor\NemuSVC.exe" -Embedding
             self.kill_process_by_regex(
                 rf'('
-                rf'NemuHeadless.exe'
-                rf'|NemuPlayer.exe\"'
-                rf'|NemuPlayer.exe$'
-                rf'|NemuService.exe'
-                rf'|NemuSVC.exe'
+                rf'NemuHeadless\.exe'
+                rf'|NemuPlayer\.exe\"'
+                rf'|NemuPlayer\.exe$'
+                rf'|NemuService\.exe'
+                rf'|NemuSVC\.exe'
                 rf')'
             )
         elif instance == Emulator.MuMuPlayerX:
@@ -243,43 +307,49 @@ class PlatformWindows(PlatformBase, EmulatorManager):
             # "E:\ProgramFiles\MuMu9\emulator\nemu9\EmulatorShell\NemuPlayer.exe" -m nemu-12.0-x64-default -s 0 -l
             # "C:\Program Files\Muvm6Vbox\Hypervisor\Muvm6Headless.exe" --comment nemu-12.0-x64-default --startvm xxx
             # "C:\Program Files\Muvm6Vbox\Hypervisor\Muvm6SVC.exe" --Embedding
+            name = _validate_instance_name(instance.name)
             self.kill_process_by_regex(
                 rf'('
-                rf'NemuPlayer.exe.*-m {instance.name}'
-                rf'|Muvm6Headless.exe'
-                rf'|Muvm6SVC.exe'
+                rf'NemuPlayer\.exe.*-m {re.escape(name)}(\s|$)'
+                rf'|Muvm6Headless\.exe'
+                rf'|Muvm6SVC\.exe'
                 rf')'
             )
         elif instance == Emulator.MuMuPlayer12:
             # MuMuManager.exe api -v 1 shutdown_player
-            if instance.MuMuPlayer12_id is None:
-                logger.warning(f'Cannot get MuMu instance index from name {instance.name}')
+            instance_id = _validate_instance_id(instance.MuMuPlayer12_id, 'MuMu')
             if re.search(r'MuMuPlayer(?:Global)?-15\.0-\d+', instance.name):
                 # Finish shutdown before emulator_start() launches the same instance.
-                self.execute(f'"{Emulator.single_to_console(exe)}" control -v {instance.MuMuPlayer12_id} --version 15 shutdown').wait(timeout=30)
+                self.execute(f'"{Emulator.single_to_console(exe)}" control -v {instance_id} --version 15 shutdown').wait(timeout=30)
             else:
-                self.execute(f'"{Emulator.single_to_console(exe)}" api -v {instance.MuMuPlayer12_id} shutdown_player')
+                self.execute(f'"{Emulator.single_to_console(exe)}" api -v {instance_id} shutdown_player')
         elif instance == Emulator.LDPlayerFamily:
             # ldconsole.exe quit --index 0
-            self.execute(f'"{Emulator.single_to_console(exe)}" quit --index {instance.LDPlayer_id}')
+            instance_id = _validate_instance_id(instance.LDPlayer_id, 'LDPlayer')
+            self.execute(f'"{Emulator.single_to_console(exe)}" quit --index {instance_id}')
         elif instance == Emulator.NoxPlayerFamily:
             # Nox.exe -clone:Nox_1 -quit
-            self.execute(f'"{exe}" -clone:{instance.name} -quit')
+            name = _validate_instance_name(instance.name)
+            self.execute(f'"{exe}" -clone:{name} -quit')
         elif instance == Emulator.BlueStacks5:
             # BlueStack has 2 processes
             # C:\Program Files\BlueStacks_nxt_cn\HD-Player.exe --instance Pie64
             # C:\Program Files\BlueStacks_nxt_cn\BstkSVC.exe -Embedding
+            # DataProcessInfo.cmdline joins argv with spaces and adds no quotes
+            name = _validate_instance_name(instance.name)
             self.kill_process_by_regex(
                 rf'('
-                rf'HD-Player.exe.*"--instance" "{instance.name}"'
+                rf'HD-Player\.exe.*--instance\s+{re.escape(name)}(\s|$)'
                 rf')'
             )
         elif instance == Emulator.BlueStacks4:
             # E:\Program Files (x86)\BluestacksCN\bsconsole.exe quit --name Android
-            self.execute(f'"{Emulator.single_to_console(exe)}" quit --name {instance.name}')
+            name = _validate_instance_name(instance.name)
+            self.execute(f'"{Emulator.single_to_console(exe)}" quit --name {name}')
         elif instance == Emulator.MEmuPlayer:
             # F:\Program Files\Microvirt\MEmu\memuc.exe stop -n MEmu_0
-            self.execute(f'"{Emulator.single_to_console(exe)}" stop -n {instance.name}')
+            name = _validate_instance_name(instance.name)
+            self.execute(f'"{Emulator.single_to_console(exe)}" stop -n {name}')
         else:
             raise EmulatorUnknown(f'Cannot stop an unknown emulator instance: {instance}')
 
@@ -292,6 +362,9 @@ class PlatformWindows(PlatformBase, EmulatorManager):
             bool: If success
         """
         try:
+            if self.emulator_instance is None:
+                logger.error('No emulator instance found')
+                return False
             func(self.emulator_instance)
             return True
         except OSError as e:
@@ -314,6 +387,9 @@ class PlatformWindows(PlatformBase, EmulatorManager):
                 False if timeout, unexpected stop, adb preemptive
         """
         logger.hr('Emulator start', level=2)
+        if self.emulator_instance is None:
+            logger.error('No emulator instance found')
+            return False
         current_window = get_focused_window()
         serial = self.emulator_instance.serial
         logger.info(f'Current window: {current_window}')
@@ -396,7 +472,11 @@ class PlatformWindows(PlatformBase, EmulatorManager):
             show_ping(pong)
 
             # Check game package
-            packages = self.list_app_packages(show_log=False)
+            try:
+                packages = self.list_app_packages(show_log=False)
+            except Exception as e:
+                logger.warning(f'Error during list_app_packages in watch loop: {e}')
+                return False
             if len(packages):
                 pass
             else:
@@ -425,7 +505,7 @@ class PlatformWindows(PlatformBase, EmulatorManager):
             # 直接使用窗口名称最小化
             sleep_time = 3
             logger.info(f'Waiting {sleep_time} seconds before minimizing window')
-            Timer(sleep_time).wait()
+            Timer(sleep_time).start().wait()
             target_window_name = self.config.script.device.handle  # 在这里输入你的具体窗口名称
             minimize_by_name(target_window_name)
             logger.info(f'最小化窗口: {target_window_name}')

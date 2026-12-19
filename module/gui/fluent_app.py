@@ -93,18 +93,21 @@ class Translator(QObject):
         :return:
         """
         if language == "简体中文":
-            if not self.translator.load(self.path_zh_CN):
-                logger.error("load language 简体中文 failed!")
-            QGuiApplication.installTranslator(self.translator)
-            self._engine.retranslate()
+            path = self.path_zh_CN
+        elif language == "English":
+            path = self.path_en_US
+        else:
             return
 
-        if language == "English":
-            if not self.translator.load(self.path_en_US):
-                logger.error("load language English failed!")
-            QGuiApplication.installTranslator(self.translator)
-            self._engine.retranslate()
+        # 新翻译加载成功后再替换，失败时保留当前翻译
+        translator = QTranslator()
+        if not translator.load(path):
+            logger.error(f"load language {language} failed!")
             return
+        QGuiApplication.removeTranslator(self.translator)
+        self.translator = translator
+        QGuiApplication.installTranslator(self.translator)
+        self._engine.retranslate()
 
 class DpiScale(QObject):
     def __init__(self) -> None:

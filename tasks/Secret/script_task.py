@@ -5,7 +5,7 @@ import time
 from cached_property import cached_property
 from datetime import datetime
 
-from module.exception import TaskEnd
+from module.exception import GameStuckError, TaskEnd
 from module.logger import logger
 from module.base.timer import Timer
 from module.atom.ocr import RuleOcr
@@ -36,7 +36,8 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, SecretAssets):
 
     @cached_property
     def battle_config(self) -> GeneralBattleConfig:
-        conf = self.config.model.secret.general_battle
+        # 深拷贝后再改，避免永久改写共享配置对象
+        conf = self.config.model.secret.general_battle.model_copy(deep=True)
         conf.lock_team_enable = False
         return conf
 
@@ -64,7 +65,13 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, SecretAssets):
         # 开始
         logger.info('Start secret zone')
         first_battle = True
+        # 最多十层战斗，单层战斗另有 600s 上限；总超时兜底找层/重试卡死
+        run_timeout = Timer(3600).start()
         while 1:
+            if run_timeout.reached():
+                logger.warning('Secret zone main loop timed out')
+                success = False
+                break
             self.screenshot()
             if not success:
                 logger.warning('Secret zone failed to enter, skip')
@@ -96,7 +103,7 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, SecretAssets):
                     buff.append(BuffClass.GOLD_50)
                 if con.secret_gold_100:
                     buff.append(BuffClass.GOLD_100)
-                if buff is []:
+                if not buff:
                     buff = None
                 self.click_battle()
                 success = self.run_general_battle(self.battle_config, buff=buff)
@@ -108,7 +115,7 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, SecretAssets):
                     buff.append(BuffClass.GOLD_50_CLOSE)
                 if con.secret_gold_100:
                     buff.append(BuffClass.GOLD_100_CLOSE)
-                if buff is []:
+                if not buff:
                     buff = None
                 self.click_battle()
                 success = self.run_general_battle(self.battle_config, buff=buff)
@@ -137,8 +144,8 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, SecretAssets):
             if con.secret_gold_100:
                 self.gold_100(False)
             self.close_buff()
-        self.set_next_run(task='Secret', success=True, finish=True)
-        raise TaskEnd('Secret')
+        self.set_next_run(task='Secret', success=success, finish=True)
+        raise TaskEnd('Secret', success=success)
 
     def find_battle(self, screenshot: bool = False) -> int or None:
         """
@@ -146,43 +153,22 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, SecretAssets):
         :return: 如果找得到返回层数，找不到返回None
         """
 
-        def set_layer_roi(ocr_target: RuleOcr, roi: tuple):
-            ocr_target.roi[0] = int(roi[0]) - 225
-            ocr_target.roi[1] = int(roi[1]) - 40
-
-        def check_layer(ocr_target: RuleOcr, roi=None) -> int or None:
-            #
-            # 手动留了一个bug： 即使匹配到了未通关 但是在判断层数的时候还是会先判断第一个是什么的
-            level = ocr_target.ocr(self.device.image)
-            if not isinstance(level, str):
-                logger.warning(f'OCR failed, try again {level}')
-            level = level.replace('·', '').replace(' ', '').replace('。', '').replace('武', '贰')
-            if level not in self.lay_list and roi:
-                print(roi)
-                print(ocr_target.roi)
-                set_layer_roi(ocr_target, roi)
-                self.screenshot()
-                level = ocr_target.ocr(self.device.image)
-            if level not in self.lay_list:
-                return None
-            try:
-                return self.match_layer[level]
-            except KeyError:
-                logger.warning(f'OCR failed, try again {level}')
-                return None
-
         def confirm_layer(ocr_target: RuleOcr, roi=None) -> int or None:
             """
-            检查层数， 启用函数check_layer
+            检查层数：临时把勾玉 OCR 区域移到未通关标记旁，识别后恢复原 ROI
             :param ocr_target:
             :param roi:
             :return:
             """
-            ocr_target.roi[0] = int(roi[0]) - 118
-            ocr_target.roi[1] = int(roi[1]) + 37
-            # print(f'检测到的未通过ROI: {roi}')
-            # print(f'检测到的勾玉数量ROI: {ocr_target.roi}')
-            jade_num = ocr_target.ocr(self.device.image)
+            original_roi = ocr_target.roi
+            try:
+                adjusted_roi = list(original_roi)
+                adjusted_roi[0] = int(roi[0]) - 118
+                adjusted_roi[1] = int(roi[1]) + 37
+                ocr_target.roi = adjusted_roi
+                jade_num = ocr_target.ocr(self.device.image)
+            finally:
+                ocr_target.roi = original_roi
             if isinstance(jade_num, str):
                 logger.warning(f'OCR failed, try again {jade_num}')
                 return None
@@ -216,8 +202,12 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, SecretAssets):
             # 如果能找得到 未通关 ，那可以挑战
             layer = confirm_layer(self.O_SE_JADE, text_pos)
             if layer:
-                self.C_SE_CLICK_LAYER.roi_front = text_pos
-                self.click(self.C_SE_CLICK_LAYER, interval=1)
+                original_roi_front = self.C_SE_CLICK_LAYER.roi_front
+                try:
+                    self.C_SE_CLICK_LAYER.roi_front = text_pos
+                    self.click(self.C_SE_CLICK_LAYER, interval=1)
+                finally:
+                    self.C_SE_CLICK_LAYER.roi_front = original_roi_front
                 return layer
             else:
                 return None
@@ -234,8 +224,12 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, SecretAssets):
                     layer = 10
 
                 if layer:
-                    self.C_SE_CLICK_LAYER.roi_front = last_text_pos
-                    self.click(self.C_SE_CLICK_LAYER, interval=1)
+                    original_roi_front = self.C_SE_CLICK_LAYER.roi_front
+                    try:
+                        self.C_SE_CLICK_LAYER.roi_front = last_text_pos
+                        self.click(self.C_SE_CLICK_LAYER, interval=1)
+                    finally:
+                        self.C_SE_CLICK_LAYER.roi_front = original_roi_front
                     return layer
                 else:
                     return None
@@ -246,7 +240,10 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, SecretAssets):
                 time.sleep(2)
 
     def click_battle(self):
+        click_timeout = Timer(60).start()
         while 1:
+            if click_timeout.reached():
+                raise GameStuckError('Secret zone battle entry timed out')
             self.screenshot()
             if not self.appear(self.I_SE_FIRE):
                 break
@@ -259,7 +256,10 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, SecretAssets):
         self.device.click_record_clear()
         # 战斗过程 随机点击和滑动 防封
         logger.info("Start battle process")
+        battle_timeout = Timer(600).start()
         while 1:
+            if battle_timeout.reached():
+                raise GameStuckError('Secret zone battle timed out')
             self.screenshot()
             if self.appear(self.I_SE_BATTLE_WIN):
                 logger.info('Win battle')

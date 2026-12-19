@@ -2,6 +2,7 @@
 # @author runhey
 # github https://github.com/runhey
 import cv2
+import math
 import random
 
 from datetime import datetime
@@ -21,8 +22,14 @@ from tasks.Component.RightActivity.right_activity import RightActivity
 from tasks.Restart.assets import RestartAssets
 from tasks.Exploration.config import ExplorationLevel
 
-from utils import usage_time
-from fast_device import FastDevice
+try:
+    # 以包方式导入时用完整路径
+    from tasks.Hyakkiyakou.utils.utils import usage_time
+    from tasks.Hyakkiyakou.utils.fast_device import FastDevice
+except ImportError:
+    # 直接以脚本方式在本目录运行时用顶层导入
+    from utils import usage_time
+    from fast_device import FastDevice
 from module.exception import GameStuckError
 
 class Step:
@@ -38,6 +45,12 @@ class Step:
                  save_roi: tuple = (0, 0),
                  info: dict = None,
                  ) -> None:
+        # 时长/间隔必须为有限正数：负数会让步骤立即结束，NaN/无穷会让 Timer 永不触发导致死循环
+        for _name, _value in (('time', time), ('save_interval', save_interval)):
+            if not isinstance(_value, (int, float)) or not math.isfinite(_value) or _value <= 0:
+                raise ValueError(f'Invalid {_name}: {_value}, must be a finite positive number')
+        if save_time is not None and (not math.isfinite(save_time) or save_time <= 0):
+            raise ValueError(f'Invalid save_time: {save_time}, must be a finite positive number')
         self.step_name = step_name
         self.pos = pos
         self.time = time
@@ -66,14 +79,16 @@ class Step:
 
 class ExpTest(RightActivity, FastDevice, RestartAssets, ExplorationAssets):
 
-    @cached_property
+    @property
     def save_path(self) -> Path:
-        save_path = Path(f'./tasks/Hyakkiyakou/temp/{self.name}')
+        # 用普通 property 而非 cached_property：init() 可改名，缓存会让保存目录停留在旧名字
+        safe_name = Path(self.name).name  # 只取文件名部分，防止路径穿越
+        save_path = Path(f'./tasks/Hyakkiyakou/temp/{safe_name}')
         save_path.mkdir(parents=True, exist_ok=True)
         return save_path
 
     def init(self, name: str):
-        self.name = name
+        self.name = Path(name).name
         self.config.model.script.device.screenshot_method = ScreenshotMethod.WINDOW_BACKGROUND
         self.config.model.script.device.control_method = ControlMethod.WINDOW_MESSAGE
 
@@ -122,7 +137,11 @@ class ExpTest(RightActivity, FastDevice, RestartAssets, ExplorationAssets):
                 img = self.device.image[y_start:y_start + 640, x_start:x_start + 640]
                 cache_image[save_name] = img
                 logger.info(f'Save image: {save_name}')
-                # cv2.imwrite(str(self.save_path / save_name), img)
+                # 缓存达到上限先落盘，避免长时间采样内存峰值无限增长
+                if len(cache_image) >= 100:
+                    for key, value in cache_image.items():
+                        cv2.imwrite(str(self.save_path / key), value)
+                    cache_image.clear()
         if cache_image:
             logger.info(f'Save image: {cache_image.keys()}')
             for key, value in cache_image.items():
@@ -341,7 +360,6 @@ class ExpTest(RightActivity, FastDevice, RestartAssets, ExplorationAssets):
                 raise GameStuckError(
                     f"Swiped too many times ({swipeCount}), seems stuck in exploration level selection"
                 )
-                return False
         self.config.model.script.device.control_method = ControlMethod.WINDOW_MESSAGE
 
         self.O_E_EXPLORATION_LEVEL_NUMBER.keyword = exploration_level

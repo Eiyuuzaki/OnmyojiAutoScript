@@ -1,7 +1,6 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-from module.atom.ocr import RuleOcr
 from module.atom.image import RuleImage
 from module.base.timer import Timer
 from module.logger import logger
@@ -46,7 +45,10 @@ class ReplaceShikigami(BaseTask, ReplaceShikigamiAssets):
         check_selected = match_selected[shikigami_class]
         check_click = match_click[shikigami_class]
         # 选择式神的种类
+        switch_timeout = Timer(60).start()
         while 1:
+            if switch_timeout.reached():
+                raise GameStuckError(f'Timed out switching shikigami class: {shikigami_class}')
             self.screenshot()
 
             if self.appear(check_selected):
@@ -70,7 +72,10 @@ class ReplaceShikigami(BaseTask, ReplaceShikigamiAssets):
         拉下满级的式神，留空位置
         :return:
         """
+        unset_timeout = Timer(60).start()
         while 1:
+            if unset_timeout.reached():
+                raise GameStuckError('Timed out removing maximum-level shikigami')
             self.screenshot()
             if not self.appear(self.I_RS_LEVEL_MAX):
                 break

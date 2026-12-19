@@ -1,16 +1,10 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-import time
-import random
-import cv2
-import numpy as np
-
+import copy
 from random import randint
 
 from tasks.Component.GeneralRoom.assets import GeneralRoomAssets
-from module.atom.ocr import RuleOcr
-from module.atom.image import RuleImage
 from tasks.base_task import BaseTask
 from module.logger import logger
 from module.base.timer import Timer
@@ -28,11 +22,15 @@ class GeneralRoom(BaseTask, GeneralRoomAssets):
             logger.warning('No create room button')
             return False
         click_number = 0
+        timeout_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if click_number > 3:
                 logger.warning('Create room button do not take effect')
                 logger.warning('The most possible reason is that there are not challenge tickets')
+                return False
+            if timeout_timer.reached():
+                logger.warning('Create room timeout')
                 return False
             if self.appear_then_click(self.I_CREATE_ROOM, interval=2):
                 click_number += 1
@@ -48,12 +46,16 @@ class GeneralRoom(BaseTask, GeneralRoomAssets):
         :return:
         """
         logger.info('Ensure private')
+        timeout_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if self.appear(self.I_ENSURE_PRIVATE):
                 return True
             if self.appear(self.I_ENSURE_PRIVATE_2):
                 return True
+            if timeout_timer.reached():
+                logger.warning('Ensure private timeout')
+                return False
             if self.appear_then_click(self.I_ENSURE_PRIVATE_FALSE, interval=1):
                 continue
             if self.appear_then_click(self.I_ENSURE_PRIVATE_FALSE_2, interval=1):
@@ -65,12 +67,16 @@ class GeneralRoom(BaseTask, GeneralRoomAssets):
         :return:
         """
         logger.info('Ensure public')
+        timeout_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if self.appear(self.I_ENSURE_PUBLIC):
                 return True
             if self.appear(self.I_ENSURE_PUBLIC_2):
                 return True
+            if timeout_timer.reached():
+                logger.warning('Ensure public timeout')
+                return False
             if self.appear_then_click(self.I_ENSURE_PUBLIC_FALSE, interval=1):
                 continue
             if self.appear_then_click(self.I_ENSURE_PUBLIC_FALSE_2, interval=1):
@@ -93,12 +99,16 @@ class GeneralRoom(BaseTask, GeneralRoomAssets):
             logger.warning('No create ensure button')
             return False
 
+        timeout_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if self.appear_then_click(target, interval=1.5):
                 continue
             if not self.appear(target):
                 return True
+            if timeout_timer.reached():
+                logger.warning('Create ensure timeout')
+                return False
 
     def exit_team(self) -> bool:
         """
@@ -107,12 +117,18 @@ class GeneralRoom(BaseTask, GeneralRoomAssets):
         """
         if self.appear(self.I_CHECK_TEAM):
             logger.info('Exit team ui')
+            timeout_timer = Timer(60).start()
             while 1:
                 self.screenshot()
                 if not self.appear(self.I_CHECK_TEAM):
                     return True
+                if timeout_timer.reached():
+                    logger.warning('Exit team timeout')
+                    return False
                 if self.appear_then_click(self.I_GR_BACK_YELLOW, interval=0.5):
                     continue
+        # 入口就不在组队界面：与原隐式 None 一致按失败返回（调用方以真值判断已退出）
+        return False
 
     def check_zones(self, name: str) -> bool:
         """
@@ -121,21 +137,29 @@ class GeneralRoom(BaseTask, GeneralRoomAssets):
         :return:
         """
         pos = self.list_find(self.L_TEAM_LIST, name)
-        if not pos:
+        # list_find 未命中返回 False，但 OCR 无结果时底层会返回 (0, 0) 元组，
+        # 元组是真值，必须显式拒绝，否则会把 (0, 0) 当命中坐标点击
+        if not isinstance(pos, tuple) or len(pos) != 2 or pos == (0, 0):
             return False
         if name == '愤怒的石距' or name == '喷怒的石距':
             name = '价悠的石距'
-        self.O_GR_ZONES_NAME.keyword = name
+        # keyword 只写局部副本，不污染共享 OCR 规则
+        zones_rule = copy.copy(self.O_GR_ZONES_NAME)
+        zones_rule.keyword = name
         click_timer = Timer(1.1)
         click_timer.start()
+        timeout_timer = Timer(120).start()
         while 1:
             self.screenshot()
 
-            if self.ocr_appear(self.O_GR_ZONES_NAME):
+            if self.ocr_appear(zones_rule):
                 break
+            if timeout_timer.reached():
+                logger.warning(f'Check zones {name} timeout')
+                return False
             # https://github.com/runhey/OnmyojiAutoScript/issues/488
             # 只能说朴实无华
-            text_ocr = self.O_GR_ZONES_NAME.ocr(self.device.image)
+            text_ocr = zones_rule.ocr(self.device.image)
             if name == '石距' and name in text_ocr:
                 break
             if name == '金币妖怪' and "金币" in text_ocr:

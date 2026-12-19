@@ -47,17 +47,15 @@ class ScriptTask(GameUi, SwitchSoul, SwitchSoulAssets, SoulsTidyAssets):
         logger.hr('Shikigami Costume Test Start')
         timer = Timer(5)
         timer.start()
-        while 1:
+        logger.info('Detecting images on Shikigami Records...')
+        while not timer.reached():
             self.screenshot()
-            logger.info('Detecting images on Shikigami Records...')
 
             for i in images_count:
                 if self.appear(i[0]):
                     i[1] += 1
 
-            if timer.reached():
-                logger.info('Five seconds test over')
-                break
+        logger.info('Five seconds test over')
 
         print('--------------------------------------------------------')
         print('%-32s   %s' % ('Image', 'Count'))
@@ -119,27 +117,20 @@ class ScriptTask(GameUi, SwitchSoul, SwitchSoulAssets, SoulsTidyAssets):
         detection_count = 0
         timer = Timer(5)
         timer.start()
-        while 1:
+        logger.info('Detecting souls tidy interface elements...')
+        detected = set()
+        while not timer.reached():
             self.screenshot()
-            logger.info('Detecting souls tidy interface elements...')
-            
-            # 检查御魂界面元素
-            if self.appear(self.I_ST_GREED):
-                detection_count += 1
-                logger.info('Detected I_ST_GREED')
-            if self.appear(self.I_ST_TIDY):
-                detection_count += 1
-                logger.info('Detected I_ST_TIDY')
-            if self.appear(self.I_ST_REPLACE):
-                detection_count += 1
-                logger.info('Detected I_ST_REPLACE')
-            if self.appear(self.I_ST_BONGNA):
-                detection_count += 1
-                logger.info('Detected I_ST_BONGNA')
-                
-            if timer.reached():
-                logger.info('Souls tidy detection test over')
-                break
+
+            # 检查御魂界面元素（计数保持逐帧累计，日志每种元素只打一次）
+            for asset_name in ('I_ST_GREED', 'I_ST_TIDY', 'I_ST_REPLACE', 'I_ST_BONGNA'):
+                if self.appear(getattr(self, asset_name)):
+                    detection_count += 1
+                    if asset_name not in detected:
+                        detected.add(asset_name)
+                        logger.info(f'Detected {asset_name}')
+
+        logger.info('Souls tidy detection test over')
         
         logger.info(f'Detected {detection_count} souls tidy interface elements')
         

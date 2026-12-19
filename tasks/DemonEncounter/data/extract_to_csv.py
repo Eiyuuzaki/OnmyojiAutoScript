@@ -2,7 +2,6 @@
 # @author runhey
 # github https://github.com/runhey
 import re
-import rich
 import csv
 import pandas as pd
 
@@ -14,47 +13,9 @@ class Extracter:
         self.df = pd.read_csv(self.data_file)
 
     @staticmethod
-    def parse_one(value: str) -> tuple:
-        """
-        解析原始的一行数据，变成OAS使用的格式: question,answer
-        :param value:
-        :return:
-        """
-        if not value:
-            print(f'value is None {value}')
-            return None, None
-        if not isinstance(value, str):
-            print(f'-----------------------------------------------------------value is not str {value}')
-            return None, None
-        # 标点符号
-        value = value.replace(' ', '').replace('?', '？').replace('!', '！').replace(',', '，').replace('—', '-')
-
-        # 正则匹配
-        result = re.search(r"(.*)？-(.*)", value)
-        if result:
-            return result[1], result[2]
-        result = re.search(r"(.*)？--(.*)", value)
-        if result:
-            return result[1], result[2]
-        result = re.search(r"(.*)？-------(.*)", value)
-        if result:
-            return result[1], result[2]
-        result = re.search(r"(.*)？------(.*)", value)
-        if result:
-            return result[1], result[2]
-        result = re.search(r"(.*)？-----(.*)", value)
-        if result:
-            return result[1], result[2]
-        result = re.search(r"(.*)？----(.*)", value)
-        if result:
-            return result[1], result[2]
-        result = re.search(r"(.*)------(.*)", value)
-        if result:
-            return result[1], result[2]
-        result = re.search(r"(.*)-----(.*)", value)
-        if result:
-            return result[1], result[2]
-        result = re.search(r"(.*)----(.*)", value)
+    def parse_one(self, value):
+        # 分隔符为 4 个以上连字符，前可带问号；贪婪匹配取最后一个分隔符
+        result = re.search(r"(.*)？?-{4,}(.*)", value)
         if result:
             return result[1], result[2]
         return None, None
@@ -68,7 +29,7 @@ class Extracter:
         """
         df_source = pd.read_excel(input_file, usecols='A')
         for index, row in df_source.iterrows():
-            item_value = row[0]
+            item_value = row.iloc[0]
             question, answer = self.parse_one(item_value)
             if question is None and answer is None:
                 continue
@@ -82,18 +43,22 @@ class Extracter:
                 continue
             print('New', index, question, answer)
             self.df.loc[len(self.df)] = [question, answer]
+            self._register_qa(question, answer)
         self.df.to_csv(self.data_file, index=False, encoding='utf-8-sig')
 
     def appear_in_df(self, question: str, answer: str) -> bool:
-        for index, row in self.df.iterrows():
-            if row['question'] == question and row['answer'] == answer:
-                return True
-        return False
+        if not hasattr(self, '_qa_set'):
+            self._qa_set = set(zip(self.df['question'], self.df['answer']))
+        return (question, answer) in self._qa_set
+
+    def _register_qa(self, question: str, answer: str) -> None:
+        if hasattr(self, '_qa_set'):
+            self._qa_set.add((question, answer))
 
     def clear_symbols(self):
-        for index, row in self.df.iterrows():
-            row['question'] = remove_symbols(row['question'])
-            row['answer'] = remove_symbols(row['answer'])
+        # iterrows() 返回的是行副本，逐行赋值不会可靠写回 DataFrame
+        self.df['question'] = self.df['question'].map(remove_symbols)
+        self.df['answer'] = self.df['answer'].map(remove_symbols)
         self.df.to_csv(self.data_file, index=False, encoding='utf-8-sig')
 
 

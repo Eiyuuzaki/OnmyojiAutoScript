@@ -22,13 +22,21 @@ class AccountInfo(BaseModel):
     last_complete_time: DateTime = Field(default=DateTime.fromisoformat("2023-01-01 00:00:00"), description="last_complete_time_help")
 
     def is_account_alias(self, ocr_account):
+        # 空账号/空 OCR 结果直接拒绝：空字符串是任意文本的前缀，
+        # 不拦截会把列表第一个 OCR 结果误判为目标账号
+        if not self.account or not ocr_account:
+            return False
         tmp_account = AccountInfo.preprocessAccount(self.account)
+        if not tmp_account:
+            return False
         if ocr_account == self.account or ocr_account.startswith(tmp_account):
             return True
         if not self.account_alias:
             return False
         _accountAliasList = self.account_alias.split('#')
         for alias in _accountAliasList:
+            if not alias:
+                continue
             if ocr_account.startswith(alias):
                 return True
         return False

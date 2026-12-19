@@ -3,15 +3,14 @@
 # github https://github.com/runhey
 import copy
 from time import sleep
-from datetime import time, datetime, timedelta
+from datetime import datetime
 
-from exceptiongroup import catch
 from tasks.DailyTrifles.page import page_store_gift_room
 
 from tasks.GameUi.game_ui import GameUi
-from tasks.GameUi.page import page_main, page_summon, page_guild, page_mall, page_friends
-from tasks.DailyTrifles.config import DailyTriflesConfig
+from tasks.GameUi.page import page_main, page_summon, page_mall, page_friends
 from tasks.DailyTrifles.assets import DailyTriflesAssets
+from tasks.RichMan.assets import RichManAssets
 from tasks.Component.Summon.summon import Summon
 
 from module.logger import logger
@@ -73,17 +72,17 @@ class ScriptTask(GameUi, Summon, DailyTriflesAssets):
         召唤结束后回到 召唤主界面
         :return:
         """
-        list = [self.O_SELECT_SM2, self.O_SELECT_SM3, self.O_SELECT_SM4]
+        select_rules = [self.O_SELECT_SM2, self.O_SELECT_SM3, self.O_SELECT_SM4]
         count = 0
         while True:
             count += 1
 
-            for i in range(len(list)):
+            for i in range(len(select_rules)):
                 sleep(1)
                 self.goto_page(page_main)
                 self.goto_page(page_summon)
                 self.appear_then_click(self.I_UI_BACK_RED, interval=1)
-                x, y = list[i].coord()
+                x, y = select_rules[i].coord()
                 self.device.click(x, y)
                 sleep(1)
                 self.screenshot()
@@ -116,11 +115,6 @@ class ScriptTask(GameUi, Summon, DailyTriflesAssets):
             if ticket_info <= 0:
                 logger.warning('There is no any one RECALL ticket')
                 return
-            # 某些情况下滑动异常
-            self.S_RANDOM_SWIPE_1.name = 'S_RANDOM_SWIPE'
-            self.S_RANDOM_SWIPE_2.name = 'S_RANDOM_SWIPE'
-            self.S_RANDOM_SWIPE_3.name = 'S_RANDOM_SWIPE'
-            self.S_RANDOM_SWIPE_4.name = 'S_RANDOM_SWIPE'
             while 1:
                 self.screenshot()
                 if self.appear(self.I_RECALL_ONE_TICKET):
@@ -244,7 +238,6 @@ class ScriptTask(GameUi, Summon, DailyTriflesAssets):
 
         # 进入Special
         while 1:
-            from tasks.RichMan.assets import RichManAssets
             self.screenshot()
             if self.appear(RichManAssets.I_SIDE_CHECK_SPECIAL):
                 break
@@ -253,7 +246,7 @@ class ScriptTask(GameUi, Summon, DailyTriflesAssets):
             if self.appear_then_click(RichManAssets.I_SIDE_SURE_SPECIAL, interval=1):
                 continue
 
-        def detect_buy_count(base_element) -> (int, int):
+        def detect_buy_count(base_element) -> tuple[int, int]:
             # 返回count,price
             MAX_PRICE = 9999
             MAX_COUNT = 9999
@@ -262,8 +255,13 @@ class ScriptTask(GameUi, Summon, DailyTriflesAssets):
             roi[1] = roi[1] + roi[3] - 30
             roi[2] = 60
             roi[3] = 30
+            # 临时改 ROI 识别价格，识别后恢复共享资产的原始 ROI
+            original_roi = self.O_STORE_SUSHI_PRICE.roi
             self.O_STORE_SUSHI_PRICE.roi = roi
-            _price = self.O_STORE_SUSHI_PRICE.detect_text(self.device.image)
+            try:
+                _price = self.O_STORE_SUSHI_PRICE.detect_text(self.device.image)
+            finally:
+                self.O_STORE_SUSHI_PRICE.roi = original_roi
             # 保守策略，避免OCR错误购买
             try:
                 _price = int(_price)
@@ -272,7 +270,7 @@ class ScriptTask(GameUi, Summon, DailyTriflesAssets):
 
             if _price < 60:
                 return 0, MAX_PRICE
-            _count = (_price - 60) / 20
+            _count = (_price - 60) // 20
             return _count, _price
 
         roi = None

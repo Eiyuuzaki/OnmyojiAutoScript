@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """页面与边定义模型。"""
 
+import math
 from dataclasses import dataclass, field
 from typing import Iterable, Union
 
@@ -9,6 +10,15 @@ from tasks.GameUi.common import ActionLike, RecognizerLike, infer_category, infe
 from tasks.GameUi.matcher import Matcher, ensure_matcher
 from tasks.GameUi.registry import PageRegistry
 from module.logger import logger
+
+
+def _validate_cost(value: float, owner: str) -> float:
+    """页面/边代价供 Dijkstra 使用，必须为有限非负数。"""
+
+    cost = float(value)
+    if not math.isfinite(cost) or cost < 0:
+        raise ValueError(f"{owner} cost must be a finite non-negative number, got {value!r}")
+    return cost
 
 
 def _clamp_priority(value: int, page_key: str) -> int:
@@ -54,8 +64,9 @@ class Transition:
     on_leave_failure: list[ActionLike] = field(default_factory=list)
 
     def __post_init__(self):
-        """补齐未显式提供的边 key。"""
+        """补齐未显式提供的边 key，并校验边代价。"""
 
+        self.cost = _validate_cost(self.cost, f"Transition {self.source.key}->{self.destination.key}")
         if self.key is None:
             self.key = f"{self.source.key}->{self.destination.key}#{len(self.source.transitions)}"
 
@@ -102,17 +113,20 @@ class Page:
             register: 是否注册到全局 `PageRegistry`。动态页面应传入 `False`。
         """
 
-        inferred_key, inferred_name = infer_page_key_and_name()
+        if key is None or name is None:
+            inferred_key, inferred_name = infer_page_key_and_name()
+            key = key or inferred_key
+            name = name or inferred_name
         # 页面唯一标识，用于 session 拷贝、路由和日志。
-        self.key = key or inferred_key
+        self.key = key
         # 页面展示名称，用于日志输出。
-        self.name = name or inferred_name
+        self.name = name
         # 页面所属分类，`tasks/GameUi` 内默认归类为 global。
         self.category = category or infer_category()
         # 页面识别优先级，越大越先参与复验。
         self.priority = _clamp_priority(priority, self.key)
         # 页面进入该节点的基础代价。
-        self.cost = cost
+        self.cost = _validate_cost(cost, f"Page {self.key}")
         # 规范化后的页面识别条件。
         self.recognizer = ensure_matcher(recognizer)
         # 从当前页面出发的所有有向边。

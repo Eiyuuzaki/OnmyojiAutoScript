@@ -23,7 +23,7 @@ class Utils(QObject):
         return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     @Slot(str, str, str, result="QString")
-    def test_notify(self, _config: str, title: str, content: str) -> bool:
+    def test_notify(self, _config: str, title: str, content: str) -> str:
         from module.notify.notify import Notifier
         try:
             notifier = Notifier(_config, True)

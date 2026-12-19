@@ -1,7 +1,6 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-from cached_property import cached_property
 
 from module.exception import TaskEnd
 from module.logger import logger
@@ -10,12 +9,10 @@ from module.base.timer import Timer
 from tasks.GameUi.game_ui import GameUi
 from tasks.GameUi.page import page_main, page_team, page_shikigami_records
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
-from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig
 from tasks.Component.GeneralRoom.general_room import GeneralRoom
 from tasks.Component.GeneralInvite.general_invite import GeneralInvite
 from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
 from tasks.ExperienceYoukai.assets import ExperienceYoukaiAssets
-from tasks.ExperienceYoukai.config import ExperienceYoukaiConfig
 
 
 class ScriptTask(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, SwitchSoul, ExperienceYoukaiAssets):
@@ -42,7 +39,8 @@ class ScriptTask(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, SwitchSoul, 
                 self.exp_100()
             self.close_buff()
         count = 0
-        while count < 2:
+        attempts = 0
+        while count < 2 and attempts < 6:
             self.goto_page(page_team)
             self.check_zones('经验妖怪')
             # 开始
@@ -62,15 +60,18 @@ class ScriptTask(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, SwitchSoul, 
                     # 超过时间依然挑战
                     logger.warning('Wait for too long and start the challenge')
                     self.click_fire()
-                    count += 1
-                    self.run_general_battle()
+                    attempts += 1
+                    # 只有胜利才消耗每日次数，失败重试（总尝试有上限防死循环）
+                    if self.run_general_battle():
+                        count += 1
                     break
                 if not self.appear(self.I_ADD_5_1):
                     # 有人进来了，可以进行挑战
                     logger.info('There is someone in the room and start the challenge')
                     self.click_fire()
-                    count += 1
-                    self.run_general_battle()
+                    attempts += 1
+                    if self.run_general_battle():
+                        count += 1
                     break
         # 退出 (要么是在组队界面要么是在庭院)
         self.experience_exit(con)

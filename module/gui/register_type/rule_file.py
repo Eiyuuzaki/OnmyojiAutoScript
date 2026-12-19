@@ -1,8 +1,7 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-import os
-import json
+from pathlib import Path
 
 from filelock import FileLock
 from PySide6.QtCore import QObject, Slot
@@ -24,19 +23,18 @@ class RuleFile(QObject):
         :param file: 包含路径
         :return:
         """
-        folder = os.path.dirname(file)
-        if not os.path.exists(folder):
-            os.mkdir(folder)
+        Path(file).parent.mkdir(parents=True, exist_ok=True)
 
-        if not os.path.exists(file):
-            return ""
-
-        _, ext = os.path.splitext(file)
+        path = Path(file)
+        ext = path.suffix
         lock = FileLock(f"{file}.lock")
         with lock:
             logger.info(f'read: {file}')
             if ext == '.json':
-                with open(file, mode='r', encoding='utf-8') as f:
+                if not path.exists():
+                    path.touch(exist_ok=True)
+                    return ""
+                with open(path, mode='r', encoding='utf-8') as f:
                     return f.read()
             else:
                 logger.error(f"not support {ext} file")
@@ -50,11 +48,9 @@ class RuleFile(QObject):
         :param data: 写入的数据
         :return:
         """
-        folder = os.path.dirname(file)
-        if not os.path.exists(folder):
-            os.mkdir(folder)
+        Path(file).parent.mkdir(parents=True, exist_ok=True)
 
-        _, ext = os.path.splitext(file)
+        ext = Path(file).suffix
         lock = FileLock(f"{file}.lock")
         with lock:
             logger.info(f'write: {file}')

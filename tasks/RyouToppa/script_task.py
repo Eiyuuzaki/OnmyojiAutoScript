@@ -8,18 +8,17 @@ import random
 from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
 from tasks.RyouToppa.assets import RyouToppaAssets
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
-from tasks.Component.config_base import ConfigBase, Time
+from tasks.Component.config_base import Time
 from tasks.GameUi.game_ui import GameUi
-from tasks.GameUi.page import page_realm_raid, page_main, page_kekkai_toppa, page_shikigami_records
+from tasks.GameUi.page import page_main, page_kekkai_toppa, page_shikigami_records
 from tasks.RealmRaid.assets import RealmRaidAssets
 from tasks.Component.GeneralBattle.battle_wait import battle_wait_strategy
 
 from module.logger import logger
-from module.exception import TaskEnd
+from module.exception import GameStuckError, TaskEnd
 from module.atom.image_grid import ImageGrid
 from module.base.utils import point2str
 from module.base.timer import Timer
-from module.exception import GamePageUnknownError
 
 
 
@@ -101,7 +100,10 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RyouToppaAssets):
         ryou_toppa_success_penetration = False
         ryou_toppa_admin_flag = False
         # 点击突破
+        enter_state_timeout = Timer(60).start()
         while 1:
+            if enter_state_timeout.reached():
+                raise GameStuckError('Timed out detecting the RyouToppa entry state')
             self.screenshot()
             if self.appear_then_click(RealmRaidAssets.I_REALM_RAID, interval=1):
                 continue
@@ -138,7 +140,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RyouToppaAssets):
             else:
                 logger.info("The ryou toppa is not open and you are a ryou member.")
                 self.set_next_run(task='RyouToppa', finish=True, server=True, success=False)
-                raise TaskEnd
+                raise TaskEnd(success=False)
 
         # 100% 攻破, 第二天再执行
         if ryou_toppa_success_penetration:
@@ -156,7 +158,13 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RyouToppaAssets):
         # --------------------------------------------------------------------------------------------------------------
         area_index = 0
         success = True
+        # 主循环总时长由 limit_time 控制，这里用无进展超时拦截记录图标缺失等卡死
+        attack_progress_timeout = Timer(300).start()
+        # 全部区域持续失败时的 flush 周期计数：连续 3 个周期无成功进攻判卡死
+        failed_flush_cycles = 0
         while 1:
+            if attack_progress_timeout.reached():
+                raise GameStuckError('Timed out without progress in the RyouToppa attack loop')
             self.screenshot()
             if not self.appear(self.I_TOPPA_RECORD, threshold=0.6):
                 continue
@@ -174,10 +182,19 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RyouToppaAssets):
                 break
             # 进攻
             res = self.attack_area(area_index)
+            if res:
+                # 有进展才重置无进展超时并清零失败 flush 周期计数；
+                # 全部区域持续失败时靠计数拦截，避免 flush 循环永不超时
+                attack_progress_timeout.reset()
+                failed_flush_cycles = 0
             # 如果战斗失败或区域不可用，则弹出当前区域索引，开始进攻下一个
             if not res:
                 area_index += 1
                 if area_index >= len(area_map):
+                    failed_flush_cycles += 1
+                    if failed_flush_cycles >= 3:
+                        raise GameStuckError(
+                            'RyouToppa: all areas unavailable for 3 consecutive flush cycles')
                     logger.warning('All areas are not available, it will flush the area cache')
                     area_index = 0
                     self.flush_area_cache()
@@ -190,7 +207,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RyouToppaAssets):
             self.set_next_run(task='RyouToppa', finish=True, server=True, success=True)
         else:
             self.set_next_run(task='RyouToppa', finish=True, server=True, success=False)
-        raise TaskEnd
+        raise TaskEnd(success=success)
 
     def plan_tomorrow_ryoutoppa(self):
         # 安排下次寮突破，便于复用
@@ -208,21 +225,30 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RyouToppaAssets):
         :return:
         """
         # 点击寮突
+        select_ryou_timeout = Timer(60).start()
         while 1:
+            if select_ryou_timeout.reached():
+                raise GameStuckError('Timed out waiting for the ryou selection button')
             self.screenshot()
             if self.appear_then_click(self.I_SELECT_RYOU_BUTTON, interval=1):
                 break
         logger.info(f'Click {self.I_SELECT_RYOU_BUTTON.name}')
 
         # 选择第一个寮
+        select_first_timeout = Timer(60).start()
         while 1:
+            if select_first_timeout.reached():
+                raise GameStuckError('Timed out waiting to select the first ryou')
             self.screenshot()
             if self.appear_then_click(self.I_GUILD_ORDERS_REWARDS, action=self.C_SELECT_FIRST_RYOU, interval=1):
                 break
         logger.info(f'Click {self.C_SELECT_FIRST_RYOU.name}')
 
         # 点击开始突入
+        start_toppa_timeout = Timer(60).start()
         while 1:
+            if start_toppa_timeout.reached():
+                raise GameStuckError('Timed out waiting for ryou toppa to start')
             self.screenshot()
             if self.appear_then_click(self.I_START_TOPPA_BUTTON, interval=1):
                 continue
@@ -302,7 +328,13 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RyouToppaAssets):
         # self.ui_click(rcl, stop=RealmRaidAssets.I_FIRE, interval=2)
         # 塔塔开！
         click_failure_count = 0
+        # click_failure_count 只统计实际点击（interval 未到返回 False 属等待而非失败），
+        # 另加总超时兜底两种点击都无进展的情况
+        attack_timeout = Timer(60).start()
         while True:
+            if attack_timeout.reached():
+                logger.warning('Timed out while attacking area [%s]', index + 1)
+                return False
             self.screenshot()
             if click_failure_count >= 5:
                 logger.warning("Click failure, check your click position")

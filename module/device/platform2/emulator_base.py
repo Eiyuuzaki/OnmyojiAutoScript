@@ -18,6 +18,8 @@ def get_serial_pair(serial):
     Returns:
         str, str: `127.0.0.1:5555+{X}` and `emulator-5554+{X}`, 0 <= X <= 32
     """
+    if not isinstance(serial, str):
+        return None, None
     if serial.startswith('127.0.0.1:'):
         try:
             port = int(serial[10:])
@@ -44,11 +46,14 @@ def remove_duplicated_path(paths):
     Returns:
         list[str]:
     """
-    paths = sorted(set(paths))
-    dic = {}
-    for path in paths:
-        dic.setdefault(path.lower(), path)
-    return list(dic.values())
+    seen = set()
+    out = []
+    for path in sorted(set(paths)):
+        key = path.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(path)
+    return out
 
 
 @dataclass
@@ -80,16 +85,25 @@ class EmulatorInstanceBase:
         return EmulatorBase(self.path)
 
     def __eq__(self, other):
-        if isinstance(other, str) and self.type == other:
-            return True
-        if isinstance(other, list) and self.type in other:
-            return True
+        # Family comparisons such as `instance == Emulator.NoxPlayerFamily`
+        # are an established idiom in platform code, keep them working.
+        if isinstance(other, str):
+            return self.type == other
+        if isinstance(other, list):
+            return self.type in other
         if isinstance(other, EmulatorInstanceBase):
-            return super().__eq__(other) and self.type == other.type
-        return super().__eq__(other)
+            return (
+                self.serial == other.serial
+                and self.name == other.name
+                and self.path == other.path
+                and self.type == other.type
+            )
+        return NotImplemented
 
     def __hash__(self):
-        return hash(str(self))
+        # Instances compare equal to their type string, so the hash must
+        # match the type string hash to keep the eq/hash contract.
+        return hash(self.type)
 
     def __bool__(self):
         return True
@@ -109,7 +123,7 @@ class EmulatorInstanceBase:
         res = re.search(r'MuMuPlayer(?:Global)?-(?:12|15)\.0-(\d+)', self.name)
         if res:
             return int(res.group(1))
-        res = re.search(r'YXArkNights-12.0-(\d+)', self.name)
+        res = re.search(r'YXArkNights-12\.0-(\d+)', self.name)
         if res:
             return int(res.group(1))
         res = re.search(r'MuMuPlayerMac-(\d+)', self.name)
@@ -185,18 +199,22 @@ class EmulatorBase:
 
     def __init__(self, path):
         # Path to .exe file
-        self.path = path.replace('\\', '/')
+        self.path = (path or '').replace('\\', '/')
         # Path to emulator folder
-        self.dir = os.path.dirname(path)
+        self.dir = os.path.dirname(self.path)
         # str: Emulator type, or '' if this is not a emulator.
-        self.type = self.__class__.path_to_type(path)
+        self.type = self.__class__.path_to_type(self.path)
 
     def __eq__(self, other):
-        if isinstance(other, str) and self.type == other:
-            return True
-        if isinstance(other, list) and self.type in other:
-            return True
-        return super().__eq__(other)
+        # Family comparisons such as `emulator == Emulator.NoxPlayerFamily`
+        # are an established idiom in platform code, keep them working.
+        if isinstance(other, str):
+            return self.type == other
+        if isinstance(other, list):
+            return self.type in other
+        if isinstance(other, EmulatorBase):
+            return self.path == other.path and self.type == other.type
+        return NotImplemented
 
     def __str__(self):
         return f'{self.type}(path="{self.path}")'
@@ -204,7 +222,9 @@ class EmulatorBase:
     __repr__ = __str__
 
     def __hash__(self):
-        return hash(self.path)
+        # Emulators compare equal to their type string, so the hash must
+        # match the type string hash to keep the eq/hash contract.
+        return hash(self.type)
 
     def __bool__(self):
         return True

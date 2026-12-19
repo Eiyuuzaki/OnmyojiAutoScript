@@ -79,11 +79,23 @@ class RuleImage(RuleImageMallResourceMixin):
         """
         if self._image is not None:
             return
-        img = cv2.imdecode(fromfile(self.file, dtype=uint8), -1)
-        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        data = fromfile(self.file, dtype=uint8)
+        if data.size == 0:
+            raise ValueError(f"Image file is empty or missing: {self.file}")
+        img = cv2.imdecode(data, -1)
+        if img is None:
+            raise ValueError(f"Failed to decode image: {self.file}")
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+        elif img.ndim == 3 and img.shape[2] == 4:
+            img = cv2.cvtColor(img, cv2.COLOR_BGRA2RGB)
+        elif img.ndim == 3 and img.shape[2] == 3:
+            img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        else:
+            raise ValueError(f"Unsupported image shape {img.shape}: {self.file}")
         self._image = img
 
-        height, width, channels = self._image.shape
+        height, width = self._image.shape[:2]
         if height != self.roi_front[3] or width != self.roi_front[2]:
             self.roi_front[2] = width
             self.roi_front[3] = height
@@ -214,7 +226,9 @@ class RuleImage(RuleImageMallResourceMixin):
         self._mask = None
         self._mask_loaded = False
         self._match_init = False
-        for cached_name in ('name', 'kp', 'des'):
+        self.last_score = -1.0
+        self.last_scale = None
+        for cached_name in ('name', 'kp', 'des', 'mean_color'):
             del_cached_property(self, cached_name)
 
 
@@ -241,14 +255,15 @@ class RuleImage(RuleImageMallResourceMixin):
             return self.match_multi_scale(image, threshold, scale_range=(0.6, 1.2))
 
         if not (self.is_template_match or self.is_masked_template_match):
-            return self.sift_match(image)
-            # raise Exception(f"unknown method {self.method}")
+            if self.is_sift_flann:
+                return self.sift_match(image)
+            raise ValueError(f"unknown method {self.method}")
 
         source = self.corp(image)
         mat = self.image
 
         if mat is None or mat.shape[0] == 0 or mat.shape[1] == 0:
-            logger.error(f"Template image is invalid: {mat.shape}")
+            logger.error(f"Template image is invalid: {getattr(mat, 'shape', None)}")
             return False  # 模板无效, 匹配失败
         if mat.shape[0] > source.shape[0] or mat.shape[1] > source.shape[1]:
             # 模板大于源图, 视为无效匹配(避免 matchTemplate 的异常行为)
@@ -305,7 +320,7 @@ class RuleImage(RuleImageMallResourceMixin):
         mat = self.image
 
         if mat is None or mat.shape[0] == 0 or mat.shape[1] == 0:
-            logger.error(f"Template image is invalid: {mat.shape}")
+            logger.error(f"Template image is invalid: {getattr(mat, 'shape', None)}")
             return False
         if self._template_is_degenerate(mat):
             logger.error(f"{self.name} template is flat (no variance), treated as not matched")
@@ -370,14 +385,18 @@ class RuleImage(RuleImageMallResourceMixin):
         :param threshold:
         :return:
         """
-        if roi is not None:
-            self.roi_back = expand_roi(roi, ROI_BACK_EXPAND)
+        effective_roi = expand_roi(roi, ROI_BACK_EXPAND) if roi is not None else self.roi_back
         if threshold is None:
             threshold = self.threshold
         if not (self.is_template_match or self.is_masked_template_match):
             raise Exception(f"unknown method {self.method}")
-        source = self.corp(image)
+        source = self.corp(image, effective_roi)
         mat = self.image
+        if mat is None or mat.shape[0] == 0 or mat.shape[1] == 0:
+            logger.error(f"Template image is invalid: {getattr(mat, 'shape', None)}")
+            return []
+        if mat.shape[0] > source.shape[0] or mat.shape[1] > source.shape[1]:
+            return []
         mask = self.mask if self.is_masked_template_match else None
         if self._template_is_degenerate(mat, mask):
             logger.error(f"{self.name} template is flat (no variance in matching area), treated as not matched")
@@ -391,13 +410,31 @@ class RuleImage(RuleImageMallResourceMixin):
             self.last_score = float(results.max())
         locations = np.where(results >= threshold)
         matches = []
-        x0, y0 = self.roi_back[:2]
-        for pt in zip(*locations[::-1]):  # (x, y) coordinates
-            score = results[pt[1], pt[0]]
-            # 得分, x, y, w, h
-            x = x0 + pt[0]
-            y = y0 + pt[1]
-            matches.append((score, x, y, mat.shape[1], mat.shape[0]))
+        x0, y0 = effective_roi[:2]
+        if locations[0].size:
+            # 贪心 NMS：按 score 降序遍历，抑制与已保留点距离小于
+            # 模板宽/高一半的点（半径 (w-1)//2、(h-1)//2 严格小于一半），
+            # 最多保留 64 个，避免模板邻域内成千上万重叠点
+            scores = results[locations]
+            order = np.argsort(-scores)
+            ys = locations[0][order]
+            xs = locations[1][order]
+            scores = scores[order]
+            radius_x = (mat.shape[1] - 1) // 2
+            radius_y = (mat.shape[0] - 1) // 2
+            suppressed = np.zeros(results.shape, dtype=bool)
+            for score, y, x in zip(scores, ys, xs):
+                if suppressed[y, x]:
+                    continue
+                # 得分, x, y, w, h（全局坐标）
+                matches.append((score, x0 + x, y0 + y, mat.shape[1], mat.shape[0]))
+                if len(matches) >= 64:
+                    break
+                y1 = max(0, y - radius_y)
+                y2 = min(results.shape[0], y + radius_y + 1)
+                x1 = max(0, x - radius_x)
+                x2 = min(results.shape[1], x + radius_x + 1)
+                suppressed[y1:y2, x1:x2] = True
         return matches
 
     def match_all_any(self, image: np.array, threshold: float = None, roi: list = None, nms_threshold: float = 0.3) -> list[tuple]:
@@ -408,14 +445,18 @@ class RuleImage(RuleImageMallResourceMixin):
         :param threshold:
         :return:
         """
-        if roi is not None:
-            self.roi_back = expand_roi(roi, ROI_BACK_EXPAND)
+        effective_roi = expand_roi(roi, ROI_BACK_EXPAND) if roi is not None else self.roi_back
         if threshold is None:
             threshold = self.threshold
         if not (self.is_template_match or self.is_masked_template_match):
             raise Exception(f"unknown method {self.method}")
-        source = self.corp(image)
+        source = self.corp(image, effective_roi)
         mat = self.image
+        if mat is None or mat.shape[0] == 0 or mat.shape[1] == 0:
+            logger.error(f"Template image is invalid: {getattr(mat, 'shape', None)}")
+            return []
+        if mat.shape[0] > source.shape[0] or mat.shape[1] > source.shape[1]:
+            return []
         mask = self.mask if self.is_masked_template_match else None
         if self._template_is_degenerate(mat, mask):
             logger.error(f"{self.name} template is flat (no variance in matching area), treated as not matched")
@@ -429,7 +470,7 @@ class RuleImage(RuleImageMallResourceMixin):
             self.last_score = float(results.max())
         locations = np.where(results >= threshold)
         matches = []
-        x0, y0 = self.roi_back[:2]
+        x0, y0 = effective_roi[:2]
         for pt in zip(*locations[::-1]):  # (x, y) coordinates
             score = results[pt[1], pt[0]]
             # 得分, x, y, w, h
@@ -441,7 +482,8 @@ class RuleImage(RuleImageMallResourceMixin):
             boxes = np.array([[m[1], m[2], m[3], m[4]] for m in matches])
             # 使用OpenCV的NMSBoxes
             indices = cv2.dnn.NMSBoxes(boxes.tolist(), scores.tolist(), score_threshold=threshold, nms_threshold=nms_threshold)
-            filtered_matches = [matches[i] for i in indices]
+            flat_indices = np.asarray(indices if indices is not None else (), dtype=np.intp).reshape(-1)
+            filtered_matches = [matches[int(i)] for i in flat_indices]
             return filtered_matches
         return matches
 
@@ -496,11 +538,16 @@ class RuleImage(RuleImageMallResourceMixin):
         # 利用创建好的特征匹配器利用k近邻算法来用模板的特征描述符去匹配图像的特征描述符，k指的是返回前k个最匹配的特征区域
         # 返回的是最匹配的两个特征点的信息，返回的类型是一个列表，列表元素的类型是Dmatch数据类型，具体是什么我也不知道
         # 第一个参数是小图的des, 第二个参数是大图的des
+        if self.des is None or self.des.size == 0 or des is None or des.size == 0:
+            return False
         matches = flann.knnMatch(self.des, des, k=2)
 
         good = []
         result = True
-        for i, (m, n) in enumerate(matches):
+        for pair in matches:
+            if len(pair) < 2:
+                continue
+            m, n = pair[0], pair[1]
             # 设定阈值, 距离小于对方的距离的0.7倍我们认为是好的匹配点.
             if m.distance < 0.6 * n.distance:
                 good.append(m)
@@ -533,7 +580,10 @@ class RuleImage(RuleImageMallResourceMixin):
             # 准备一个空的掩膜来绘制好的匹配
             mask_matches = [[0, 0] for i in range(len(matches))]
             # 向掩膜中添加数据
-            for i, (m, n) in enumerate(matches):
+            for i, pair in enumerate(matches):
+                if len(pair) < 2:
+                    continue
+                m, n = pair[0], pair[1]
                 if m.distance < 0.6 * n.distance:  # 理论上0.7最好
                     mask_matches[i] = [1, 0]
             img_matches = cv2.drawMatchesKnn(self.image, self.kp, source, kp, matches, None,

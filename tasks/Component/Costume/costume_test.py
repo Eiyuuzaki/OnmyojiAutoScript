@@ -2,14 +2,10 @@
 # @author runhey
 # github https://github.com/runhey
 
-from module.atom.image import RuleImage
-
-from tasks.GameUi.assets import GameUiAssets
 from tasks.GameUi.game_ui import GameUi
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
 from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
 from tasks.Pets.assets import PetsAssets
-from tasks.base_task import BaseTask
 from module.logger import logger
 
 class ScriptTask(GeneralBattle, GameUi, SwitchSoul, PetsAssets, ):

@@ -1,13 +1,12 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-from datetime import datetime
+from datetime import datetime, time
 
 from tasks.Restart.config_scheduler import Scheduler
 from tasks.Restart.login import LoginHandler
 from tasks.Restart.assets import RestartAssets
 from tasks.base_task import BaseTask, Time
-from datetime import datetime, time
 
 from module.logger import logger
 from module.exception import (TaskEnd,
@@ -51,8 +50,10 @@ class ScriptTask(LoginHandler):
             if self.config.script.desktop.restart_when_window_exists:
                 self._desktop_restart_and_login()
             else:
-                # 客户端可能刚被自动拉起并停在登录页，此时直接复用；已登录时才真正重启
-                if self.device.app_is_running():
+                # 桌面 app_is_running() = 窗口存在且已完成登录；
+                # 已登录且非本轮刚拉起的窗口才真正重启（杀进程重拉），
+                # 停在登录页或本轮刚拉起的窗口直接复用走登录流程
+                if self.device.app_is_running() and not self.device.desktop_window_is_own_launch():
                     self.device.app_stop()
                 self._desktop_start_and_login()
         else:
@@ -86,7 +87,13 @@ class ScriptTask(LoginHandler):
         for attempt in range(1, DESKTOP_RESTART_ATTEMPTS + 1):
             try:
                 self.device.app_start()
-                self.app_handle_login()
+                try:
+                    self.app_handle_login()
+                except RequestHumanTakeover as e:
+                    # app_handle_login 的接管只来自"登录重试耗尽"（卡死/连点类失败），
+                    # 在桌面层按可恢复失败处理：清理客户端后进入下一轮重拉；
+                    # 其他来源的 RequestHumanTakeover 不在此捕获，照常上抛
+                    raise GameStuckError(f'Login failed after retries: {e}') from e
                 return
             except (GameNotRunningError, GameStuckError, GameTooManyClickError) as e:
                 logger.warning(f'桌面客户端启动后仍未就绪（第 {attempt}/{DESKTOP_RESTART_ATTEMPTS} 轮）: {e}')
@@ -128,7 +135,7 @@ class ScriptTask(LoginHandler):
         logger.warning('Delay pending tasks')
         # running 中的必然是 Restart
         for task in self.config.pending_task:
-            print(task.command)
+            logger.info(task.command)
             self.set_next_run(task=task.command, target=datetime_now.replace(hour=9, minute=0, second=0, microsecond=0))
         self.set_next_run(task='Restart', success=True, finish=True, server=True)
         return True

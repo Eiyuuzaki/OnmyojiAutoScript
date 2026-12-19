@@ -14,7 +14,6 @@ class ExploreWantedBoss(Exception):
 
 
 class WQExplore(BaseExploration, HighLight):
-    _cnt_exploration: int = 0
 
     @cached_property
     def _match_end(self):
@@ -22,10 +21,8 @@ class WQExplore(BaseExploration, HighLight):
 
     def explore(self, goto: RuleImage, num: int):
         logger.info(f'Start exploring with number: {num}')
-        explore_init = False
         explore_only_boss: bool = True
         _cnt_exploration = 0
-        search_fail_cnt = 0
         search_fail_timer = Timer(3.2)  # 这里设置的时间一定要大于S_SWIPE_BACKGROUND_RIGHT滑动的时间
         # https://github.com/runhey/OnmyojiAutoScript/pull/1697 云景阆苑 皮肤
         from tasks.Component.Costume.config import MainType

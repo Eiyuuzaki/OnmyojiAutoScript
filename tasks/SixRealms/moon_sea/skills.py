@@ -5,6 +5,7 @@ from cached_property import cached_property
 
 from module.logger import logger
 from module.base.timer import Timer
+from module.exception import GameStuckError
 from tasks.base_task import BaseTask
 from tasks.SixRealms.assets import SixRealmsAssets
 
@@ -25,6 +26,21 @@ class MoonSeaSkills(BaseTask, SixRealmsAssets):
             return True
         return False
 
+    def locate_npc(self, click_rule, interval=None):
+        # 点击岛屿 NPC 直到挑战按钮出现，l103/l104/l105 共用
+        npc_timeout = Timer(60).start()
+        while 1:
+            if npc_timeout.reached():
+                raise GameStuckError('Moon Sea NPC location timed out')
+            self.screenshot()
+            if self.appear(self.I_NPC_FIRE):
+                break
+            if interval is not None:
+                if self.click(click_rule, interval=interval):
+                    continue
+            else:
+                self.click(click_rule)
+
     def battle_lock_team(self):
         self.ui_click(self.I_BATTLE_TEAM_UNLOCK, self.I_BATTLE_TEAM_LOCK)
         return
@@ -32,7 +48,10 @@ class MoonSeaSkills(BaseTask, SixRealmsAssets):
     def island_battle(self):
         # 小怪战斗
         self.screenshot()
+        battle_timeout = Timer(300).start()
         while 1:
+            if battle_timeout.reached():
+                raise GameStuckError('Moon Sea island battle timeout')
             self.screenshot()
             if self.appear(self.I_SKILL_REFRESH):
                 break
@@ -62,11 +81,11 @@ class MoonSeaSkills(BaseTask, SixRealmsAssets):
         if coin < 50:
             return False
         text = self.O_SKILL_REFRESH.ocr(self.device.image)
-        matches = re.search(r"剩\d+次", text or "")
+        matches = re.search(r"剩(\d+)次", text or "")
         if not matches:
             logger.warning('Cannot read skill refresh count')
             return None
-        refresh_time = int(matches.group()[1])
+        refresh_time = int(matches.group(1))
         logger.info(f'Refresh time: {refresh_time}')
         return refresh_time > 0
 
@@ -113,7 +132,10 @@ class MoonSeaSkills(BaseTask, SixRealmsAssets):
         # 战斗结束后选技能
         logger.info('Start select skill')
 
+        selection_timeout = Timer(60).start()
         while 1:
+            if selection_timeout.reached():
+                raise GameStuckError('Moon Sea skill selection timeout')
             self.screenshot()
             if self.in_main():
                 break

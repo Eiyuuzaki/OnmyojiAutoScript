@@ -7,7 +7,7 @@ from tasks.Component.config_scheduler import Scheduler
 from tasks.Component.config_base import ConfigBase
 
 class KittyShopConfig(BaseModel):
-    kitty_attempts: int = Field(default=1, description='kitty_attempts_help')
+    kitty_attempts: int = Field(default=1, ge=0, description='kitty_attempts_help')
     kitty_quit_when_finished: bool = Field(default=False, description='kitty_quit_when_finished_help')
 
 
