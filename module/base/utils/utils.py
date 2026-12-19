@@ -4,6 +4,7 @@ import cv2
 import sys
 import numpy as np
 import importlib
+from pathlib import Path
 from PIL import Image
 
 REGEX_NODE = re.compile(r'(-?[A-Za-z]+)(-?\d+)')
@@ -21,11 +22,13 @@ def random_normal_distribution_int(a, b, n=3):
     Returns:
         int
     """
-    if a < b:
-        output = np.mean(np.random.randint(a, b, size=n))
-        return int(output.round())
-    else:
-        return b
+    a, b = int(round(a)), int(round(b))
+    if a > b:
+        a, b = b, a
+    if a == b:
+        return a
+    output = np.mean(np.random.randint(a, b, size=n))
+    return int(output.round())
 
 
 def random_rectangle_point(area, n=3):
@@ -56,8 +59,8 @@ def random_rectangle_vector(vector, box, random_range=(0, 0, 0, 0), padding=15):
         tuple(int), tuple(int): start_point, end_point.
     """
     vector = np.array(vector) + random_rectangle_point(random_range)
-    vector = np.round(vector).astype(np.int)
-    half_vector = np.round(vector / 2).astype(np.int)
+    vector = np.round(vector).astype(int)
+    half_vector = np.round(vector / 2).astype(int)
     box = np.array(box) + np.append(np.abs(half_vector) + padding, -np.abs(half_vector) - padding)
     center = random_rectangle_point(box)
     start_point = center - half_vector
@@ -88,8 +91,8 @@ def random_rectangle_vector_opted(
         tuple(int), tuple(int): start_point, end_point.
     """
     vector = np.array(vector) + random_rectangle_point(random_range)
-    vector = np.round(vector).astype(np.int)
-    half_vector = np.round(vector / 2).astype(np.int)
+    vector = np.round(vector).astype(int)
+    half_vector = np.round(vector / 2).astype(int)
     box_pad = np.array(box) + np.append(np.abs(half_vector) + padding, -np.abs(half_vector) - padding)
     box_pad = area_offset(box_pad, half_vector)
     segment = int(np.linalg.norm(vector) // 70) + 1
@@ -108,8 +111,8 @@ def random_rectangle_vector_opted(
         for area in whitelist_area:
             area = area_limit(area, box_pad)
             if all([x > 0 for x in area_size(area)]):
-                end_point = random_rectangle_point(area)
                 for _ in range(10):
+                    end_point = random_rectangle_point(area)
                     if in_blacklist(end_point):
                         continue
                     return point_limit(end_point - vector, box), point_limit(end_point, box)
@@ -156,16 +159,14 @@ def ensure_time(second, n=3, precision=3):
         result = random_normal_distribution_int(second[0] * multiply, second[1] * multiply, n) / multiply
         return round(result, precision)
     elif isinstance(second, str):
-        if ',' in second:
-            lower, upper = second.replace(' ', '').split(',')
-            lower, upper = int(lower), int(upper)
+        numbers = re.findall(r'-?\d+(?:\.\d+)?', second)
+        if len(numbers) == 2:
+            lower, upper = float(numbers[0]), float(numbers[1])
             return ensure_time((lower, upper), n=n, precision=precision)
-        if '-' in second:
-            lower, upper = second.replace(' ', '').split('-')
-            lower, upper = int(lower), int(upper)
-            return ensure_time((lower, upper), n=n, precision=precision)
-        else:
-            return int(second)
+        if len(numbers) == 1:
+            value = float(numbers[0])
+            return int(value) if value.is_integer() else value
+        raise ValueError(f'Invalid time string: {second!r}')
     else:
         return second
 
@@ -185,13 +186,15 @@ def ensure_int(*args):
     def to_int(item):
         try:
             return int(item)
-        except TypeError:
-            result = [to_int(i) for i in item]
-            if len(result) == 1:
-                result = result[0]
-            return result
+        except (TypeError, ValueError) as exc:
+            if isinstance(item, (str, bytes, bytearray)):
+                raise ValueError(f'Cannot convert {item!r} to int') from exc
+            if isinstance(item, (list, tuple, np.ndarray)):
+                return [to_int(i) for i in item]
+            raise
 
-    return to_int(args)
+    result = [to_int(item) for item in args]
+    return result[0] if len(result) == 1 else result
 
 
 def area_offset(area, offset):
@@ -521,10 +524,10 @@ def load_image(file, area=None):
     Returns:
         np.ndarray:
     """
-    image = Image.open(file)
-    if area is not None:
-        image = image.crop(area)
-    image = np.array(image)
+    with Image.open(file) as pil_image:
+        if area is not None:
+            pil_image = pil_image.crop(area)
+        image = np.array(pil_image)
     channel = image.shape[2] if len(image.shape) > 2 else 1
     if channel > 3:
         image = image[:, :, :3].copy()
@@ -633,7 +636,7 @@ def rgb2hsv(image):
     Returns:
         np.ndarray: Hue (0~360), Saturation (0~100), Value (0~100).
     """
-    image = cv2.cvtColor(image, cv2.COLOR_RGB2HSV).astype(np.float)
+    image = cv2.cvtColor(image, cv2.COLOR_RGB2HSV).astype(float)
     image *= (360 / 180, 100 / 255, 100 / 255)
     return image
 
@@ -693,10 +696,14 @@ def get_bbox(image, threshold=0):
     Returns:
         tuple: (upper_left_x, upper_left_y, bottom_right_x, bottom_right_y)
     """
-    if image_channel(image) == 3:
-        image = np.max(image, axis=2)
+    if image is None or image.size == 0:
+        return 0, 0, 0, 0
+    if image_channel(image) in (3, 4):
+        image = np.max(image[..., :3], axis=2)
     x = np.where(np.max(image, axis=0) > threshold)[0]
     y = np.where(np.max(image, axis=1) > threshold)[0]
+    if x.size == 0 or y.size == 0:
+        return 0, 0, 0, 0
     return x[0], y[0], x[-1] + 1, y[-1] + 1
 
 
@@ -859,7 +866,11 @@ def red_overlay_transparency(color1, color2, red=247):
     Returns:
         float: 0-1
     """
-    return (color2[0] - color1[0]) / (red - color1[0])
+    denominator = float(red) - float(color1[0])
+    if denominator == 0:
+        return 0.0
+    transparency = (float(color2[0]) - float(color1[0])) / denominator
+    return float(np.clip(transparency, 0.0, 1.0))
 
 
 def color_bar_percentage(image, area, prev_color, reverse=False, starter=0, threshold=30):
@@ -877,7 +888,11 @@ def color_bar_percentage(image, area, prev_color, reverse=False, starter=0, thre
     """
     image = crop(image, area)
     image = image[:, ::-1, :] if reverse else image
+    if image.size == 0:
+        return 0.
     length = image.shape[1]
+    if length == 0:
+        return 0.
     prev_index = starter
 
     for _ in range(1280):
@@ -891,9 +906,6 @@ def color_bar_percentage(image, area, prev_color, reverse=False, starter=0, thre
             return index / length
         prev_index = index
 
-        prev_row = bar[:, prev_index] > 255 - threshold
-        if not prev_row.size:
-            return prev_index / length
         prev_color = np.mean(image[:, prev_index], axis=0)
 
     return 0.
@@ -906,7 +918,11 @@ def load_module(moduleName :str, moduleFile :str):
     :param moduleFile: 文件路径带py
     :return:
     """
+    if not Path(moduleFile).is_file():
+        raise FileNotFoundError(f'Module file not found: {moduleFile}')
     spec = importlib.util.spec_from_file_location(moduleName, moduleFile)
+    if spec is None or spec.loader is None:
+        raise ImportError(f'Cannot load module {moduleName!r} from {moduleFile!r}')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     sys.modules[moduleName] = module
@@ -917,7 +933,11 @@ def angle(p1, p2, p3):
     """计算三点形成的角度（单位：度）"""
     v1 = p2 - p1
     v2 = p3 - p2
-    cos_angle = np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2))
+    norm1 = np.linalg.norm(v1)
+    norm2 = np.linalg.norm(v2)
+    if norm1 == 0 or norm2 == 0:
+        return 0.0
+    cos_angle = np.dot(v1, v2) / (norm1 * norm2)
     return np.degrees(np.arccos(np.clip(cos_angle, -1.0, 1.0)))  # 限制范围以防止浮点错误
 
 

@@ -29,17 +29,17 @@ except ImportError:
         return decor
 
 
-def __retry_internal(f, exceptions=Exception, tries=-1, delay=0, max_delay=None, backoff=1, jitter=0,
+def __retry_internal(f, exceptions=Exception, tries=10, delay=1, max_delay=30, backoff=1.5, jitter=0,
                      logger=logging_logger):
     """
     Executes a function and retries it if it failed.
 
     :param f: the function to execute.
     :param exceptions: an exception or a tuple of exceptions to catch. default: Exception.
-    :param tries: the maximum number of attempts. default: -1 (infinite).
-    :param delay: initial delay between attempts. default: 0.
-    :param max_delay: the maximum value of delay. default: None (no limit).
-    :param backoff: multiplier applied to delay between attempts. default: 1 (no backoff).
+    :param tries: the maximum number of attempts. default: 10; negative values mean unlimited attempts; 0 means one attempt.
+    :param delay: initial delay between attempts. default: 1.
+    :param max_delay: the maximum value of delay. default: 30.
+    :param backoff: multiplier applied to delay between attempts. default: 1.5.
     :param jitter: extra seconds added to delay between attempts. default: 0.
                    fixed if a number, random if a range tuple (min, max)
     :param logger: logger.warning(fmt, error, delay) will be called on failed attempts.
@@ -47,6 +47,8 @@ def __retry_internal(f, exceptions=Exception, tries=-1, delay=0, max_delay=None,
     :returns: the result of the f function.
     """
     _tries, _delay = tries, delay
+    if _tries == 0:
+        _tries = 1
     while _tries:
         try:
             return f()
@@ -73,14 +75,14 @@ def __retry_internal(f, exceptions=Exception, tries=-1, delay=0, max_delay=None,
                 _delay = min(_delay, max_delay)
 
 
-def retry(exceptions=Exception, tries=-1, delay=0, max_delay=None, backoff=1, jitter=0, logger=logging_logger):
+def retry(exceptions=Exception, tries=10, delay=1, max_delay=30, backoff=1.5, jitter=0, logger=logging_logger):
     """Returns a retry decorator.
 
     :param exceptions: an exception or a tuple of exceptions to catch. default: Exception.
-    :param tries: the maximum number of attempts. default: -1 (infinite).
-    :param delay: initial delay between attempts. default: 0.
-    :param max_delay: the maximum value of delay. default: None (no limit).
-    :param backoff: multiplier applied to delay between attempts. default: 1 (no backoff).
+    :param tries: the maximum number of attempts. default: 10; negative values mean unlimited attempts; 0 means one attempt.
+    :param delay: initial delay between attempts. default: 1.
+    :param max_delay: the maximum value of delay. default: 30.
+    :param backoff: multiplier applied to delay between attempts. default: 1.5.
     :param jitter: extra seconds added to delay between attempts. default: 0.
                    fixed if a number, random if a range tuple (min, max)
     :param logger: logger.warning(fmt, error, delay) will be called on failed attempts.
@@ -98,7 +100,7 @@ def retry(exceptions=Exception, tries=-1, delay=0, max_delay=None, backoff=1, ji
     return retry_decorator
 
 
-def retry_call(f, fargs=None, fkwargs=None, exceptions=Exception, tries=-1, delay=0, max_delay=None, backoff=1,
+def retry_call(f, fargs=None, fkwargs=None, exceptions=Exception, tries=10, delay=1, max_delay=30, backoff=1.5,
                jitter=0,
                logger=logging_logger):
     """
@@ -108,10 +110,10 @@ def retry_call(f, fargs=None, fkwargs=None, exceptions=Exception, tries=-1, dela
     :param fargs: the positional arguments of the function to execute.
     :param fkwargs: the named arguments of the function to execute.
     :param exceptions: an exception or a tuple of exceptions to catch. default: Exception.
-    :param tries: the maximum number of attempts. default: -1 (infinite).
-    :param delay: initial delay between attempts. default: 0.
-    :param max_delay: the maximum value of delay. default: None (no limit).
-    :param backoff: multiplier applied to delay between attempts. default: 1 (no backoff).
+    :param tries: the maximum number of attempts. default: 10; negative values mean unlimited attempts; 0 means one attempt.
+    :param delay: initial delay between attempts. default: 1.
+    :param max_delay: the maximum value of delay. default: 30.
+    :param backoff: multiplier applied to delay between attempts. default: 1.5.
     :param jitter: extra seconds added to delay between attempts. default: 0.
                    fixed if a number, random if a range tuple (min, max)
     :param logger: logger.warning(fmt, error, delay) will be called on failed attempts.

@@ -9,6 +9,8 @@ class Points:
         if points is None or len(points) == 0:
             self._bool = False
             self.points = None
+            self.x = np.array([])
+            self.y = np.array([])
         else:
             self._bool = True
             self.points = np.array(points)
@@ -22,9 +24,13 @@ class Points:
     __repr__ = __str__
 
     def __iter__(self):
+        if self.points is None:
+            return iter(())
         return iter(self.points)
 
     def __getitem__(self, item):
+        if self.points is None:
+            raise IndexError(item)
         return self.points[item]
 
     def __len__(self):
@@ -78,6 +84,8 @@ class Lines:
         if lines is None or len(lines) == 0:
             self._bool = False
             self.lines = None
+            self.rho = np.array([])
+            self.theta = np.array([])
         else:
             self._bool = True
             self.lines = np.array(lines)
@@ -92,9 +100,13 @@ class Lines:
     __repr__ = __str__
 
     def __iter__(self):
+        if self.lines is None:
+            return iter(())
         return iter(self.lines)
 
     def __getitem__(self, item):
+        if self.lines is None:
+            raise IndexError(item)
         return Lines(self.lines[item], is_horizontal=self.is_horizontal)
 
     def __len__(self):
@@ -152,11 +164,12 @@ class Lines:
     def move(self, x, y):
         if not self:
             return self
+        lines = self.lines.copy()
         if self.is_horizontal:
-            self.lines[:, 0] += y
+            lines[:, 0] += y
         else:
-            self.lines[:, 0] += x * self.cos + y * self.sin
-        return Lines(self.lines, is_horizontal=self.is_horizontal)
+            lines[:, 0] += x * self.cos + y * self.sin
+        return Lines(lines, is_horizontal=self.is_horizontal)
 
     def sort(self):
         if not self:
@@ -195,12 +208,23 @@ class Lines:
     def cross_two_lines(lines1, lines2):
         for rho1, sin1, cos1 in zip(lines1.rho, lines1.sin, lines1.cos):
             for rho2, sin2, cos2 in zip(lines2.rho, lines2.sin, lines2.cos):
+                det = cos1 * sin2 - sin1 * cos2
+                if abs(det) < 1e-9:
+                    continue
                 a = np.array([[cos1, sin1], [cos2, sin2]])
                 b = np.array([rho1, rho2])
-                yield np.linalg.solve(a, b)
+                try:
+                    yield np.linalg.solve(a, b)
+                except np.linalg.LinAlgError:
+                    continue
 
     def cross(self, other):
-        points = np.vstack(self.cross_two_lines(self, other))
+        if not self or not other:
+            return Points(None)
+        crossed = list(self.cross_two_lines(self, other))
+        if not crossed:
+            return Points(None)
+        points = np.vstack(crossed)
         points = Points(points)
         return points
 
@@ -332,6 +356,7 @@ def separate_edges(edges, inner):
     Returns:
         float, float: Lower edge and upper edge. if not found, return None
     """
+    edges = list(edges)
     if len(edges) == 0:
         return None, None
     elif len(edges) == 1:
@@ -340,8 +365,8 @@ def separate_edges(edges, inner):
     else:
         lower = [edge for edge in edges if edge < inner]
         upper = [edge for edge in edges if edge > inner]
-        lower = lower[0] if len(lower) else None
-        upper = upper[-1] if len(upper) else None
+        lower = max(lower) if lower else None
+        upper = min(upper) if upper else None
         return lower, upper
 
 
@@ -383,7 +408,9 @@ def fit_points(points, mod, encourage=1):
 
     def cal_distance(point):
         distance = np.linalg.norm(points - point, axis=1)
-        return np.sum(1 / (1 + np.exp(encourage / distance) / distance))
+        distance = np.maximum(distance, 1e-6)
+        exponent = np.clip(encourage / distance, None, 700)
+        return np.sum(1 / (1 + np.exp(exponent) / distance))
 
     # Fast local minimizer
     # result = optimize.minimize(cal_distance, np.mean(points, axis=0), method='SLSQP')
