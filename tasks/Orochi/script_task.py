@@ -54,7 +54,7 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
             logger.error(f'Orochi: invalid limit_count={self.limit_count} or limit_time={self.limit_time}, '
                          'task not executed')
             self.set_next_run('Orochi', finish=False, success=False)
-            raise TaskEnd
+            raise TaskEnd(success=False)
 
         config: Orochi = self.config.orochi
         if not self.is_in_battle(True):
@@ -91,7 +91,7 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
         else:
             self.set_next_run('Orochi', finish=False, success=False)
 
-        raise TaskEnd
+        raise TaskEnd(success=success)
 
 
     def check_layer(self, layer: str) -> bool:

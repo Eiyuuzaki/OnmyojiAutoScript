@@ -208,7 +208,7 @@ class ScriptTask(FriendshipPoints, MysteryShopAssets, GeneralInvite):
                 self.set_next_run(task='MysteryShop', success=True, finish=True)
             else:
                 self.set_next_run(task='MysteryShop', success=False, finish=True)
-            raise TaskEnd('MysteryShop')
+            raise TaskEnd('MysteryShop', success=success)
         now = datetime.now()
         day_of_week = now.weekday()
         now_datetime = now.replace(hour=0, minute=0, second=0, microsecond=0)

@@ -70,13 +70,13 @@ class ScriptTask(BaseTask):
         if not self._check_adb_connection():
             logger.error('未检测到ADB设备，请确保模拟器已启动并已连接ADB')
             self.set_next_run('AutoCheckinBigGod', success=False, finish=True)
-            raise TaskEnd('AutoCheckinBigGod')
+            raise TaskEnd('AutoCheckinBigGod', success=False)
         logger.info('ADB已连接')
 
         if not self._ensure_frida_server_running():
             logger.error('Frida Server启动失败，请检查模拟器环境')
             self.set_next_run('AutoCheckinBigGod', success=False, finish=True)
-            raise TaskEnd('AutoCheckinBigGod')
+            raise TaskEnd('AutoCheckinBigGod', success=False)
         logger.info('Frida Server运行中')
 
         # [2/5] 启动大神APP
@@ -85,7 +85,7 @@ class ScriptTask(BaseTask):
         if not pid:
             logger.error('无法启动大神APP，请确保模拟器中已安装大神APP')
             self.set_next_run('AutoCheckinBigGod', success=False, finish=True)
-            raise TaskEnd('AutoCheckinBigGod')
+            raise TaskEnd('AutoCheckinBigGod', success=False)
         self.frida_pid = pid
         logger.info(f'大神APP已运行 (PID: {pid})')
 
@@ -109,7 +109,7 @@ class ScriptTask(BaseTask):
         if not token_data:
             logger.error('无法获取Token，请确保已登录大神APP并绑定阴阳师角色')
             self.set_next_run('AutoCheckinBigGod', success=False, finish=True)
-            raise TaskEnd('AutoCheckinBigGod')
+            raise TaskEnd('AutoCheckinBigGod', success=False)
 
         self.gl_uid = token_data.get('GL_UID') or self.gl_uid
         self.gl_token = token_data.get('GL_TOKEN', '')
@@ -140,7 +140,7 @@ class ScriptTask(BaseTask):
             logger.error('未能获取角色信息，请确保已在大神APP中绑定阴阳师角色')
             self._cleanup(restore_game=True)
             self.set_next_run('AutoCheckinBigGod', success=False, finish=True)
-            raise TaskEnd('AutoCheckinBigGod')
+            raise TaskEnd('AutoCheckinBigGod', success=False)
 
         # [4/5] 获取礼包列表
         logger.info('[4/5] 获取礼包列表...')

@@ -41,7 +41,7 @@ class ScriptTask(GameUi, GeneralBattle, HeroTestAssets, SwitchSoul):
             logger.error(f'HeroTest: invalid limit_count={self.limit_count} or limit_time={self.limit_time}, '
                          'task not executed')
             self.set_next_run(task="HeroTest", success=False)
-            raise TaskEnd
+            raise TaskEnd(success=False)
         self.check_and_switch_soul()
         self.open_exp_buff()
         self.switch_hero(self.conf.herotest.layer)
@@ -65,7 +65,7 @@ class ScriptTask(GameUi, GeneralBattle, HeroTestAssets, SwitchSoul):
                 logger.info("General battle success")
         self.close_exp_buff()
         self.set_next_run(task="HeroTest", success=self.success)
-        raise TaskEnd
+        raise TaskEnd(success=self.success)
 
     def enter_battle(self) -> bool:
         """进入战斗

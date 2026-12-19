@@ -73,7 +73,7 @@ class ScriptTask(GameUi, QuizAssets, ActivityShikigamiAssets, Debugger):
             if enter_timer.reached():
                 logger.error('Quiz enter timeout')
                 self.set_next_run(task='Quiz', success=False, finish=True)
-                raise TaskEnd('Quiz')
+                raise TaskEnd('Quiz', success=False)
             if self.appear_then_click(self.I_SHI, interval=1):
                 continue
             if self.appear_then_click(self.I_ENTRY, interval=1):

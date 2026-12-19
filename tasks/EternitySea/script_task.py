@@ -57,7 +57,7 @@ class ScriptTask(
         else:
             self.set_next_run(self.task_name, finish=False, success=False)
 
-        raise TaskEnd(self.task_name)
+        raise TaskEnd(self.task_name, success=success)
 
 
     def run_leader(self):

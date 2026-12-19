@@ -55,7 +55,7 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
         else:
             self.set_next_run('FallenSun', finish=False, success=False)
 
-        raise TaskEnd
+        raise TaskEnd(success=success)
 
     def fallen_sun_enter(self) -> bool:
         logger.info('Enter fallen_sun')

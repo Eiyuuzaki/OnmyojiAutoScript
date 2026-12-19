@@ -125,7 +125,7 @@ class ScriptTask(GameUi, GuildActivityMonitorAssets):
         self.set_next_run(task=task_name, success=False, finish=False, server=False, target=datetime.now())
         self.set_next_run(task='GuildActivityMonitor', success=False, finish=False, server=False,
                           target=datetime.now() + timedelta(minutes=max(1, int(monitor_config.recheck_interval))))
-        raise TaskEnd('GuildActivityMonitor')
+        raise TaskEnd('GuildActivityMonitor', success=False)
 
     def get_notification_info(self, keywords: list) -> tuple:
         """通过adb读取系统通知，返回最新活动通知的时间戳和关键字"""

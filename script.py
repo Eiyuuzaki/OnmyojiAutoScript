@@ -379,16 +379,17 @@ class Script:
                 self.state_queue.put({"schedule": self.config.get_schedule_data()})
             now = datetime.now()
             antiban_wake = self.anti_ban_guard.wake_time(now, self.config.script.anti_ban)
+            effective_next_run = task.next_run
             if antiban_wake is not None:
-                task.next_run = max(task.next_run, antiban_wake)
+                effective_next_run = max(effective_next_run, antiban_wake)
             if not self._try_acquire_queue_token():
                 self._reload_config()
                 continue
             # 任务时间到了返回任务名称
-            if task.next_run <= now:
+            if effective_next_run <= now:
                 return task.command
             # 根据策略执行等待逻辑
-            if not self._handle_wait_during_idle(task.next_run):
+            if not self._handle_wait_during_idle(effective_next_run):
                 # 若等待被打断, 则刷新配置
                 self._reload_config()
 
@@ -677,8 +678,8 @@ class Script:
             task_module = load_module(module_name, module_path)
             task_module.ScriptTask(config=self.config, device=self.device).run()
             return True
-        except TaskEnd:
-            return True
+        except TaskEnd as e:
+            return getattr(e, 'success', True)
         except GameNotRunningError as e:
             logger.warning(e)
             self.exception_handler(e=e, command=command)

@@ -92,10 +92,14 @@ class ScriptTask(RightActivity, FrogBossAssets, GeneralBattleAssets):
         self.enter_frog_boss()
         history_checked = False
         idle_timer = Timer(5).start()
+        progress_timer = Timer(600).start()
         # 进入主界面
         while 1:
             self.screenshot()
+            if progress_timer.reached():
+                raise GameStuckError('FrogBoss no progress for 600 seconds')
             if self._try_next_competition_fallback(idle_timer):
+                progress_timer.reset()
                 continue
 
             if not history_checked and self.config.model.frog_boss.frog_boss_config.strategy_frog == Strategy.Oas:
@@ -105,48 +109,63 @@ class ScriptTask(RightActivity, FrogBossAssets, GeneralBattleAssets):
                     self.record_oas_history_page()
                     history_checked = True
                     idle_timer.reset()
+                    progress_timer.reset()
                     continue
 
             # 已经下注
             if self.appear(self.I_BETTED):
+                progress_timer.reset()
                 logger.info('You have betted')
                 break
             # 休息中
             if self.appear(self.I_FROG_BOSS_REST):
+                progress_timer.reset()
                 logger.info('Frog Boss Rest')
                 break
             # 竞猜成功
             if self.appear(self.I_BET_SUCCESS):
+                progress_timer.reset()
                 logger.info('You bet win')
                 self.detect()
                 while 1:
                     self.screenshot()
+                    if progress_timer.reached():
+                        raise GameStuckError('FrogBoss no progress for 600 seconds')
                     if self._try_next_competition_fallback(idle_timer):
+                        progress_timer.reset()
                         continue
                     # 下一局可能直接进入休息中，而不再显示左右投注入口。
                     if self.appear(self.I_FROG_BOSS_REST):
+                        progress_timer.reset()
                         break
                     if self.appear(self.I_BET_LEFT) and self.appear(self.I_BET_RIGHT):
+                        progress_timer.reset()
                         break
                     if self.appear_then_click(self.I_BET_SUCCESS_BOX, interval=1):
                         idle_timer.reset()
+                        progress_timer.reset()
                         continue
                     if self.appear_then_click(self.I_REWARD, interval=2):
                         idle_timer.reset()
+                        progress_timer.reset()
                         continue
                     if self.appear_then_click(self.I_NEXT_COMPETITION, interval=4):
                         idle_timer.reset()
+                        progress_timer.reset()
                         continue
                 continue
             # 竞猜失败
             if self.appear(self.I_BET_FAILURE):
+                progress_timer.reset()
                 logger.info('You bet lose')
                 if self.ui_click_until_disappear(self.I_NEXT_COMPETITION):
                     idle_timer.reset()
+                    progress_timer.reset()
                 self.detect()
                 continue
             # 正式竞猜
             if self.appear(self.I_BET_LEFT) and self.appear(self.I_BET_RIGHT):
+                progress_timer.reset()
                 self.do_bet()
                 idle_timer.reset()
                 continue

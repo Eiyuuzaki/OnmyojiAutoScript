@@ -79,7 +79,7 @@ class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
         self.set_next_run(task='AreaBoss', success=boss_fought == dynamic_count, finish=False)
 
         # 以抛出异常的形式结束
-        raise TaskEnd
+        raise TaskEnd(success=boss_fought == dynamic_count)
 
     def go_back(self) -> None:
         """

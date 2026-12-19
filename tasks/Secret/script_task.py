@@ -145,7 +145,7 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, SecretAssets):
                 self.gold_100(False)
             self.close_buff()
         self.set_next_run(task='Secret', success=success, finish=True)
-        raise TaskEnd('Secret')
+        raise TaskEnd('Secret', success=success)
 
     def find_battle(self, screenshot: bool = False) -> int or None:
         """

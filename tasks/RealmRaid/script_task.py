@@ -255,7 +255,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RealmRaidAssets):
         self.ui_click(self.I_BACK_RED, self.I_CHECK_EXPLORATION)
         self.goto_page(page_main)
         self.set_next_run(task='RealmRaid', success=success, finish=True)
-        raise TaskEnd
+        raise TaskEnd(success=success)
 
 
 

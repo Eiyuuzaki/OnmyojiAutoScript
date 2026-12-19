@@ -60,7 +60,7 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, DemonRetreatAssets, AbyssSha
                 pass
             self.goto_main()
             self.set_next_run(task='DemonRetreat', finish=False, server=True, success=False)
-            raise TaskEnd
+            raise TaskEnd(success=False)
 
         # 首领退治战斗
         success = self.demon_retreat()
@@ -92,7 +92,7 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, DemonRetreatAssets, AbyssSha
         else:
             self.set_next_run(task="DemonRetreat", finish=True, server=True, success=False)
 
-        raise TaskEnd
+        raise TaskEnd(success=success)
 
 
 

@@ -114,7 +114,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
             logger.warning("Failed to enter abyss shadows")
             self.goto_main()
             self.set_next_run(task='AbyssShadows', finish=False, server=True, success=False)
-            raise TaskEnd
+            raise TaskEnd(success=False)
         
         # 等待可进攻时间  
         self.device.stuck_record_add('BATTLE_STATUS_S')
@@ -212,7 +212,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                 self.custom_next_run(task='AbyssShadows', custom_time=cfg.abyss_shadows_time.custom_run_time_friday, time_delta=5)
         else:
             self.set_next_run(task='AbyssShadows', finish=True, server=True, success=False)
-        raise TaskEnd
+        raise TaskEnd(success=success)
 
 
 

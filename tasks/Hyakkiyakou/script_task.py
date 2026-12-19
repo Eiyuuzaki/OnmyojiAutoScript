@@ -132,7 +132,7 @@ class ScriptTask(GameUi, HyaSlave, SwitchOnmyoji):
             logger.error(f'Hyakkiyakou: invalid limit_count={self.limit_count} or limit_time={self.limit_time}, '
                          'task not executed')
             self.set_next_run(task='Hyakkiyakou', success=False)
-            raise TaskEnd
+            raise TaskEnd(success=False)
         self.goto_page(page_onmyodo)
         self.switch_onmyoji(self._config.hyakkiyakou_config.hya_onmyoji)
         self.goto_page(page_hyakkiyakou)

@@ -49,7 +49,7 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralRoom, GameUi, SwitchSoul, 
             self.set_next_run('OtherWorldTwilight', finish=True, success=True)
         else:
             self.set_next_run('OtherWorldTwilight', finish=True, success=False)
-        raise TaskEnd('OtherWorldTwilight')
+        raise TaskEnd('OtherWorldTwilight', success=success)
 
     def run_leader(self):
         logger.info('Start run leader')

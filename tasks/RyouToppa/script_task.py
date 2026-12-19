@@ -140,7 +140,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RyouToppaAssets):
             else:
                 logger.info("The ryou toppa is not open and you are a ryou member.")
                 self.set_next_run(task='RyouToppa', finish=True, server=True, success=False)
-                raise TaskEnd
+                raise TaskEnd(success=False)
 
         # 100% 攻破, 第二天再执行
         if ryou_toppa_success_penetration:
@@ -207,7 +207,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RyouToppaAssets):
             self.set_next_run(task='RyouToppa', finish=True, server=True, success=True)
         else:
             self.set_next_run(task='RyouToppa', finish=True, server=True, success=False)
-        raise TaskEnd
+        raise TaskEnd(success=success)
 
     def plan_tomorrow_ryoutoppa(self):
         # 安排下次寮突破，便于复用

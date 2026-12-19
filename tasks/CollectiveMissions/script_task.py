@@ -58,7 +58,7 @@ class ScriptTask(GameUi, CollectiveMissionsAssets):
         if current == total == 30:
             logger.warning('Today\'s missions have been completed')
             self.set_next_run(task='CollectiveMissions', success=False, finish=True)
-            raise TaskEnd('CollectiveMissions')
+            raise TaskEnd('CollectiveMissions', success=False)
         #切换为目标任务
         mission_name = self.config.collective_missions.missions_config.missions_select
         self.select_mission(mission_name)

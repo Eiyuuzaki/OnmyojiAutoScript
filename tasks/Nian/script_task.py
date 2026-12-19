@@ -26,10 +26,10 @@ class ScriptTask(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, NianAssets):
             logger.warning(f'Nian in CD {cd}')
             if cd is None:
                 self.set_next_run(task='Nian', success=False, finish=True)
-                raise TaskEnd('Nian')
+                raise TaskEnd('Nian', success=False)
             next_run = datetime.now() + cd
             self.set_next_run(task='Nian', success=False, finish=False, target=next_run)
-            raise TaskEnd('Nian')
+            raise TaskEnd('Nian', success=False)
 
         con = self.config.nian.nian_config
 

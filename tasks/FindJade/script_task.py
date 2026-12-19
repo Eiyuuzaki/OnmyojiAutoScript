@@ -38,6 +38,8 @@ class ScriptTask(GameUi, FindJadeAssets):
                 self.save_config()
             except TaskEnd as e:
                 logger.warning("%s-%s TaskEnd", accountInfo.character, accountInfo.svr)
+                if not getattr(e, 'success', True):
+                    any_failure = True
                 # 更新配置文件中的时间
                 self.fade_conf.update_account_login_history(accountInfo)
                 self.save_config()
@@ -49,7 +51,7 @@ class ScriptTask(GameUi, FindJadeAssets):
                 any_failure = True
         # 任一账号失败都按失败排程（10 分钟后重试），不能被末尾的成功排程覆盖
         self.next_run("FindJade", success=not any_failure)
-        raise TaskEnd("FindJade")
+        raise TaskEnd("FindJade", success=not any_failure)
 
 
     def is_need_login(self, item: AccountInfo):

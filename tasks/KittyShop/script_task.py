@@ -48,7 +48,7 @@ class ScriptTask(GameUi, ActivityShikigamiAssets, KittyShopAssets):
         if attempts < 0:
             logger.error(f'KittyShop: invalid kitty_attempts {attempts}, task not executed')
             self.set_next_run(task="KittyShop", success=False)
-            raise TaskEnd
+            raise TaskEnd(success=False)
         for _ in range(attempts):
             self._run()
 
@@ -70,7 +70,7 @@ class ScriptTask(GameUi, ActivityShikigamiAssets, KittyShopAssets):
         if not selected:
             logger.error('Select kitty failed 3 times, abort this run')
             self.set_next_run(task="KittyShop", success=False)
-            raise TaskEnd
+            raise TaskEnd(success=False)
 
         self.ui_click(self.I_START_ENSURE, stop=self.I_MAIN_FLAG)
         logger.info('Start farming')
