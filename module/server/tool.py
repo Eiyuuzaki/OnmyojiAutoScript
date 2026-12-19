@@ -88,6 +88,8 @@ class EmulatorCaptureSession:
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._frame_lock = threading.Lock()
+        # 启停串行化：stop→is_alive 检查→建线程非原子，无锁会泄漏旧采集线程
+        self._lifecycle_lock = threading.Lock()
         self._latest_frame = None
         self._latest_jpeg: bytes | None = None
         self._updated_at = 0.0
@@ -110,8 +112,12 @@ class EmulatorCaptureSession:
             }
 
     def start(self, config_name: str, frame_rate: int) -> int:
+        with self._lifecycle_lock:
+            return self._start_locked(config_name, frame_rate)
+
+    def _start_locked(self, config_name: str, frame_rate: int) -> int:
         # 旧线程未退出时不允许启动下一代，避免双线程共同读写状态
-        self.stop(clear_error=True)
+        self._stop_locked(clear_error=True)
         if self._thread is not None and self._thread.is_alive():
             raise AnnotatorError("emulator_stop_timeout", "采集线程尚未退出，请稍后重试", 409)
         stop_event = threading.Event()
@@ -146,6 +152,10 @@ class EmulatorCaptureSession:
         return self.frame_rate
 
     def stop(self, clear_error: bool = False) -> None:
+        with self._lifecycle_lock:
+            self._stop_locked(clear_error)
+
+    def _stop_locked(self, clear_error: bool = False) -> None:
         self._stop_event.set()
         thread = self._thread
         if thread and thread.is_alive():
@@ -607,6 +617,22 @@ class AnnotatorManager:
             raise AnnotatorError("too_many_images", "单次最多上传 20 张图片", 413)
         session = self._get_session(session_id)
         results: list[dict[str, Any]] = []
+        added_image_ids: list[str] = []
+        try:
+            results = self._save_uploaded_images_base64(session, session_id, images_payload, added_image_ids)
+        except Exception as e:
+            # 批量部分成功回滚：已入会话的图片与文件一并撤销，不留半截状态
+            removed = session.remove_images(added_image_ids) if added_image_ids else 0
+            if isinstance(e, AnnotatorError):
+                raise AnnotatorError(e.code, f"{e.message}；已回滚会话图片 {removed} 张", e.status_code) from e
+            raise AnnotatorError("upload_failed", f"图片上传失败；已回滚会话图片 {removed} 张", 400) from e
+        if not results:
+            raise AnnotatorError("empty_upload", "未上传有效图片", 400)
+        logger.info(f"[annotator] upload images, session={session_id}, count={len(results)}")
+        return results
+
+    def _save_uploaded_images_base64(self, session, session_id: str, images_payload: list[dict[str, Any]], added_image_ids: list[str]) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
         for payload in images_payload:
             filename = str(payload.get("name", "")).strip()
             content_base64 = str(payload.get("content_base64", "")).strip()
@@ -639,6 +665,9 @@ class AnnotatorManager:
                 decoded = cv2.imdecode(np.frombuffer(content, dtype=np.uint8), cv2.IMREAD_COLOR)
                 if decoded is None or decoded.size == 0:
                     raise AnnotatorError("invalid_image_data", f"图片内容无效: {filename}", 400)
+                # 20MB 压缩图可解出数亿像素：落盘前按总像素封顶，防内存放大
+                if decoded.shape[0] * decoded.shape[1] > 40_000_000:
+                    raise AnnotatorError("image_too_large", f"图片像素不能超过 4000 万: {filename}", 413)
                 target.write_bytes(content)
             except Exception as e:
                 try:
@@ -649,10 +678,8 @@ class AnnotatorManager:
                     raise
                 raise AnnotatorError("invalid_image_data", f"图片校验或保存失败: {filename}", 400) from e
             image = session.add_image(target, "upload", filename)
+            added_image_ids.append(image.image_id)
             results.append(image.to_dict(session_id))
-        if not results:
-            raise AnnotatorError("empty_upload", "未上传有效图片", 400)
-        logger.info(f"[annotator] upload images, session={session_id}, count={len(results)}")
         return results
 
     def list_images(self, session_id: str) -> list[dict[str, Any]]:
