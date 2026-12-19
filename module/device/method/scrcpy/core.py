@@ -245,7 +245,10 @@ class ScrcpyCore(Connection):
         try:
             self._scrcpy_stream_loop_impl()
         finally:
-            self._scrcpy_alive = False
+            # 仅当退出线程仍是登记线程时才清标志：stop() join 超时后旧线程
+            # 延迟退出时，登记已被置 None 或换成新线程，避免覆盖新一轮 True
+            if self._scrcpy_stream_loop_thread is threading.current_thread():
+                self._scrcpy_alive = False
 
     def _scrcpy_stream_loop_impl(self) -> None:
         try:
