@@ -17,15 +17,28 @@ from module.logger import logger
 def on_message(client, userdata, msg):
     try:
         data = json.loads(msg.payload)
-    except json.JSONDecodeError:
-        logger.error(f'Get [{msg.topic}]: {msg.payload}')
+    except (ValueError, TypeError):
+        logger.warning(f'Invalid JSON from topic {msg.topic}')
         return
+    if not isinstance(data, dict):
+        logger.warning(f'Invalid message structure from topic {msg.topic}')
+        return
+    if msg.topic not in userdata.match_topic:
+        logger.warning(f'Unknown topic: {msg.topic}')
+        return
+    handler = userdata.match_topic[msg.topic]
     logger.info(f'Get {msg.topic}: {data}')
-    for username, data in data.items():
+    for username, player_data in data.items():
         # 反正只有一项
         if username == userdata.username:
             continue
-        userdata.match_topic[msg.topic](username, data)
+        # LastWill 的载荷为空字符串，统一归一化为 dict 再交给处理器
+        if not isinstance(player_data, dict):
+            player_data = {}
+        try:
+            handler(username, player_data)
+        except Exception:
+            logger.exception(f'Handle message from topic {msg.topic} error')
 
 class Host(Mqtt, Player):
 
@@ -55,10 +68,14 @@ class Host(Mqtt, Player):
             pass
 
     def on_last_will(self, player: str, data: dict):
-        if player not in self.players:
+        # players 存的是 Player 对象，按 username 查找匹配项
+        matched_player = next(
+            (item for item in self.players if item.username == player), None
+        )
+        if matched_player is None:
             logger.warning(f'Player {player} is not in players')
             return
-        self.players.remove(player)
+        self.players.remove(matched_player)
         logger.info(f'Player {player} is offline')
         self._config_to_player()
         self._update_strategy()

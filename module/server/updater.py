@@ -1,16 +1,13 @@
 import datetime
 import subprocess
-import threading
 import time
-import requests
-from typing import Generator, List, Tuple
+from typing import Tuple
 
 from deploy.config import ExecutionError
 from deploy.git import GitManager
 from deploy.pip import PipManager
 from deploy.utils import DEPLOY_CONFIG
 from module.logger import logger
-from module.base.retry import retry
 from module.server.config import DeployConfig
 
 
@@ -18,11 +15,12 @@ class Updater(DeployConfig, GitManager, PipManager):
     def __init__(self, file=DEPLOY_CONFIG):
         super().__init__(file=file)
         self.state = 0
+        self._last_output_failed = False
 
     @property
     def delay(self):
         self.read()
-        return int(self.CheckUpdateInterval) * 60
+        return max(60, int(self.CheckUpdateInterval) * 60)
 
     @property
     def schedule_time(self):
@@ -35,10 +33,16 @@ class Updater(DeployConfig, GitManager, PipManager):
 
     def execute_output(self, command) -> str:
         command = command.replace(r"\\", "/").replace("\\", "/").replace('"', '"')
-        log = subprocess.run(
+        result = subprocess.run(
             command, capture_output=True, text=True, encoding="utf8", shell=True
-        ).stdout
-        return log
+        )
+        self._last_output_failed = result.returncode != 0
+        if self._last_output_failed:
+            logger.error(
+                f'Git command failed ({result.returncode}): {command}\n{result.stderr}'
+            )
+            return ""
+        return result.stdout
 
     def get_commit(self, revision="", n=1, short_sha1=False) -> Tuple:
         """
@@ -51,11 +55,15 @@ class Updater(DeployConfig, GitManager, PipManager):
             f'"{self.git}" log {revision} --pretty=format:"%{ph}---%an---%ad---%s" --date=iso -{n}'
         )
 
+        # 命令失败不能当作没有提交
+        if self._last_output_failed:
+            raise ExecutionError("Git log failed")
         if not log:
             return None, None, None, None
 
         logs = log.split("\n")
-        logs = list(map(lambda log: tuple(log.split("---")), logs))
+        # 只切前三处分隔符，提交信息中的 --- 留在 message 字段内
+        logs = [tuple((log.split("---", 3) + [None] * 4)[:4]) for log in logs]
 
         if n == 1:
             return logs[0]
@@ -65,12 +73,22 @@ class Updater(DeployConfig, GitManager, PipManager):
     def current_branch(self) -> str:
         return self.Branch
 
-    def current_commit(self) -> str:
+    def current_commit(self) -> Tuple:
         return self.get_commit()
 
-    def latest_commit(self) -> str:
+    def latest_commit(self) -> Tuple:
         source = "origin"
         return self.get_commit(f"{source}/{self.Branch}")
+
+    def _execute_with_retry(self, command, attempts=3) -> bool:
+        for attempt in range(attempts):
+            if self.execute(command, allow_failure=True):
+                return True
+            logger.warning(f'Git command failed (attempt {attempt + 1}/{attempts}): {command}')
+            if attempt < attempts - 1:
+                # 重试前退避，最后一次失败后不再等待
+                time.sleep(2 ** attempt)
+        return False
 
     def check_update(self) -> bool:
         self.state = "checking"
@@ -88,18 +106,17 @@ class Updater(DeployConfig, GitManager, PipManager):
         #         pass
 
         source = "origin"
-        for _ in range(3):
-            if self.execute(
-                    f'"{self.git}" fetch {source} {self.Branch}', allow_failure=True
-            ):
-                break
-        else:
+        if not self._execute_with_retry(
+                f'"{self.git}" fetch {source} {self.Branch}'
+        ):
             logger.warning("Git fetch failed")
             return False
 
         log = self.execute_output(
             f'"{self.git}" log --not --remotes={source}/* -1 --oneline'
         )
+        if self._last_output_failed:
+            raise ExecutionError("Git log failed")
         if log:
             logger.info(
                 f"Cannot find local commit {log.split()[0]} in upstream, skip update"
@@ -118,14 +135,12 @@ class Updater(DeployConfig, GitManager, PipManager):
 
     def execute_pull(self) -> bool:
         source = "origin"
-        for _ in range(3):
-            if self.execute(
-                    f'"{self.git}" pull {source} {self.Branch} --no-rebase', allow_failure=True
-            ):
-                break
-        else:
-            logger.warning("Git fetch failed")
+        if not self._execute_with_retry(
+                f'"{self.git}" pull {source} {self.Branch} --no-rebase'
+        ):
+            logger.warning("Git pull failed")
             return False
+        return True
 
 
 

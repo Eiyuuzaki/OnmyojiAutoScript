@@ -81,6 +81,15 @@ class MainManager(ConfigManager):
                     await script_p.stop()
                 logger.info('Kill push data thread')
                 sys.exit(0)
+            # 清理已结束任务，使仍处于活动状态的实例能够重建广播任务
+            for task_name, task in list(tasks.items()):
+                if not task.done():
+                    continue
+                if not task.cancelled():
+                    error = task.exception()
+                    if error is not None:
+                        logger.debug(f'Broadcast task {task_name} failed: {error!r}')
+                del tasks[task_name]
             # logger.info(asyncio.all_tasks())
             for name, script_p in self.script_process.items():
                 # 遍历所有的

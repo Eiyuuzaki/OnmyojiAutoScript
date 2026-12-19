@@ -47,6 +47,25 @@ class ConfigManager:
         return result
 
     @staticmethod
+    def _config_file_path(name: str) -> Path:
+        # 配置名只能是单个文件名，同时拒绝跨平台路径分隔符和盘符
+        if (
+            not isinstance(name, str)
+            or not name
+            or name in {'.', '..'}
+            or any(char in name for char in ('/', '\\', ':', '\x00'))
+            or Path(name).name != name
+        ):
+            raise ValueError('配置名必须为不带路径的文件名')
+
+        config_path = (Path.cwd() / 'config').resolve()
+        file_path = (config_path / f'{name}.json').resolve()
+        # resolve 同时防止现有符号链接指向配置目录外
+        if file_path.parent != config_path:
+            raise ValueError('配置文件必须位于 config 目录内')
+        return file_path
+
+    @staticmethod
     def copy(file: str, template: str = 'template') -> None:
         """
         复制一个配置文件
@@ -54,9 +73,8 @@ class ConfigManager:
         :param template:
         :return:
         """
-        config_path = Path.cwd() / 'config'
-        template_path = config_path / f'{template}.json'
-        file_path = config_path / f'{file}.json'
+        template_path = ConfigManager._config_file_path(template)
+        file_path = ConfigManager._config_file_path(file)
         if file_path.exists():
             logger.error(f'{file_path} is exists')
             return
@@ -99,9 +117,8 @@ class ConfigManager:
         :param new_name: 新的配置文件名称
         :return: True or False
         """
-        config_path = Path.cwd() / 'config'
-        old_path = config_path / f'{old_name}.json'
-        new_path = config_path / f'{new_name}.json'
+        old_path = ConfigManager._config_file_path(old_name)
+        new_path = ConfigManager._config_file_path(new_name)
         if not old_path.exists():
             logger.error(f'{old_path} is not exists')
             return False
@@ -123,8 +140,7 @@ class ConfigManager:
         :param file:  不带json后缀
         :return: True or False
         """
-        config_path = Path.cwd() / 'config'
-        file_path = config_path / f'{file}.json'
+        file_path = ConfigManager._config_file_path(file)
         if not file_path.exists():
             logger.error(f'{file_path} is not exists')
             return False

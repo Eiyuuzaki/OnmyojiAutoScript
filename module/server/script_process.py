@@ -33,13 +33,11 @@ class ScriptProcess(ScriptWSManager):
         self._process = None
 
     async def start(self):
+        if self._process is not None:
+            logger.warning(f'Script {self.config_name} is initialized, first stop it')
+            await self.stop()
         self.state = ScriptState.RUNNING
         await self.broadcast_state({"state": self.state})
-        if self._process:
-            logger.warning(f'Script {self.config_name} is initialized')
-        if self._process and self._process.is_alive():
-            logger.warning(f'Script {self.config_name} is already running and first stop it')
-            self.stop()
         self._process = multiprocessing.Process(target=func,
                                                 args=(self.config_name, self.state_queue, self.log_pipe_in,),
                                                 name=self.config_name,
@@ -53,14 +51,18 @@ class ScriptProcess(ScriptWSManager):
         if self._process is None:
             logger.warning(f'Script {self.config_name} process is removed')
             return
-        if not self._process.is_alive():
+        if self._process.is_alive():
+            self._process.terminate()
+        else:
             logger.warning(f'Script {self.config_name} is not running')
-            return
-        self._process.terminate()
         self._process.join(timeout=0.7)
         if self._process.is_alive():
             logger.error(f'Script {self.config_name} subprocess terminate failed')
             self._process.kill()
+        # 确认旧进程退出并回收后，才允许启动新进程
+        self._process.join(timeout=5)
+        if self._process.is_alive():
+            logger.error(f'Script {self.config_name} subprocess still alive after kill')
         self._process = None
 
     async def coroutine_broadcast_state(self):
@@ -87,6 +89,7 @@ class ScriptProcess(ScriptWSManager):
                     continue
                 except Exception as e:
                     logger.error(f'Error: {e}')
+                    await sleep(1)
                     continue
         except CancelledError as e:
             logger.warning(f'{self.config_name} state coroutine is cancelled')
@@ -114,6 +117,7 @@ class ScriptProcess(ScriptWSManager):
                     continue
                 except Exception as e:
                     logger.error(f'Log Error: {e}')
+                    await sleep(1)
                     continue
         except CancelledError as e:
             logger.warning(f'{self.config_name} log coroutine is cancelled')
@@ -163,10 +167,17 @@ def func(config: str, state_queue: multiprocessing.Queue, log_pipe_in) -> None:
 
 
 if __name__ == '__main__':
-    p = ScriptProcess('oas1')
-    p.start()
-    from time import sleep
-    sleep(10)
-    logger.info(p._process.exitcode)
+    import asyncio
+
+    async def main():
+        p = ScriptProcess('oas1')
+        await p.start()
+        try:
+            await sleep(10)
+            logger.info(p._process.exitcode)
+        finally:
+            await p.stop()
+
+    asyncio.run(main())
 
 

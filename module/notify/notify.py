@@ -50,35 +50,38 @@ class Notifier:
     def push(self, **kwargs) -> bool:
         if not self.enable:
             return False
-        # 更新配置
-        kwargs["title"] = f"{self.config_name} {kwargs['title']}"
-        self.config.update(kwargs)
+        from copy import deepcopy
+
+        # 每条消息使用独立配置副本，嵌套 data 也不能污染实例或调用方
+        kwargs["title"] = f"{self.config_name} {kwargs.get('title', '')}"
+        config = deepcopy(self.config)
+        config.update(deepcopy(kwargs))
         # pre check
         for key in self.required:
-            if key not in self.config:
+            if key not in config:
                 logger.warning(
                     f"Notifier {self.notifier} require param '{key}' but not provided"
                 )
 
 
         if isinstance(self.notifier, Custom):
-            if "method" not in self.config or self.config["method"] == "post":
-                self.config["datatype"] = "json"
-            if not ("data" in self.config or isinstance(self.config["data"], dict)):
-                self.config["data"] = {}
+            if "method" not in config or config["method"] == "post":
+                config["datatype"] = "json"
+            if not isinstance(config.get("data"), dict):
+                config["data"] = {}
             if "title" in kwargs:
-                self.config["data"]["title"] = kwargs["title"]
+                config["data"]["title"] = kwargs["title"]
             if "content" in kwargs:
-                self.config["data"]["content"] = kwargs["content"]
+                config["data"]["content"] = kwargs["content"]
 
         if self.provider_name.lower() == "gocqhttp":
-            access_token = self.config.get("access_token")
+            access_token = config.get("access_token")
             if access_token:
-                self.config["token"] = access_token
+                config["token"] = access_token
 
 
         try:
-            resp = self.notifier.notify(**self.config)
+            resp = self.notifier.notify(**config)
             if isinstance(resp, Response):
                 if resp.status_code != 200:
                     logger.warning("Push notify failed!")

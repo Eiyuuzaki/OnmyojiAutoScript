@@ -6,6 +6,8 @@ from typing import Iterable
 from fastapi import WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 
+from module.logger import logger
+
 
 class ScriptWSManager:
 
@@ -30,6 +32,7 @@ class ScriptWSManager:
         except (RuntimeError, WebSocketDisconnect):
             return
         except Exception:
+            logger.debug('关闭 WebSocket 时发生异常', exc_info=True)
             return
 
     async def send_text(self, ws: WebSocket, message: str) -> bool:
@@ -61,6 +64,7 @@ class ScriptWSManager:
             await self.disconnect(ws)
             return False
         except Exception:
+            logger.debug('发送 WebSocket 消息时发生异常', exc_info=True)
             await self.disconnect(ws)
             return False
 
@@ -75,6 +79,7 @@ class ScriptWSManager:
             except (RuntimeError, WebSocketDisconnect):
                 dead_connections.append(connection)
             except Exception:
+                logger.debug('广播 WebSocket 消息时发生异常', exc_info=True)
                 dead_connections.append(connection)
         for connection in dead_connections:
             await self.disconnect(connection)

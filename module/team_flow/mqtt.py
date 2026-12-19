@@ -6,8 +6,8 @@ from time import sleep
 import json
 from random import randint
 from paho.mqtt import client as mqtt_client
-from threading import Thread
-from queue import Queue
+from threading import Event, Thread, current_thread
+from queue import Empty, Queue
 
 from tasks.GlobalGame.config import TeamFlow, Transport
 
@@ -77,6 +77,7 @@ class Mqtt:
         # 开启一个线程来处理消息
         self.mqtt_timer = Timer(30)
         self.mqtt_timer.start()
+        self._mqtt_stop_event = Event()
         self.mqtt_thread = Thread(target=self.mqtt_loop, name='mqtt_loop', daemon=True)
         self.mqtt_thread.start()
 
@@ -97,8 +98,13 @@ class Mqtt:
             return False
         msg = {self.username: msg}
         result = self.client.publish(topic, json.dumps(msg))
-        # result: [0, 1]
-        status = result[0]
+        # 兼容 paho 不同版本：优先 .rc 属性，其次下标访问
+        status = getattr(result, 'rc', None)
+        if status is None:
+            try:
+                status = result[0]
+            except Exception:
+                status = None
         if status == 0:
             logger.info(f"Send `msg` to topic `{topic}`")
             return True
@@ -112,44 +118,68 @@ class Mqtt:
     def Strategy(self, msg):
         self.publish('Strategy', msg)
 
-    def mqtt_loop(self):
-        while True:
-            # sleep(5)
-            # 官方超级不推荐这种方式来处理消息。 但是不打算开一个线程来处理这个mqtt_timer
-            try:
-                self.client.loop(timeout=5)
-            except Exception as e:
-                logger.error(e)
+    def stop(self):
+        # 置停止信号并等待循环线程退出（循环退出时断开连接）
+        self._mqtt_stop_event.set()
+        thread = getattr(self, 'mqtt_thread', None)
+        if thread is not None and thread.is_alive() and thread is not current_thread():
+            thread.join(timeout=6)
+            if thread.is_alive():
+                logger.error('MQTT loop thread did not stop')
 
-            if not self.mqtt_timer.reached():
-                continue
-            self.mqtt_timer.reset()
-            publish_strategy_msg = None
-            while not self.q_publish.empty():
+    def mqtt_loop(self):
+        stop_event = self._mqtt_stop_event
+        try:
+            while not stop_event.is_set():
+                # loop 最多等待 5 秒，随后检查停止事件
                 try:
-                    topic, msg = self.q_publish.get(block=False)
+                    self.client.loop(timeout=5)
                 except Exception as e:
+                    logger.error(e)
+
+                if stop_event.is_set():
+                    break
+                if not self.mqtt_timer.reached():
                     continue
-                if topic == 'Strategy':
-                    publish_strategy_msg = msg
-                    continue
-                self.publish(topic, msg)
-            if publish_strategy_msg:
-                # 先进先出 保证只发送一次最新的
-                self.publish('Strategy', publish_strategy_msg)
+                self.mqtt_timer.reset()
+                publish_strategy_msg = None
+                while not stop_event.is_set():
+                    try:
+                        topic, msg = self.q_publish.get(block=False)
+                    except Empty:
+                        break
+                    if topic == 'Strategy':
+                        publish_strategy_msg = msg
+                        continue
+                    self.publish(topic, msg)
+                if publish_strategy_msg and not stop_event.is_set():
+                    # 先进先出，保证只发送一次最新的
+                    self.publish('Strategy', publish_strategy_msg)
+        finally:
+            try:
+                self.client.disconnect()
+            except Exception:
+                logger.exception('MQTT disconnect failed')
 
 
 
 
 
 if __name__ == '__main__':
+    import os
+
+    username = os.environ.get('MQTT_USERNAME')
+    password = os.environ.get('MQTT_PASSWORD')
+    if not username or not password:
+        raise SystemExit('请设置 MQTT_USERNAME 和 MQTT_PASSWORD 后运行示例')
+
     team_flow = TeamFlow()
     team_flow.broker = 'v96bb091.ala.cn-hangzhou.emqxsl.cn'
     team_flow.port = 8883
     team_flow.transport = Transport.SSL_TLS
     team_flow.ca = './config/emqxsl-ca.crt'
-    team_flow.username = 'test-publish'
-    team_flow.password = '12345678'
+    team_flow.username = username
+    team_flow.password = password
     mqtt = Mqtt(team_flow)
     sleep(20)
 
