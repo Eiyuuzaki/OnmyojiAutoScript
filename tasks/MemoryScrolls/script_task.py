@@ -27,11 +27,16 @@ class ScriptTask(GameUi, MemoryScrollsAssets):
     def goto_memoryscrolls_main(self, con):
         # 循环寻找&点击绘卷入口
         if self.wait_until_appear(self.I_MS_ENTER, wait_time=30):
+            enter_timer = Timer(120).start()
             while 1:
                 self.screenshot()
                 if self.appear(self.I_MS_FRAGMENT_S):
                     logger.info('Entered Memory Scrolls main page')
                     break
+                if enter_timer.reached():
+                    logger.error('Timeout entering Memory Scrolls main page')
+                    self.set_next_run(task='MemoryScrolls', success=False)
+                    raise TaskEnd
                 # 周年庆等时期会使用双绘卷
                 if self.appear(self.I_MS_DOUBLE_SCROLLS_ENTER):
                     logger.info('Using Double Memory Scrolls')
@@ -51,10 +56,15 @@ class ScriptTask(GameUi, MemoryScrollsAssets):
             raise TaskEnd
         # 如果每天只刷小绘卷50，则先检测小绘卷数量
         if self.config.memory_scrolls.memory_scrolls_finish.auto_finish_exploration:
+            verify_timer = Timer(120).start()
             while 1:
                 self.screenshot()
                 if self.appear(self.I_MS_FRAGMENT_S_VERIFICATION):
                     break
+                if verify_timer.reached():
+                    logger.error('Timeout waiting for Memory Scrolls verification page')
+                    self.set_next_run(task='MemoryScrolls', success=False)
+                    raise TaskEnd
                 if self.appear_then_click(self.I_MS_FRAGMENT_S, interval=1.5):
                     continue
             if self.appear(self.I_MS_FRAGMENT_S_50):
@@ -77,11 +87,16 @@ class ScriptTask(GameUi, MemoryScrollsAssets):
         进入指定分卷
         :param scroll_number: 分卷编号
         """
+        enter_timer = Timer(120).start()
         while 1:
             self.screenshot()
             if self.appear(GlobalGameAssets.I_UI_BACK_RED):
                 logger.info('Entered Memory Scrolls contribution page')
                 break
+            if enter_timer.reached():
+                logger.error('Timeout entering Memory Scrolls contribution page')
+                self.set_next_run(task='MemoryScrolls', success=False)
+                raise TaskEnd
             match con.scroll_number:
                 case ScrollNumber.ONE:
                     self.click(self.C_MS_SCROLL_1, interval=1)
@@ -100,8 +115,10 @@ class ScriptTask(GameUi, MemoryScrollsAssets):
                     self.set_next_run(task='MemoryScrolls', success=False)
                     raise TaskEnd
         
-        # 到达指定进度时进行通知提示
-        if con.notification_95 and not self.appear(self.I_MS_COMPLETE_95):
+        # 到达指定进度时进行通知提示（仅在 95% 标志出现且本次运行未通知过时发送）
+        if con.notification_95 and not getattr(self, '_notified_95', False) \
+                and self.appear(self.I_MS_COMPLETE_95):
+            self._notified_95 = True
             logger.info('Memory Scrolls progress reached 95%, sending notification')
             self.config.notifier.push(title='追忆绘卷进度95%', content='绘卷进度已达95%，请立即空降')
 

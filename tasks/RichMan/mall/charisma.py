@@ -1,20 +1,22 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-import time
-
 from module.logger import logger
+from module.atom.image import RuleImage
 
-from tasks.GameUi.page import page_main, page_guild
 from tasks.RichMan.mall.friendship_points import FriendshipPoints
 from tasks.RichMan.config import Charisma as CharismaConfig
 
 
 class Charisma(FriendshipPoints):
 
+    def _special_check_remain(self, target: RuleImage):
+        # buy_mall_more 对剩余数量直接做大小比较，不接受 None；OCR 失败时按 0 保守跳过
+        remain = super()._special_check_remain(target)
+        return 0 if remain is None else remain
+
     def execute_charisma(self, con: CharismaConfig = None):
         if not con:
-            logger.info('Charisma is not enable')
             con = self.config.rich_man.charisma
         if not con.enable:
             logger.info('Charisma is not enable')

@@ -7,7 +7,9 @@ import re
 from module.logger import logger
 from module.atom.image import RuleImage
 
-from tasks.GameUi.page import page_main, page_guild
+from module.base.timer import Timer
+
+from tasks.GameUi.page import page_guild
 from tasks.GameUi.game_ui import GameUi
 from tasks.Component.Buy.buy import Buy
 from tasks.RichMan.assets import RichManAssets
@@ -24,9 +26,23 @@ class Guild(Buy, GameUi, RichManAssets):
 
         if not con.enable:
             return
+        # 对应的图片, 对应的函数
+        # 这里的顺序就是，在游戏中出现的顺序
+        items = [
+            *([(self.I_GUILD_BLUE, self._guild_mystery_amulet)] if con.mystery_amulet else []),
+            *([(self.I_GUILD_SCRAP, self._guild_black_daruma_scrap)] if con.black_daruma_scrap else []),
+            *([(self.I_GUILD_SKIN, lambda: self._guild_skin_ticket(con.skin_ticket))] if con.skin_ticket > 0 else []),
+        ]
+        if not items:
+            logger.info('Guild store has no enabled items, skip')
+            return
         logger.hr('Start guild', 1)
         self.goto_page(page_guild)
+        enter_timeout = Timer(120).start()
         while 1:
+            if enter_timeout.reached():
+                logger.warning('Enter guild store timeout')
+                return
             self.screenshot()
             if self.appear(self.I_GUILD_CLOSE_RED):
                 break
@@ -36,35 +52,6 @@ class Guild(Buy, GameUi, RichManAssets):
                 continue
         logger.info('Enter guild store success')
         time.sleep(0.5)
-        # while 1:
-        #     self.screenshot()
-        #     # 功勋商店 购买皮肤券 现在问题是皮肤券作为下滑判断标志,下滑过程中roi_front[1]发生了变化,
-        #     # 导致后续识别本周剩余数量位置偏差,现在解决方案是创建一个相同属性的I_GUILD_SKIN_CHECK 来作为判断标志
-        #     if self.appear(self.I_GUILD_SKIN_CHECK):
-        #         break
-        #     if self.swipe(self.S_GUILD_STORE, interval=1.5):
-        #         time.sleep(2)
-        #         continue
-        # self.wait_until_stable(self.I_GUILD_SKIN_CHECK)
-        # 开始购买
-        # if con.mystery_amulet:
-        #     # 蓝票
-        #     self._guild_mystery_amulet()
-        # if con.black_daruma_scrap:
-        #     # 黑碎
-        #     self._guild_black_daruma_scrap()
-        # if con.skin_ticket:
-        #     # 皮肤券
-        #     self._guild_skin_ticket(con.skin_ticket)
-
-
-        # 对应的图片, 对应的函数
-        # 这里的顺序就是，在游戏中出现的顺序
-        items = [
-            *([(self.I_GUILD_BLUE, self._guild_mystery_amulet)] if con.mystery_amulet else []),
-            *([(self.I_GUILD_SCRAP, self._guild_black_daruma_scrap)] if con.black_daruma_scrap else []),
-            *([(self.I_GUILD_SKIN, self._guild_skin_ticket)] if con.skin_ticket else []),
-        ]
         items_all_done = False
         swipe_no_progress = 0
         while 1:
@@ -104,7 +91,11 @@ class Guild(Buy, GameUi, RichManAssets):
 
 
         # 回去
+        exit_timeout = Timer(120).start()
         while 1:
+            if exit_timeout.reached():
+                logger.warning('Exit guild store timeout')
+                break
             self.screenshot()
             if self.appear(self.I_GUILD_SHRINE):
                 break
@@ -144,7 +135,7 @@ class Guild(Buy, GameUi, RichManAssets):
     def _guild_skin_ticket(self, num: int = 0):
         # 皮肤券
         logger.hr('Guild skin ticket', 2)
-        if num == 0:
+        if num <= 0:
             logger.warning('No buy skin ticket')
             return False
         self.screenshot()
@@ -152,11 +143,11 @@ class Guild(Buy, GameUi, RichManAssets):
             return False
         # 检查功勋商店皮肤券 本周剩余数量
         number = self.check_remain(self.I_GUILD_SKIN)
-        if number == 0:
+        if number <= 0:
             logger.warning('No skin ticket can buy')
             return False
-        # 购买功勋商店皮肤券
-        self.buy_more(self.I_GUILD_SKIN, number)
+        # 购买功勋商店皮肤券（不超过配置数量）
+        self.buy_more(self.I_GUILD_SKIN, min(num, number))
         time.sleep(0.5)
         return True
 
@@ -177,7 +168,7 @@ class Guild(Buy, GameUi, RichManAssets):
         try:
             result = re.findall(r'本周剩余数量(\d+)', result)[0]
             result = int(result)
-        except:
+        except (IndexError, ValueError):
             result = 0
         logger.info('Remain: %s' % result)
         return int(result)

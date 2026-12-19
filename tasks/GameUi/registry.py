@@ -3,6 +3,7 @@ from __future__ import annotations
 """页面注册表。"""
 
 import importlib
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -22,6 +23,8 @@ class PageRegistry:
     _loaded_modules: set[str] = set()
     # 是否完成一次全量页面扫描。
     _page_modules_loaded = False
+    # 全量加载的互斥锁，保证“检查—导入—标记”对并发调用原子。
+    _load_lock = threading.Lock()
 
     @classmethod
     def register(cls, page: "Page") -> "Page":
@@ -75,17 +78,21 @@ class PageRegistry:
 
         if cls._page_modules_loaded:
             return
-        base_dir = Path(__file__).resolve().parent.parent
-        for task_dir in base_dir.iterdir():
-            if not task_dir.is_dir():
-                continue
-            for module_name in ("page",):
-                module_file = task_dir / f"{module_name}.py"
-                if not module_file.exists():
+        with cls._load_lock:
+            if cls._page_modules_loaded:
+                return
+            base_dir = Path(__file__).resolve().parent.parent
+            # 按目录名排序，使页面注册顺序不依赖文件系统遍历顺序
+            for task_dir in sorted(base_dir.iterdir(), key=lambda p: p.name):
+                if not task_dir.is_dir():
                     continue
-                import_name = f"tasks.{task_dir.name}.{module_name}"
-                if import_name in cls._loaded_modules:
-                    continue
-                importlib.import_module(import_name)
-                cls._loaded_modules.add(import_name)
-        cls._page_modules_loaded = True
+                for module_name in ("page",):
+                    module_file = task_dir / f"{module_name}.py"
+                    if not module_file.exists():
+                        continue
+                    import_name = f"tasks.{task_dir.name}.{module_name}"
+                    if import_name in cls._loaded_modules:
+                        continue
+                    importlib.import_module(import_name)
+                    cls._loaded_modules.add(import_name)
+            cls._page_modules_loaded = True

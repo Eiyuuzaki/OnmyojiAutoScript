@@ -37,6 +37,12 @@ class NavigatorSession:
             pages: 全量静态页面定义列表。
         """
 
+        # 重置全部运行期状态，避免重复初始化时残留旧页面引用/惩罚/hook 去重状态
+        self.current_page = None
+        self.edge_penalties = {}
+        self.local_unknown_closers = []
+        self.unknown_close_history = []
+        self.last_enter_success_page_key = None
         self.pages = self._snapshot_pages(pages)
 
     def _snapshot_pages(self, source_pages: list[Page]) -> dict[str, Page]:

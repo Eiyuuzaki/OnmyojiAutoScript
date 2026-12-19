@@ -6,7 +6,7 @@ import time
 from cached_property import cached_property
 
 from tasks.GameUi.game_ui import GameUi
-from tasks.GameUi.page import page_realm_raid, page_main
+from tasks.GameUi.page import page_main
 from tasks.Quiz.assets import QuizAssets
 from tasks.ActivityShikigami.assets import ActivityShikigamiAssets
 from tasks.DemonEncounter.data.answer import Answer
@@ -15,10 +15,6 @@ from tasks.Quiz.debug import Debugger, remove_symbols
 from module.logger import logger
 from module.exception import TaskEnd
 from module.base.timer import Timer
-from module.atom.image_grid import ImageGrid
-from module.atom.image import RuleImage
-from module.atom.click import RuleClick
-from module.device.screenshot import Screenshot
 
 
 class NoTicket(Exception):
@@ -69,10 +65,15 @@ class ScriptTask(GameUi, QuizAssets, ActivityShikigamiAssets, Debugger):
         raise TaskEnd('Quiz')
 
     def enter(self):
+        enter_timer = Timer(120).start()
         while 1:
             self.screenshot()
             if self.appear(self.I_START):
                 break
+            if enter_timer.reached():
+                logger.error('Quiz enter timeout')
+                self.set_next_run(task='Quiz', success=False, finish=True)
+                raise TaskEnd('Quiz')
             if self.appear_then_click(self.I_SHI, interval=1):
                 continue
             if self.appear_then_click(self.I_ENTRY, interval=1):
@@ -83,8 +84,9 @@ class ScriptTask(GameUi, QuizAssets, ActivityShikigamiAssets, Debugger):
         logger.hr('Quiz', 3)
         start_cnt = 0
         self.answer_cnt = 0
-        # 重置倒计时状态
+        # 重置倒计时状态与单人模式标记（每轮答题模式可能不同）
         self.last_countdown = None
+        self.runalone = False
         while 1:
             self.screenshot()
             if self.appear(self.I_MESSAGE):
@@ -99,9 +101,13 @@ class ScriptTask(GameUi, QuizAssets, ActivityShikigamiAssets, Debugger):
 
         quiz_timer = Timer(1.4)
         quiz_timer.start()
+        round_timer = Timer(900).start()
         while 1:
             self.screenshot()
 
+            if round_timer.reached():
+                logger.warning('Quiz round timeout, exit this round')
+                break
             if self.ui_reward_appear_click():
                 continue
             if self.appear(self.I_FAIL_QUIT):
@@ -171,6 +177,9 @@ class ScriptTask(GameUi, QuizAssets, ActivityShikigamiAssets, Debugger):
         logger.info(f'Question count: {self.answer_cnt}')
 
         index = self.anwser.answer_one(question=question,  options=[answer_1, answer_2, answer_3, answer_4])
+        if index is not None and index not in (1, 2, 3, 4):
+            logger.error(f'Answer index out of range: {index}, treat as no answer')
+            index = None
         if index is None:
             logger.error('Now question has no answer, please check')
             self.append_one(question=question, options=[answer_1, answer_2, answer_3, answer_4])

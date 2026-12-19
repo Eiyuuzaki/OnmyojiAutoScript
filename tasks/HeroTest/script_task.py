@@ -27,6 +27,7 @@ class ScriptTask(GameUi, GeneralBattle, HeroTestAssets, SwitchSoul):
     success: bool = True
 
     def run(self) -> None:
+        self.success = True  # 每轮运行从成功状态开始，不依赖实例是否被复用
         self.conf = self.config.hero_test
         self.limit_time: timedelta = self.conf.herotest.limit_time
         if isinstance(self.limit_time, time):
@@ -36,6 +37,11 @@ class ScriptTask(GameUi, GeneralBattle, HeroTestAssets, SwitchSoul):
                 seconds=self.limit_time.second,
             )
         self.limit_count = self.conf.herotest.limit_count
+        if self.limit_count < 1 or self.limit_time <= timedelta(0):
+            logger.error(f'HeroTest: invalid limit_count={self.limit_count} or limit_time={self.limit_time}, '
+                         'task not executed')
+            self.set_next_run(task="HeroTest", success=False)
+            raise TaskEnd
         self.check_and_switch_soul()
         self.open_exp_buff()
         self.switch_hero(self.conf.herotest.layer)
@@ -102,8 +108,8 @@ class ScriptTask(GameUi, GeneralBattle, HeroTestAssets, SwitchSoul):
             self.screenshot()
             if win is not None and self.appear(self.O_FIRE, interval=1.5):
                 break
-            if mode_wait_dict.get(self.conf.herotest.layer, None) is not None and \
-                    mode_wait_dict[self.conf.herotest.layer]():
+            mode_wait = mode_wait_dict.get(self.conf.herotest.layer, None)
+            if mode_wait is not None and mode_wait():
                 win = True
                 continue
             if self.appear(self.I_WIN, interval=1.2) or \
@@ -173,6 +179,12 @@ class ScriptTask(GameUi, GeneralBattle, HeroTestAssets, SwitchSoul):
             SkillMode.PVP: pvp_skill,
         }
         target_skills = target_skill_dict[self.conf.herotest.skill_mode]
+        if not target_skills:
+            # PVP 技能优先级尚未实现：直接走随机兜底，不必等满 10 秒超时
+            logger.warning(f'No skill priority defined for mode {self.conf.herotest.skill_mode}, click a random buff')
+            self.click_random_buff()
+            self.ui_click_until_disappear(self.I_BCMJ_SKILL_ADD_CONFIRM, interval=1.5)
+            return True
         timer = Timer(10).start()
         while True:
             self.screenshot()
@@ -225,8 +237,9 @@ class ScriptTask(GameUi, GeneralBattle, HeroTestAssets, SwitchSoul):
             Layer.CHUANCHENG: self.check_level_max,
             Layer.MENGXU: self.check_art_war_card,
         }
-        if check_func.get(layer, None) is not None:
-            return check_func[layer]()
+        func = check_func.get(layer, None)
+        if func is not None:
+            return func()
         return True
 
     def check_art_war_card(self) -> bool:

@@ -2,7 +2,4 @@
 # @author runhey
 # github https://github.com/runhey
 
-from pydantic import BaseModel, ValidationError, validator, Field
-from tasks.Component.config_base import ConfigBase
-
-from module.logger import logger
+# General 任务暂无独立配置模型，保留文件占位。

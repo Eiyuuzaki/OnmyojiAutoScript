@@ -48,7 +48,7 @@ class HyaSlave(HyaDevice, HyaColor, HyakkiyakouAssets):
     BUFF_ROI4: list[int] = [1100, 1, 140, 50]
 
     # 剩余豆子数量， 剩余式神数量， 一次砸豆子的数量， 第一个格子， 第二个格子， 第三个格子， 第四个格子
-    slave_state: tuple = [250, 36, 10,
+    slave_state: list = [250, 36, 10,
                           HyaBuff.BUFF_STATE0, HyaBuff.BUFF_STATE0, HyaBuff.BUFF_STATE0, HyaBuff.BUFF_STATE0]
 
     @cached_property
@@ -185,6 +185,7 @@ class HyaSlave(HyaDevice, HyaColor, HyakkiyakouAssets):
     def predict_buff_state(self, pos: int, current: HyaBuff = None) -> HyaBuff:
         color = self.buff_colors[pos]
         if self.match_color(color):
+            # 颜色命中是“槽位为空”的正证据
             return HyaBuff.BUFF_STATE0
         roi = self.buff_state_rois[pos]
         if current is not None and current != HyaBuff.BUFF_STATE0:
@@ -197,6 +198,10 @@ class HyaSlave(HyaDevice, HyaColor, HyakkiyakouAssets):
             if self.appear(img):
                 # int to HyaBuff
                 return HyaBuff.from_index(i)
+        # 颜色未命中且模板全未匹配属于“未知”（遮挡/过渡帧），保留上一帧状态，
+        # 避免把识别失败误报为无 buff；确无 buff 时颜色命中会走上面的正证据分支
+        if current is not None:
+            return current
         return HyaBuff.BUFF_STATE0
 
     def recognize_bean_05(self) -> bool:
@@ -229,30 +234,13 @@ class HyaSlave(HyaDevice, HyaColor, HyakkiyakouAssets):
             hya_recall_activity = False
             friend_buttons1 = [self.I_FRIEND_SAME_1, self.I_FRIEND_REMOTE_1, self.I_FRIEND_RYOU_1]
             friend_buttons2 = [self.I_FRIEND_SAME_2, self.I_FRIEND_REMOTE_2, self.I_FRIEND_RYOU_2]
-        # 依次邀请,
-        self.friend_state = 0  # 不需要每一次都从0开始，可以固定一下
-        while self.friend_state < 3:
-            match self.friend_state:
-                case 0:
-                    logger.info('Invite same server friend')
-                    if not self._invite_friend(button1=friend_buttons1[0], button2=friend_buttons2[0], hya_recall_activity=hya_recall_activity):
-                        self.friend_state += 1
-                    else:
-                        return True
-                case 1:
-                    logger.info('Invite remote friend')
-                    if not self._invite_friend(button1=friend_buttons1[1], button2=friend_buttons2[1], hya_recall_activity=hya_recall_activity):
-                        self.friend_state += 1
-                    else:
-                        return True
-                case 2:
-                    logger.info('Invite guild friend')
-                    if not self._invite_friend(button1=friend_buttons1[2], button2=friend_buttons2[2], hya_recall_activity=hya_recall_activity):
-                        self.friend_state += 1
-                    else:
-                        return True
-                case _:
-                    raise RequestHumanTakeover('Invite friend failed')
+        # 依次邀请（类别数量随召回活动变化：召回时只有 2 类，按实际列表遍历避免越界）
+        categories = ['same server', 'remote', 'guild']
+        for index, (button1, button2) in enumerate(zip(friend_buttons1, friend_buttons2)):
+            logger.info(f'Invite {categories[index]} friend')
+            if self._invite_friend(button1=button1, button2=button2, hya_recall_activity=hya_recall_activity):
+                return True
+        raise RequestHumanTakeover('Invite friend failed')
 
     def _invite_friend(self, button1: RuleImage, button2: RuleImage, hya_recall_activity: bool = False ) -> bool:
         logger.info('Start clicking')
@@ -260,20 +248,27 @@ class HyaSlave(HyaDevice, HyaColor, HyakkiyakouAssets):
         logger.info('End clicking')
         invite_timer = Timer(8)
         invite_timer.start()
+        clicked = False
         while 1:
             self.screenshot()
-            if not self.appear(self.I_HINVITE):
+            # 只有真正点过邀请按钮后，邀请入口消失才算邀请成功，
+            # 避免入口本就不在当前页面时误判成功
+            if clicked and not self.appear(self.I_HINVITE):
                 break
             # 是否有召回活动
             if hya_recall_activity:
                 if self.click(self.C_FRIEND_1_RECALL, interval=2):
+                    clicked = True
                     continue
                 if self.click(self.C_FRIEND_2_RECALL, interval=3):
+                    clicked = True
                     continue
             else:
                 if self.click(self.C_FRIEND_1, interval=2):
+                    clicked = True
                     continue
                 if self.click(self.C_FRIEND_2, interval=3):
+                    clicked = True
                     continue
             if invite_timer.reached():
                 logger.warning('Invite friend timeout, It may be no friend available')
@@ -284,7 +279,13 @@ class HyaSlave(HyaDevice, HyaColor, HyakkiyakouAssets):
     def update_state(self):
         res_bean = self.predict_bean(self.slave_state[0])
         res_shi = self.predict_res(self.slave_state[1])
-        num_bean = 5 if self.recognize_bean_05() else 10
+        # 5 豆与 10 豆都正向识别；两者都未命中属于识别未知，保留上一帧的豆子数量
+        if self.recognize_bean_05():
+            num_bean = 5
+        elif self.recognize_bean_10():
+            num_bean = 10
+        else:
+            num_bean = self.slave_state[2]
         buff_0 = self.predict_buff_state(pos=0, current=self.slave_state[3])
         buff_1 = self.predict_buff_state(pos=1, current=self.slave_state[4])
         buff_2 = self.predict_buff_state(pos=2, current=self.slave_state[5])

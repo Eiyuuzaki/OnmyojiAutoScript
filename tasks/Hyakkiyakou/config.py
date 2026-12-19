@@ -28,7 +28,7 @@ class ControlMethod(str, Enum):
 
 class HyakkiyakouConfig(ConfigBase):
     hya_limit_time: Time = Field(default=Time(minute=20), description='hya_limit_time_help')
-    hya_limit_count: int = Field(default=10, description='hya_limit_count_help')
+    hya_limit_count: int = Field(default=10, ge=1, description='hya_limit_count_help')
     hya_invite_friend: bool = Field(default=False, description='hya_invite_friend_help')
     hya_onmyoji: Onmyoji = Field(default=Onmyoji.KAGURA, description='切换阴阳师')
     # 自动调整豆子数量
@@ -77,8 +77,7 @@ class DebugConfig(ConfigBase):
     @field_validator('continuous_learning', mode='after')
     @classmethod
     def false_continuous_learning(cls, v):
-        if v:
-            return False
+        # 持续学习（保存图片回喂模型）被强制关闭，字段同时被 dynamic_hide 隐藏
         return False
 
 

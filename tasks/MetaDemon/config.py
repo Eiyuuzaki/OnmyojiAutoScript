@@ -2,9 +2,9 @@
 # @author runhey
 # github https://github.com/runhey
 
-from pydantic import BaseModel, ValidationError, validator, Field, field_validator
-from pydantic import Field, BaseModel, model_validator, model_serializer, ValidationError
-from enum import Enum
+from pydantic import ValidationError, Field, field_validator
+from pydantic import model_validator, model_serializer
+import re
 from typing import Any, Dict
 
 from module.logger import logger
@@ -43,7 +43,9 @@ class Strategy(ConfigBase):
     @classmethod
     def parse_group_team(cls, team: str) -> list[int]:
         team = team.replace('，', ',').replace(' ', '')
-        team = ''.join([c for c in team if c.isdigit() or c == ','])
+        # 严格校验：只允许 "数字,数字"，非法字符直接报错而不是静默删除
+        if not re.fullmatch(r'\d+,\d+', team):
+            raise ValueError(f'group team format invalid: {team!r}, expected "group,team" like "1,1"')
         try:
             result = [int(i) for i in team.split(',')]
             if len(result) != 2:
@@ -85,6 +87,8 @@ class MetaDemonConfig(ConfigBase):
     @field_validator('auto_tea', mode='after')
     @classmethod
     def to_false(cls, v):
+        # buy_tea() 尚未实现（script_task.py 中为 pass），强制关闭：
+        # 若放开，疲劳满时买茶不产生任何效果且 boss_timer 被重置，会无限循环
         return False
 
     @field_validator('md_strategy_count', mode='after')
@@ -100,15 +104,22 @@ class MetaDemon(ConfigBase):
     switch_soul: SwitchSoulConfig = Field(default_factory=SwitchSoulConfig)
     meta_demon_config: MetaDemonConfig = Field(default_factory=MetaDemonConfig)
     md_default_strategy: DefaultStrategy = Field(default_factory=DefaultStrategy)
-    md_strategies: list[Strategy] = None
+    md_strategies: list[Strategy] = Field(default_factory=list)
 
     @model_validator(mode='before')
     @classmethod
     def validator_all(cls, v: dict) -> Any:
-        strategy_count = v.get('meta_demon_config', {}).get('md_strategy_count', 1)
+        if not isinstance(v, dict):
+            return v
+        # 与 MetaDemonConfig.md_strategy_count 的默认值 0 保持一致：
+        # 0 表示不自动创建策略，用户调大数量后才补齐
+        meta_cfg = v.get('meta_demon_config', {})
+        strategy_count = meta_cfg.get('md_strategy_count', 0) if isinstance(meta_cfg, dict) else 0
+        if strategy_count is None:
+            strategy_count = 0
 
         def validator_list(list_name, data, item_type=None, list_size=1):
-            if list_name not in data:
+            if list_name not in data or data[list_name] is None:
                 data[list_name] = []
 
             remove_keys = []
@@ -120,10 +131,11 @@ class MetaDemon(ConfigBase):
                     if item.is_valid():
                         data[list_name].append(item)
                     remove_keys.append(key)
-                except ValidationError as e:
-                    pass
-                except TypeError as e:
-                    pass
+                except (ValidationError, TypeError) as e:
+                    # 配置格式错误不能静默吞掉：记录字段与原因，并移除该条目，
+                    # 之后由数量补齐逻辑补默认策略（用户可在日志中定位问题）
+                    logger.warning(f'MetaDemon config: invalid strategy entry {key}={value!r}: {e}')
+                    remove_keys.append(key)
 
             for key in remove_keys:
                 del data[key]

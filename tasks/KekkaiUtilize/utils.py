@@ -71,6 +71,24 @@ class CardClass(str, Enum):
 
 
 
+# 资产到卡片类别的映射（模块级常量，避免每次调用重建字典）
+# 注意：assets.py 中只有太鼓/斗鱼/太阴的卡图，室内伞/胧车等枚举成员暂无对应资产，
+# 新增资产时需同步补充此映射，否则会被归类为 UNKNOWN
+TARGET_TO_CARD_CLASS = {KUA.I_U_TAIKO_6: CardClass.TAIKO6,
+                        KUA.I_U_TAIKO_5: CardClass.TAIKO5,
+                        KUA.I_U_TAIKO_4: CardClass.TAIKO4,
+                        KUA.I_U_TAIKO_3: CardClass.TAIKO3,
+                        KUA.I_U_FISH_6: CardClass.FISH6,
+                        KUA.I_U_FISH_5: CardClass.FISH5,
+                        KUA.I_U_FISH_4: CardClass.FISH4,
+                        KUA.I_U_FISH_3: CardClass.FISH3,
+                        KUA.I_U_MOON_6: CardClass.MOON6,
+                        KUA.I_U_MOON_5: CardClass.MOON5,
+                        KUA.I_U_MOON_4: CardClass.MOON4,
+                        KUA.I_U_MOON_3: CardClass.MOON3,
+                        KUA.I_U_MOON_2: CardClass.MOON2,}
+
+
 def target_to_card_class(target: RuleImage) -> CardClass:
     """
     从匹配到的一张图片中获取卡片的类别
@@ -78,20 +96,4 @@ def target_to_card_class(target: RuleImage) -> CardClass:
     :param target:
     :return:
     """
-    match = {KUA.I_U_TAIKO_6: CardClass.TAIKO6,
-             KUA.I_U_TAIKO_5: CardClass.TAIKO5,
-             KUA.I_U_TAIKO_4: CardClass.TAIKO4,
-             KUA.I_U_TAIKO_3: CardClass.TAIKO3,
-             KUA.I_U_FISH_6: CardClass.FISH6,
-             KUA.I_U_FISH_5: CardClass.FISH5,
-             KUA.I_U_FISH_4: CardClass.FISH4,
-             KUA.I_U_FISH_3: CardClass.FISH3,
-             KUA.I_U_MOON_6: CardClass.MOON6,
-             KUA.I_U_MOON_5: CardClass.MOON5,
-             KUA.I_U_MOON_4: CardClass.MOON4,
-             KUA.I_U_MOON_3: CardClass.MOON3,
-             KUA.I_U_MOON_2: CardClass.MOON2,}
-    try:
-        return match[target]
-    except KeyError:
-        return CardClass.UNKNOWN
+    return TARGET_TO_CARD_CLASS.get(target, CardClass.UNKNOWN)

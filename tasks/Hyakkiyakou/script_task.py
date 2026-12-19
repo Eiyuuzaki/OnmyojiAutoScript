@@ -17,6 +17,7 @@ from oashya.labels import label2id, CLASSINDEX as CI, id2name
 from oashya.utils import draw_tracks
 
 from module.exception import TaskEnd
+from module.base.timer import Timer
 from module.logger import logger
 from module.exception import RequestHumanTakeover
 from tasks.Component.SwitchOnmyoji.switch_onmyoji import SwitchOnmyoji
@@ -28,8 +29,12 @@ from tasks.Hyakkiyakou.slave.hya_slave import HyaSlave
 from tasks.Hyakkiyakou.debugger import Debugger
 
 
+# 固定调色板，保证同一类别跨帧颜色一致
+COLOR_PALETTE = np.random.RandomState(42).uniform(0, 255, size=(226, 3))
+
+
 def plot_save(image, boxes):
-    color_palette = np.random.uniform(0, 255, size=(226, 3))
+    color_palette = COLOR_PALETTE
     for box in boxes:
         _cls = box[0]
         _scores = box[1]
@@ -123,6 +128,11 @@ class ScriptTask(GameUi, HyaSlave, SwitchOnmyoji):
         limit_time = self._config.hyakkiyakou_config.hya_limit_time
         self.limit_time: timedelta = timedelta(hours=limit_time.hour, minutes=limit_time.minute,
                                                seconds=limit_time.second)
+        if self.limit_count < 1 or self.limit_time <= timedelta(0):
+            logger.error(f'Hyakkiyakou: invalid limit_count={self.limit_count} or limit_time={self.limit_time}, '
+                         'task not executed')
+            self.set_next_run(task='Hyakkiyakou', success=False)
+            raise TaskEnd
         self.goto_page(page_onmyodo)
         self.switch_onmyoji(self._config.hyakkiyakou_config.hya_onmyoji)
         self.goto_page(page_hyakkiyakou)
@@ -140,9 +150,13 @@ class ScriptTask(GameUi, HyaSlave, SwitchOnmyoji):
             logger.info(f'count: {hya_count}/{self.limit_count}')
             logger.info(f'time: {(datetime.now() - self.start_time).total_seconds():.1f}s/{self.limit_time.total_seconds()}s')
 
+        exit_timer = Timer(120).start()
         while 1:
             self.screenshot()
 
+            if exit_timer.reached():
+                logger.warning('Hyakkiyakou: timeout waiting for close button, end task anyway')
+                break
             if not self.appear(self.I_HACCESS):
                 continue
             if self.appear(self.I_HCLOSE_RED):
@@ -187,6 +201,8 @@ class ScriptTask(GameUi, HyaSlave, SwitchOnmyoji):
         """
         # 截一张当前图
         self.screenshot()
+        # 候选识别是单帧分类：先清轨迹，避免上一候选/上一局的轨迹污染本次结果
+        self.tracker.clear_tracks()
         # 这里 response 随便给一个默认值即可，主线战斗里是 last_action
         tracks = self.tracker(image=self.device.image, response=[0, 0, False, 10])
         best_score = -1
@@ -219,7 +235,8 @@ class ScriptTask(GameUi, HyaSlave, SwitchOnmyoji):
         for idx, btn in enumerate(candidates):
             # 点一下第 idx 个候选，让它成为当前选中的式神
             self.click(btn, interval=0.1)
-            time.sleep(1)  # 给界面一点刷新时间
+            # 等界面刷新到选中状态（有界等待，替代固定休眠）
+            self.wait_until_appear(self.I_HSELECTED, wait_time=2)
             score, cls = self._detect_current_rarity()
             scores.append(score)
             if score > best_score:
@@ -234,7 +251,7 @@ class ScriptTask(GameUi, HyaSlave, SwitchOnmyoji):
 
         # 再点一次最高稀有度那个，确保它处于选中状态
         self.click(self._best_boss_button, interval=0.1)
-        time.sleep(0.5)
+        self.wait_until_appear(self.I_HSELECTED, wait_time=2)
 
     def one(self):
         self.reset_state()
@@ -263,52 +280,56 @@ class ScriptTask(GameUi, HyaSlave, SwitchOnmyoji):
         init_bean_flag: bool = False
         last_action = [0, 0, False, 10]
         self.hya_fs_check_timer.reset()
+        # 进入正式战斗前清掉候选识别阶段的轨迹，避免带入战斗
+        self.tracker.clear_tracks()
         if self._config.debug_config.hya_show:
             self.debugger.show_start()
-        while 1:
-            self.fast_screenshot(screenshot=self._config.debug_config.hya_screenshot_method)
-            if self.appear(self.I_HEND):
-                break
-            if not self.appear(self.I_CHECK_RUN):
-                continue
-            if not init_bean_flag:
-                init_bean_flag = True
-                self.bean_05to10()
-                time.sleep(0.5)
-            #修改：在这里不再区分freeze，而是将状态传到decision用于执行冻结策略
-            #目前被禁用了 因为冰冻状态下检测正确率约等于0 全是蝉冰雪女 =.=
-            if not self.appear(self.I_HFREEZE):
-                # -------------------------------------------------------
+        try:
+            while 1:
+                self.fast_screenshot(screenshot=self._config.debug_config.hya_screenshot_method)
+                if self.appear(self.I_HEND):
+                    break
+                if not self.appear(self.I_CHECK_RUN):
+                    continue
+                if not init_bean_flag:
+                    init_bean_flag = True
+                    self.bean_05to10()
+                    time.sleep(0.5)
+                #修改：在这里不再区分freeze，而是将状态传到decision用于执行冻结策略
+                #目前被禁用了 因为冰冻状态下检测正确率约等于0 全是蝉冰雪女 =.=
                 freeze = self.appear(self.I_HFREEZE)
-                self.slave_state = self.update_state()
-                tracks = self.tracker(image=self.device.image, response=last_action)
-                last_action = self.agent.decision(tracks=tracks, state=self.slave_state, freeze=freeze)
-                self.do_action(last_action, state=self.slave_state)
-            else:
-                # TODO freeze state
-                tracks = []
+                if not freeze:
+                    # -------------------------------------------------------
+                    self.slave_state = self.update_state()
+                    tracks = self.tracker(image=self.device.image, response=last_action)
+                    last_action = self.agent.decision(tracks=tracks, state=self.slave_state, freeze=freeze)
+                    self.do_action(last_action, state=self.slave_state)
+                else:
+                    # TODO freeze state
+                    tracks = []
 
-            # debug
+                # debug
+                if self._config.debug_config.hya_show:
+                    draw_image = draw_tracks(self.device.image, tracks=tracks)
+                    self.debugger.show_sync(image=draw_image)
+                if self._config.debug_config.continuous_learning:
+                    self.debugger.deal_learning(image=self.device.image, tracks=tracks)
+                if self._config.debug_config.hya_info:
+                    self.debugger.show_info(tracker=self.tracker, f=self.agent.focus)
+        finally:
+            # 无论正常结束还是异常，都要停调试线程、落盘学习图片并清理轨迹
             if self._config.debug_config.hya_show:
-                draw_image = draw_tracks(self.device.image, tracks=tracks)
-                self.debugger.show_sync(image=draw_image)
-            if self._config.debug_config.continuous_learning:
-                self.debugger.deal_learning(image=self.device.image, tracks=tracks)
-            if self._config.debug_config.hya_info:
-                self.debugger.show_info(tracker=self.tracker, f=self.agent.focus)
+                self.debugger.show_stop()
+            self.debugger.save_images()
+            self.tracker.clear_tracks()
 
         logger.info('Hyakkiyakou End')
-        if self._config.debug_config.hya_show:
-            self.debugger.show_stop()
         if self._config.debug_config.hya_save_result:
             # 走个动画 - 修改了时间以保证能截到图
             time.sleep(2)
             self.debugger.save_result(self.device.image)
         self.ui_click(self.I_HEND, self.I_HACCESS)
-        self.debugger.save_images()
         del self.debugger
-        # you maybe update oashya
-        self.tracker.clear_tracks()
 
     def do_action(self, action: list, state):
         x, y, throw, bean = action
@@ -316,6 +337,14 @@ class ScriptTask(GameUi, HyaSlave, SwitchOnmyoji):
             return
         if state[0] <= 0:
             return
+        # auto_bean 时按决策的豆子数量切换 5/10 豆（state[2] 为当前每投豆子数）
+        if self._config.hyakkiyakou_config.hya_auto_bean and bean in (5, 10) and state[2] != bean:
+            if bean == 10:
+                self.bean_05to10()
+            else:
+                self.bean_10to05()
+        x = int(max(0, min(1279, x)))
+        y = int(max(0, min(719, y)))
         self.fast_click(x=x, y=y, control_method=self._config.debug_config.hya_control_method)
 
 

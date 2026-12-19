@@ -64,28 +64,21 @@ class ScriptTask(GameUi, GuildBanquetAssets):
             self.goto_page(page_main)
             raise TaskEnd
 
-        last_check_time = 0  # 记录上次实际检测时间
-        last_log_time = 0  # 记录上次日志输出时间
-        last_flag_status = False  # 记录上次真实检测结果
+        last_check_time = 0.0  # 记录上次实际检测时间（单调时钟）
+        last_log_time = 0.0  # 记录上次日志输出时间
+        last_flag_status = True  # 进入循环前已确认宴会进行中
+        banquet_ended = False  # 是否检测到宴会真实结束（超时退出时为 False）
 
         while True:
-            self.screenshot()
-            # 条件1: 强制检测间隔管理
-            current_time = time.time()
+            # 条件1: 强制检测间隔管理（只在检测时截图，避免无谓的高速截图与日志）
+            current_time = time.monotonic()
             if current_time - last_check_time >= 10:
-                # 达到间隔要求时执行真实检测
+                self.screenshot()
                 actual_status = self.appear(self.I_FLAG)
                 last_flag_status = actual_status
                 last_check_time = current_time
-                logger.debug(f"Actual detection at {current_time}, status: {actual_status}")
-                
-                # 重置日志计时器
                 last_log_time = current_time
-            else:
-                # 未达间隔时沿用上次结果
-                logger.debug(f"Using cached status: {last_flag_status}")
-                
-                
+
             # 条件2: 状态判断逻辑
             if last_flag_status:
                 if current_time - last_log_time >= 10:
@@ -93,6 +86,7 @@ class ScriptTask(GameUi, GuildBanquetAssets):
                     last_log_time = current_time
             else:
                 logger.info("Guild banquet end")
+                banquet_ended = True
                 break  # 退出循环
 
             # 条件3: 超时保护
@@ -106,8 +100,14 @@ class ScriptTask(GameUi, GuildBanquetAssets):
                 logger.info(f'Banquet ongoing, waiting... (Count: {wait_count})')
                 self.device.stuck_record_clear()
                 self.device.stuck_record_add('BATTLE_STATUS_S')
+            time.sleep(0.5)
         self.device.stuck_record_clear()
-        self.set_config()
+        # 只有检测到宴会真实结束时才能用结束时间倒推开始时间做校准；
+        # 超时退出时宴会可能仍在进行，倒推会写入错误的开始时间
+        if banquet_ended:
+            self.set_config()
+        else:
+            logger.warning('Guild banquet timed out while still ongoing, skip start-time calibration')
         self.goto_page(page_main)
         self.plan_next_run()
         raise TaskEnd

@@ -48,6 +48,13 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
         self.current_count = 0
         self.limit_count: int = limit_count
         self.limit_time: timedelta = timedelta(hours=limit_time.hour, minutes=limit_time.minute, seconds=limit_time.second)
+        # 用单调时钟截止时间判断时限，避免系统校时影响
+        self._limit_deadline = monotonic() + self.limit_time.total_seconds()
+        if self.limit_count < 1 or self.limit_time <= timedelta(0):
+            logger.error(f'Orochi: invalid limit_count={self.limit_count} or limit_time={self.limit_time}, '
+                         'task not executed')
+            self.set_next_run('Orochi', finish=False, success=False)
+            raise TaskEnd
 
         config: Orochi = self.config.orochi
         if not self.is_in_battle(True):
@@ -170,7 +177,7 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
                     logger.info('Orochi count limit out')
                     break
 
-            if datetime.now() - self.start_time >= self.limit_time:
+            if monotonic() >= self._limit_deadline:
                 if self.is_in_room():
                     logger.info('Orochi time limit out')
                     break
@@ -236,7 +243,7 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
             if self.current_count >= self.limit_count:
                 logger.info('Orochi count limit out')
                 break
-            if datetime.now() - self.start_time >= self.limit_time:
+            if monotonic() >= self._limit_deadline:
                 logger.info('Orochi time limit out')
                 break
 
@@ -293,7 +300,7 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
             if self.current_count >= self.limit_count:
                 logger.info('Orochi count limit out')
                 break
-            if datetime.now() - self.start_time >= self.limit_time:
+            if monotonic() >= self._limit_deadline:
                 logger.info('Orochi time limit out')
                 break
 
@@ -356,7 +363,7 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
                     logger.info('Orochi count limit out')
                     break
 
-            if datetime.now() - self.start_time >= self.limit_time:
+            if monotonic() >= self._limit_deadline:
                 if self.is_in_room():
                     logger.info('Orochi time limit out')
                     break
@@ -402,9 +409,12 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
 
     def is_room_dead(self) -> bool:
         # 如果在探索界面或者是出现在组队界面，那就是可能房间死了
+        # 两次检查之间必须刷新截图，否则读的是同一帧，延时复核无效
         sleep(0.5)
+        self.screenshot()
         if self.appear(self.I_MATCHING) or self.appear(self.I_CHECK_EXPLORATION):
             sleep(0.5)
+            self.screenshot()
             if self.appear(self.I_MATCHING) or self.appear(self.I_CHECK_EXPLORATION):
                 return True
         return False
@@ -468,7 +478,6 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
             if self.appear(self.I_REWARD):
                 # 魂
                 logger.info('Win battle')
-                appear_greed_ghost = self.appear(self.I_GREED_GHOST)
                 while 1:
                     self.screenshot()
                     # 处理御魂溢出
@@ -509,9 +518,12 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralBuff, GeneralRoom, GameUi,
             case Layer.THIRTEEN:
                 group_team = orochi_switch_soul.thirteen_switch
 
-        if orochi_switch_soul.auto_switch_soul:
-            self.goto_page(page_shikigami_records)
-            self.run_switch_soul(group_team)
+        if group_team is None:
+            # 自动切御魂只为十层及以上配置了预设，其他层数没有可切换的阵容
+            logger.warning(f'Orochi: no switch-soul preset for layer {layer}, skip auto switch')
+            return
+        self.goto_page(page_shikigami_records)
+        self.run_switch_soul(group_team)
 
 
 if __name__ == '__main__':

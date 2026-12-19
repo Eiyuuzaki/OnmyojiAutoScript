@@ -42,6 +42,7 @@ class HyaColor(BaseTask):
 
 
 if __name__ == "__main__":
+    import sys
     import timeit
     from module.config.config import Config
     from module.device.device import Device
@@ -49,7 +50,8 @@ if __name__ == "__main__":
     c = Config('oas1')
     d = Device(c)
     hd = HyaColor(c, d)
-    img = cv2.imread(r'E:\Project\OnmyojiAutoScript\tasks\Hyakkiyakou\temp\20240615T144058\all1718433698934.png')
+    img_path = sys.argv[1] if len(sys.argv) > 1 else './tasks/Hyakkiyakou/temp/test.png'
+    img = cv2.imread(img_path)
     img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
     hd.device.image = img
 

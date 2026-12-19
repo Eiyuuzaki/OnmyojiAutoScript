@@ -1,9 +1,6 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-from time import sleep
-from datetime import time, datetime, timedelta
-
 from module.logger import logger
 from module.exception import TaskEnd
 from module.base.timer import Timer
@@ -51,12 +48,13 @@ class ScriptTask(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, SwitchSoul):
         else:
             self.check_zones('石距')
         if not self.create_room():
-            self.exit_task()
+            self.exit_task(success=False)
         self.ensure_public()
         self.create_ensure()
         # 进入到了房间里面
         wait_timer = Timer(60)
         wait_timer.start()
+        challenged = False
         while 1:
             self.screenshot()
 
@@ -71,18 +69,19 @@ class ScriptTask(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, SwitchSoul):
                 logger.info('There is someone in the room and start the challenge')
                 self.click_fire()
                 self.run_general_battle()
+                challenged = True
                 break
-        self.exit_task()
+        self.exit_task(success=challenged)
 
-    def exit_task(self):
+    def exit_task(self, success: bool = True):
         """
         退出任务
+        :param success: 是否真正完成了挑战（建房失败/等人超时为 False）
         :return:
         """
         conf_buff = self.config.tako.tako_config
         self.goto_page(page_main)
         if conf_buff.enable:
-            self.goto_page(page_main)
             self.open_buff()
             if conf_buff.buff_gold_50_click:
                 self.gold_50(False)
@@ -94,7 +93,7 @@ class ScriptTask(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, SwitchSoul):
                 self.exp_100(False)
             self.close_buff()
 
-        self.set_next_run(task='Tako', success=True, finish=False)
+        self.set_next_run(task='Tako', success=success, finish=False)
         raise TaskEnd('Tako')
 
     def battle_wait(self, random_click_swipt_enable: bool) -> bool:

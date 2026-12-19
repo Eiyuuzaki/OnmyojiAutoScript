@@ -47,7 +47,8 @@ class ScriptTask(GameUi, TalismanPassAssets):
         """
         self.screenshot()
         if not self.appear(self.I_TP_GET_ALL):
-            logger.info('No appear get all button')
+            logger.info('No appear get all button, nothing to claim')
+            return
         self.ui_get_reward(self.I_TP_GET_ALL)
         logger.info('Get all reward')
         time.sleep(0.5)
@@ -71,8 +72,13 @@ class ScriptTask(GameUi, TalismanPassAssets):
         logger.info('Click level reward')
         check_timer = Timer(2)
         check_timer.start()
+        # 总超时不随点击重置：按钮持续可匹配但点击无效时也能退出
+        total_timer = Timer(120).start()
         while 1:
             self.screenshot()
+            if total_timer.reached():
+                logger.warning('Get flower reward timeout')
+                break
             if self.appear_then_click(match_level[level], interval=0.8):
                 logger.info(f'Select {level} reward')
                 if self.appear_then_click(self.I_OVERFLOW_CONFIRME):
