@@ -78,6 +78,7 @@ import time
 import copy
 import math
 import difflib
+import inspect
 import threading
 from copy import deepcopy
 
@@ -770,7 +771,23 @@ class battle_wait_strategy:
             args = list(args)
             random_click_enable = kwargs.pop('random_click_swipt_enable', None)
             if random_click_enable is None and len(args) == 1 and isinstance(args[0], bool):
-                random_click_enable = args.pop(0)
+                # 仅当被装饰函数的首个业务位置参数确实是该开关时才吞 bool，
+                # 避免未来装饰目标签名变化时误吞首参
+                try:
+                    positional = [
+                        parameter for parameter in inspect.signature(func).parameters.values()
+                        if parameter.kind in (
+                            inspect.Parameter.POSITIONAL_ONLY,
+                            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        )
+                    ]
+                    if positional and positional[0].name in ('self', 'owner', 'cls'):
+                        positional = positional[1:]
+                    first_argument = positional[0] if positional else None
+                except (TypeError, ValueError):
+                    first_argument = None
+                if first_argument is not None and first_argument.name == 'random_click_swipt_enable':
+                    random_click_enable = args.pop(0)
             explicit_plan = kwargs.pop('battle_wait_plan', None)
             explicit_options = kwargs.pop('options', None)
 
@@ -1491,7 +1508,7 @@ class BattleWait(BaseTask, GeneralBattleAssets):
 
         # 点击预设确认
         self.wait_until_appear(self.I_PRESET_ENSURE, wait_time=1)
-        click_timer = Timer(10).start()
+        click_timer = Timer(20).start()
         while 1:
             self.screenshot()
             if not self.appear(self.I_PRESET_ENSURE):
@@ -1824,10 +1841,10 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                 handlers.append(handler)
             self.setup_hook(handlers=handlers)
 
-            # 双截止兜底：阶段无进展 300s 或整场 900s 任一到达即判定卡死，
-            # 防止 handler 内部状态机停滞时永久挂死
+            # 无进展 300s 判定卡死（hook 集合变化或 handler 产生动作即算进展）；
+            # 整场 1800s 硬上限作为兜底，防止 handler 内部状态机停滞时永久挂死
             progress_timer = Timer(300).start()
-            hard_timer = Timer(900).start()
+            hard_timer = Timer(1800).start()
             last_enabled = frozenset(runtime.hook_enabled())
             while True:
                 self.screenshot()
@@ -1847,7 +1864,8 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                         # DONE 表示流程结束，对所有 handler 统一生效
                         return runtime.pub_ctx.per_battle.success == BattleResult.SUCCESS
                     if result == HookSignal.BUSY:
-                        # BUSY 表示本轮已处理，重新截图后再跑下一轮 handler
+                        # BUSY 表示本轮已处理（产生动作即进展），重置无进展计时
+                        progress_timer.reset()
                         break
                     if result == HookSignal.CONTINUE:
                         continue

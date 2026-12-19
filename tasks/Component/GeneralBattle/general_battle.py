@@ -4,6 +4,7 @@
 import time
 import random
 import difflib
+import numpy as np
 from time import sleep
 
 from module.base.timer import Timer
@@ -189,11 +190,17 @@ class GeneralBattle(BattleWait, GeneralBuff):
         # 战斗过程 随机点击和滑动 防封
         logger.info("Start battle process")
         win: bool = False
-        # 总超时兜底：合法长战斗给足时间，只防战斗永不结束时永久挂死
-        battle_timer = Timer(600).start()
+        # 画面无进展 600s 判定卡死，整场 1800s 硬上限作为兜底；
+        # 战斗动画持续变化即算进展，合法长战斗不会被墙钟误杀
+        progress_timer = Timer(600).start()
+        hard_timer = Timer(1800).start()
+        previous_thumb = None
         while 1:
             self.screenshot()
-            if battle_timer.reached():
+            previous_thumb, frame_changed = self._battle_frame_progress(previous_thumb)
+            if frame_changed:
+                progress_timer.reset()
+            if progress_timer.reached() or hard_timer.reached():
                 raise GameStuckError('Battle wait timeout')
             # 如果出现赢 就点击, 第二个是针对封魔的图片
             if self.appear(self.I_WIN, threshold=0.8) or self.appear(self.I_DE_WIN):
@@ -286,6 +293,19 @@ class GeneralBattle(BattleWait, GeneralBuff):
 
         return win
 
+    def _battle_frame_progress(self, previous_thumb):
+        """帧差进展检测：返回 (当前缩略图, 是否较上一帧有明显变化)。
+
+        步长采样避免全帧计算；image 为空或形状变化时不算进展。
+        """
+        image = self.device.image
+        if image is None:
+            return previous_thumb, False
+        thumb = image[::16, ::16].astype(np.int16)
+        if previous_thumb is None or previous_thumb.shape != thumb.shape:
+            return thumb, False
+        return thumb, bool(np.abs(thumb - previous_thumb).mean() > 2.0)
+
     def battle_wait_v2(self, random_click_swipt_enable: bool) -> bool:
         """
         第二版战斗等待，参考 Orochi 和 Secret 的优化版本。
@@ -305,17 +325,25 @@ class GeneralBattle(BattleWait, GeneralBuff):
         self.device.click_record_clear()
 
         logger.info("Start battle process")
-        battle_timer = Timer(600).start()
+        # 画面/点击无进展 600s 判定卡死，整场 1800s 硬上限兜底
+        progress_timer = Timer(600).start()
+        hard_timer = Timer(1800).start()
+        previous_thumb = None
         while 1:
             self.screenshot()
-            if battle_timer.reached():
+            previous_thumb, frame_changed = self._battle_frame_progress(previous_thumb)
+            if frame_changed:
+                progress_timer.reset()
+            if progress_timer.reached() or hard_timer.reached():
                 raise GameStuckError('Battle wait v2 timeout')
             # 出现赢的鼓，点击直到消失
             if self.appear_then_click(self.I_WIN, interval=0.8):
+                progress_timer.reset()
                 continue
             # 逢魔胜利图
             if self.appear(self.I_DE_WIN):
                 self.ui_click_until_disappear(self.I_DE_WIN)
+                progress_timer.reset()
                 continue
             if self.appear(self.I_FALSE, threshold=0.8):
                 logger.warning('False battle')
@@ -526,7 +554,7 @@ class GeneralBattle(BattleWait, GeneralBuff):
 
         # 点击预设确认
         self.wait_until_appear(self.I_PRESET_ENSURE, wait_time=1)
-        click_timer = Timer(10).start()
+        click_timer = Timer(20).start()
         while 1:
             self.screenshot()
             if not self.appear(self.I_PRESET_ENSURE):

@@ -2,6 +2,7 @@
 # @author runhey
 # github https://github.com/runhey
 from cached_property import cached_property
+import numpy as np
 
 from module.exception import TaskEnd, GameStuckError
 from module.logger import logger
@@ -68,11 +69,26 @@ class ScriptTask(GameUi, ActivityShikigamiAssets, KittyShopAssets):
 
         self.ui_click(self.I_START_ENSURE, stop=self.I_MAIN_FLAG)
         logger.info('Start farming')
-        # Farming 本身可能持续较久，用无进展超时而不是总时长超时
+        # Farming 本身可能持续较久，用无进展超时而不是总时长超时；
+        # 进展信号 = 成功点击 / 画面变化 / 主旗标出现状态翻转，
+        # 猫全忙等正常等待期间画面仍在动，不会被误杀
         no_progress_timer = Timer(300).start()
+        previous_thumb = None
+        previous_main_flag = None
         while 1:
             # 哪里亮了点哪里
             self.screenshot()
+            image = self.device.image
+            if image is not None:
+                thumb = image[::16, ::16].astype(np.int16)
+                if previous_thumb is not None and previous_thumb.shape == thumb.shape:
+                    if np.abs(thumb - previous_thumb).mean() > 2.0:
+                        no_progress_timer.reset()
+                previous_thumb = thumb
+            main_flag = self.appear(self.I_MAIN_FLAG)
+            if previous_main_flag is not None and main_flag != previous_main_flag:
+                no_progress_timer.reset()
+            previous_main_flag = main_flag
             if self.appear(self.I_MAIN_SHARE):
                 break
             if no_progress_timer.reached():
@@ -88,7 +104,7 @@ class ScriptTask(GameUi, ActivityShikigamiAssets, KittyShopAssets):
                     no_progress_timer.reset()
                     continue
 
-            if not self.appear(self.I_MAIN_FLAG):
+            if not main_flag:
                 continue
             if self.appear_then_click(self.I_MAIN_GIFT, interval=0.7):
                 no_progress_timer.reset()

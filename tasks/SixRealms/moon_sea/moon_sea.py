@@ -216,9 +216,12 @@ class MoonSea(MoonSeaMap, MoonSeaL101, MoonSeaL102, MoonSeaL103, MoonSeaL104, Mo
         self.ui_click_until_disappear(self.I_BOSS_FIRE, interval=1)
         self.device.stuck_record_clear()
         self.device.stuck_record_add('BATTLE_STATUS_S')
-        battle_timeout = Timer(300).start()
+        # 每段（单场 boss）300s 无进展判定卡死，两场 boss+奖励总硬上限 900s；
+        # 奖励/经验/跳过等点击成功即算进展并重置段计时
+        progress_timer = Timer(300).start()
+        hard_timer = Timer(900).start()
         while 1:
-            if battle_timeout.reached():
+            if progress_timer.reached() or hard_timer.reached():
                 raise GameStuckError('Moon Sea boss battle timeout')
             self.screenshot()
             if self.appear(self.I_BOSS_SHARE):
@@ -234,16 +237,21 @@ class MoonSea(MoonSeaMap, MoonSeaL101, MoonSeaL102, MoonSeaL103, MoonSeaL104, Mo
                 logger.info('Double reward')
                 self.ui_get_reward(self.I_BOSS_USE_DOUBLE)
             if self.ui_reward_appear_click():
+                progress_timer.reset()
                 continue
             if self.appear_then_click(self.I_BOSS_GET_EXP, interval=1):
+                progress_timer.reset()
                 logger.info('Get EXP')
                 continue
             if self.appear_then_click(self.I_UI_CANCEL, interval=1):
+                progress_timer.reset()
                 # 取消购买 万相赐福
                 continue
             if self.appear_then_click(self.I_UI_CONFIRM_SAMLL, interval=1):
+                progress_timer.reset()
                 continue
             if self.appear_then_click(self.I_BOSS_SKIP, interval=1):
+                progress_timer.reset()
                 # 第二个boss
                 self.device.stuck_record_clear()
                 self.device.stuck_record_add('BATTLE_STATUS_S')

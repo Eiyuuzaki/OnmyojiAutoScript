@@ -108,9 +108,11 @@ class ScriptTask(KU, KekkaiActivationAssets):
         # 太诡异了 为什么有这么长的动画, 那么长的动画先休息一会
         logger.hr('Start activation')
         time.sleep(0.5)
+        # 无进展 300s 判定卡死；选卡/激活成功即重置，总硬上限 900s 兜底
         activation_timeout = Timer(300).start()
+        hard_timeout = Timer(900).start()
         while 1:
-            if activation_timeout.reached():
+            if activation_timeout.reached() or hard_timeout.reached():
                 raise GameStuckError('Timed out completing card activation')
             self.screenshot()
             card_status = self.check_card_status()
@@ -157,6 +159,7 @@ class ScriptTask(KU, KekkaiActivationAssets):
             if not card_status and not card_effect:
                 logger.info('Card is not selected also not using')
                 self.screening_card(_config.card_type)
+                activation_timeout.reset()
 
     def goto_cards(self):
         """
