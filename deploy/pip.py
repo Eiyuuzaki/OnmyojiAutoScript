@@ -1,11 +1,13 @@
 # This Python file uses the following encoding: utf-8
 # copy from alas https://github.com/LmeSzinc/AzurLaneAutoScript
+import os
+import re
 import sys
 from urllib.parse import urlparse
 
-from deploy.config import DeployConfig
+from deploy.config import DeployConfig, ExecutionError
 from deploy.logger import logger
-from deploy.utils import *
+from deploy.utils import cached_property
 
 
 class PipManager(DeployConfig):
@@ -40,10 +42,18 @@ class PipManager(DeployConfig):
         arg = []
         if self.PypiMirror:
             mirror = self.PypiMirror
+            # 镜像地址拼进 shell 命令前校验：scheme/hostname 合法且无
+            # shell 元字符。格式错误时 urlparse().hostname 为 None，
+            # 直接拼接会抛 TypeError 且不指出是哪个配置项的问题
+            parsed = urlparse(mirror)
+            if parsed.scheme not in ('http', 'https') or not parsed.hostname \
+                    or re.search(r'[\s&|;`$<>\n\r"\']', mirror):
+                logger.info(f'Invalid PypiMirror in deploy config: {mirror!r}')
+                raise ExecutionError(f'Invalid PypiMirror: {mirror!r}')
             arg += ['-i', mirror]
             # Trust http mirror or skip ssl verify
             if 'http:' in mirror or not self.SSLVerify:
-                arg += ['--trusted-host', urlparse(mirror).hostname]
+                arg += ['--trusted-host', parsed.hostname]
         elif not self.SSLVerify:
             arg += ['--trusted-host', 'pypi.org']
             arg += ['--trusted-host', 'files.pythonhosted.org']
@@ -55,4 +65,4 @@ class PipManager(DeployConfig):
 
         logger.hr('Update Dependencies', 1)
         arg = ' ' + ' '.join(arg) if arg else ''
-        self.execute(f'{self.pip} install -r {self.requirements_file}{arg}')
+        self.execute(f'{self.pip} install -r "{self.requirements_file}"{arg}')

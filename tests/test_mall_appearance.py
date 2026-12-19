@@ -88,11 +88,32 @@ class OfflineMallUi(GameUi):
 class MallAppearanceTests(unittest.TestCase):
     variants = (GameUiAssets.I_CHECK_MALL, GameUiAssets.I_CHECK_MALL_PURPLE)
 
+    # 本文件经真实 appear() 匹配的全部全局共享资产
+    shared_rules = (
+        GameUiAssets.I_CHECK_MALL, GameUiAssets.I_CHECK_MALL_PURPLE,
+        GameUiAssets.I_CHECK_MAIN, GameUiAssets.I_MAIN_GOTO_MALL,
+        GameUiAssets.I_CHECK_MALL_RECOMMEND,
+        DailyTriflesAssets.I_GIFT_RECOMMEND,
+        GlobalGameAssets.I_UI_BACK_YELLOW,
+    )
+
     def setUp(self):
         for target in ("tasks.GameUi.navigator.Timer.wait", "tasks.GameUi.navigator.time.sleep"):
             patcher = patch(target)
             patcher.start()
             self.addCleanup(patcher.stop)
+        # 真实匹配会原地改写共享资产的 roi_front：快照并在用例结束还原，
+        # 避免用例间状态污染（合成画面的贴图位置也读 roi_front）
+        for rule in self.shared_rules:
+            saved = list(rule.roi_front)
+
+            def restore(rule=rule, saved=saved):
+                if isinstance(rule.roi_front, list):
+                    rule.roi_front[:] = saved
+                else:
+                    rule.roi_front = list(saved)
+
+            self.addCleanup(restore)
 
     def test_both_appearances_are_recognized_but_non_mall_is_not(self):
         for rule in self.variants:

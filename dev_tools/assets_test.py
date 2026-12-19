@@ -12,6 +12,9 @@ from module.atom.ocr import RuleOcr
 def load_image(file: str, strict_size: bool = True):
     file = Path(file)
     img = cv2.imdecode(fromfile(file, dtype=uint8), -1)
+    if img is None:
+        logger.error(f'Image decode failed: {file}')
+        return None
     img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
     height, width, channels = img.shape
@@ -23,6 +26,10 @@ def load_image(file: str, strict_size: bool = True):
 
 def detect_image(file: str, targe: RuleImage) -> bool:
     img = load_image(file)
+    if img is None:
+        # 严格尺寸/解码失败时不能把 None 交给匹配器继续触发异常
+        logger.error(f'[{targe.name}]: image load failed, skip match')
+        return False
     result = targe.test_match(img)
     logger.info(f'[{targe.name}]: {result}')
     return result
@@ -30,6 +37,9 @@ def detect_image(file: str, targe: RuleImage) -> bool:
 
 def detect_ocr(file: str, target: RuleOcr):
     img = load_image(file)
+    if img is None:
+        logger.error(f'[{target.name}]: image load failed, skip ocr')
+        return None
     return target.ocr(img)
 
 
@@ -133,6 +143,9 @@ def detect_ocr_detail(file: str, target: RuleOcr) -> dict:
             "message": "not_match",
         }
 
+    # 坐标系：detect_and_ocr 先按 roi 裁剪再识别（enlarge_canvas 只向
+    # 右/下补边、不缩放、不移原点），box 是裁剪图坐标，加 roi 原点
+    # 还原为原图坐标，不是重复偏移
     box = selected.box
     x0 = int(np.min(box[:, 0])) + int(target.roi[0])
     y0 = int(np.min(box[:, 1])) + int(target.roi[1])

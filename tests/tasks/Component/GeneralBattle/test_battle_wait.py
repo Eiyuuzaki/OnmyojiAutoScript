@@ -15,9 +15,11 @@ from tasks.Component.GeneralBattle.battle_wait import (
 def reset_battle_wait_plan(monkeypatch):
     monkeypatch.setattr(battle_wait_strategy, 'battle_wait_plan', None)
     monkeypatch.setattr(battle_wait_options, 'options', None)
-    runtime.task_owner = None
-    runtime.pub_ctx = None
-    runtime.pri_ctx = {}
+    # runtime 是跨测试共享单例：用 monkeypatch 管理赋值，测试结束自动
+    # 还原原值，避免本文件留下的状态污染后续未使用此夹具的测试
+    monkeypatch.setattr(runtime, 'task_owner', None)
+    monkeypatch.setattr(runtime, 'pub_ctx', None)
+    monkeypatch.setattr(runtime, 'pri_ctx', {})
 
 
 def test_default_plan_contains_default_hooks_and_sequence():

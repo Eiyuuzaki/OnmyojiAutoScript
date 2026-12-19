@@ -40,13 +40,21 @@ class Probe(CostumeBase, KekkaiUtilizeAssets):
     pass
 
 
+_BASE_IMAGE = None
+
+
 def screenshot():
-    fixture = Path(__file__).parent / 'fixtures/distant_realm_elements.png'
-    crop = cv2.cvtColor(cv2.imdecode(np.fromfile(fixture, dtype=np.uint8), cv2.IMREAD_COLOR),
-                       cv2.COLOR_BGR2RGB)
-    image = np.zeros((720, 1280, 3), dtype=np.uint8)
-    image[150:460, 300:1000] = crop
-    return image
+    # 基础画面只解码一次并缓存；每个用例取副本，改画面的用例
+    # （如涂黑目标）不会污染缓存
+    global _BASE_IMAGE
+    if _BASE_IMAGE is None:
+        fixture = Path(__file__).parent / 'fixtures/distant_realm_elements.png'
+        crop = cv2.cvtColor(cv2.imdecode(np.fromfile(fixture, dtype=np.uint8), cv2.IMREAD_COLOR),
+                           cv2.COLOR_BGR2RGB)
+        image = np.zeros((720, 1280, 3), dtype=np.uint8)
+        image[150:460, 300:1000] = crop
+        _BASE_IMAGE = image
+    return _BASE_IMAGE.copy()
 
 
 def configured_rules():
@@ -59,8 +67,10 @@ def configured_rules():
 
 
 class RealmMultiScaleTests(unittest.TestCase):
-    def tearDown(self):
-        set_roi_match_padding(0)
+    def setUp(self):
+        # padding 无 getter，0 是其默认值；用 addCleanup 注册还原，
+        # setUp 中途失败时也保证全局 padding 不残留到后续用例
+        self.addCleanup(set_roi_match_padding, 0)
 
     def test_all_seven_visible_elements_match_at_correct_locations(self):
         for padding in (0, 2):

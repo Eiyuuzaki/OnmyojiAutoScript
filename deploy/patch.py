@@ -4,6 +4,23 @@ import re
 from deploy.logger import logger
 
 
+def _atomic_write(file, content):
+    """同目录临时文件 + os.replace 原子写入：中断/写失败时原文件保持完整，
+    不会把第三方依赖文件截断成半截内容。"""
+    tmp = f'{file}.oas_tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(content)
+        os.replace(tmp, file)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def patch_trust_env(file):
     """
     People use proxies, but they never realize that proxy software leaves a
@@ -16,22 +33,27 @@ def patch_trust_env(file):
     Alas.
 
     Returns:
-        bool: If patched.
+        bool: True if the file is confirmed in patched state (patched now
+        or already patched); False if the file is missing or no trust_env
+        assignment was found. Write errors propagate as exceptions.
     """
     if os.path.exists(file):
         with open(file, 'r', encoding='utf-8') as f:
             content = f.read()
         if re.search('self.trust_env = True', content):
             content = re.sub('self.trust_env = True', 'self.trust_env = False', content)
-            with open(file, 'w', encoding='utf-8') as f:
-                f.write(content)
+            _atomic_write(file, content)
             logger.info(f'{file} trust_env patched')
+            return True
         elif re.search('self.trust_env = False', content):
             logger.info(f'{file} trust_env already patched')
+            return True
         else:
             logger.info(f'{file} trust_env not found')
+            return False
     else:
         logger.info(f'{file} trust_env no need to patch')
+        return False
 
 
 def check_running_directory():
@@ -90,26 +112,31 @@ def patch_uiautomator2():
     else:
         logger.info(f'{init_file} minicap_urls no need to patch')
 
-    # Patch appdir
+    # Patch appdir: anchor at line start, horizontal whitespace only, and
+    # replace just the first assignment — a greedy unanchored pattern can
+    # match unrelated text or over-replace on other uiautomator2 versions
     if os.path.exists(cache_dir):
-        res = re.search(r'appdir ?=(.*)\n', content)
+        appdir_pattern = re.compile(r'^([ \t]*)appdir[ \t]*=([^\r\n]*)', re.MULTILINE)
+        res = appdir_pattern.search(content)
         if res:
-            prev = res.group(1).strip()
+            prev = res.group(2).strip()
             if prev == appdir:
                 logger.info(f'{init_file} appdir already patched')
             else:
-                content = re.sub(r'appdir ?=.*\n', f'appdir = {appdir}\n', content)
-                modified = True
-                logger.info(f'{init_file} appdir patched')
+                content, count = appdir_pattern.subn(
+                    lambda m: f'{m.group(1)}appdir = {appdir}', content, count=1)
+                if count:
+                    modified = True
+                    logger.info(f'{init_file} appdir patched')
         else:
             logger.info(f'{init_file} appdir not found')
     else:
         logger.info('uiautomator2cache is not installed skip patching')
 
-    # Save file
+    # Save file atomically: a truncated uiautomator2/init.py would break
+    # every subsequent import
     if modified:
-        with open(init_file, 'w', encoding='utf-8') as f:
-            f.write(content)
+        _atomic_write(init_file, content)
         logger.info(f'{init_file} content saved')
 
 

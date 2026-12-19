@@ -27,10 +27,11 @@ OTHER_ENTRANCES = ('COLLECTION', 'TRAVEL', 'TEAM', 'MALL', 'DAILY', 'FRIENDS',
 
 class SharedGuildMaskTests(unittest.TestCase):
     def setUp(self):
-        apply_theme(ThemeType.COSTUME_THEME_DEFAULT)
-        set_roi_match_padding(0)
-
-    def tearDown(self):
+        # 主题无 getter、apply_theme(DEFAULT) 是导入时捕获的原始规则
+        # 深拷贝重置（即权威的还原方式）；用 addCleanup 注册保证
+        # setUp 中途失败时也还原全局主题与 ROI padding
+        self.addCleanup(apply_theme, ThemeType.COSTUME_THEME_DEFAULT)
+        self.addCleanup(set_roi_match_padding, 0)
         apply_theme(ThemeType.COSTUME_THEME_DEFAULT)
         set_roi_match_padding(0)
 
@@ -128,7 +129,9 @@ class SharedGuildMaskTests(unittest.TestCase):
             self.assertEqual(ref.method, 'Masked template matching')
             self.assertIsNotNone(ref.mask)
             self.assertTrue(all(t.action is ref for t in transitions))
-            self.assertTrue(ref.match(self.frame('open')))
+            # 匹配走克隆规则：直接对全局共享资产 ref.match() 会改写其
+            # roi_front/匹配缓存，污染后续用例的输入位置
+            self.assertTrue(self.rule().match(self.frame('open')))
 
 
 if __name__ == '__main__':
