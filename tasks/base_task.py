@@ -98,47 +98,49 @@ class BaseTask(GlobalGameAssets, CostumeBase):
         logger.info('Invitation appearing')
         invite_type = self.config.global_game.emergency.friend_invitation
         detect_record = self.device.detect_record
-        match invite_type:
-            case FriendInvitation.ACCEPT:
-                logger.info(f"Accept friend invitation")
-                click_button = self.I_G_ACCEPT
-            case FriendInvitation.REJECT:
-                logger.info(f"Reject friend invitation")
-                click_button = self.I_G_REJECT
-            case FriendInvitation.ONLY_JADE:
-                # 勾协
-                logger.info(f"Only accept jade invitation")
-                if self.appear(self.I_G_JADE):
+        try:
+            match invite_type:
+                case FriendInvitation.ACCEPT:
+                    logger.info(f"Accept friend invitation")
                     click_button = self.I_G_ACCEPT
-                else:
+                case FriendInvitation.REJECT:
+                    logger.info(f"Reject friend invitation")
+                    click_button = self.I_G_REJECT
+                case FriendInvitation.ONLY_JADE:
+                    # 勾协
+                    logger.info(f"Only accept jade invitation")
+                    if self.appear(self.I_G_JADE):
+                        click_button = self.I_G_ACCEPT
+                    else:
+                        click_button = self.I_G_IGNORE
+                case FriendInvitation.JADE_AND_FOOD:
+                    # 如果是接受勾协和粮协
+                    logger.info(f"Accept jade and food invitation")
+                    if self.appear(self.I_G_JADE) or self.appear(self.I_G_CAT_FOOD) or self.appear(self.I_G_DOG_FOOD):
+                        click_button = self.I_G_ACCEPT
+                    else:
+                        click_button = self.I_G_IGNORE
+                case FriendInvitation.IGNORE:
+                    # 如果是忽略
+                    logger.info(f"Ignore friend invitation")
                     click_button = self.I_G_IGNORE
-            case FriendInvitation.JADE_AND_FOOD:
-                # 如果是接受勾协和粮协
-                logger.info(f"Accept jade and food invitation")
-                if self.appear(self.I_G_JADE) or self.appear(self.I_G_CAT_FOOD) or self.appear(self.I_G_DOG_FOOD):
-                    click_button = self.I_G_ACCEPT
-                else:
-                    click_button = self.I_G_IGNORE
-            case FriendInvitation.IGNORE:
-                # 如果是忽略
-                logger.info(f"Ignore friend invitation")
-                click_button = self.I_G_IGNORE
-            case _:
-                raise ScriptError(f'Unknown friend invitation type: {invite_type}')
-        if not click_button:
-            raise ScriptError(f'Unknown click button type: {invite_type}')
-        invite_timer = Timer(60).start()
-        while 1:
-            self.device.screenshot()
-            if not self.appear(target=click_button):
-                logger.info('Deal with invitation done')
-                break
-            if invite_timer.reached():
-                raise GameStuckError('Deal with invitation timeout')
-            if self.appear_then_click(click_button, interval=0.8):
-                continue
-        # 有的时候长战斗 点击后会取消战斗状态
-        self.device.detect_record = detect_record
+                case _:
+                    raise ScriptError(f'Unknown friend invitation type: {invite_type}')
+            if not click_button:
+                raise ScriptError(f'Unknown click button type: {invite_type}')
+            invite_timer = Timer(60).start()
+            while 1:
+                self.device.screenshot()
+                if not self.appear(target=click_button):
+                    logger.info('Deal with invitation done')
+                    break
+                if invite_timer.reached():
+                    raise GameStuckError('Deal with invitation timeout')
+                if self.appear_then_click(click_button, interval=0.8):
+                    continue
+        finally:
+            # 有的时候长战斗 点击后会取消战斗状态
+            self.device.detect_record = detect_record
         # 如果接受邀请则立即执行悬赏任务
         if click_button == self.I_G_ACCEPT:
             self.set_next_run(task='WantedQuests', target=datetime.now().replace(microsecond=0))
@@ -185,8 +187,7 @@ class BaseTask(GlobalGameAssets, CostumeBase):
     def _interval_ready(self, name: str, interval: float = None) -> bool:
         """
         间隔门控：interval 为空时直接放行；否则确保同名计时器存在且 limit 一致，
-        计时器未到达时返回 False。新建计时器保持未启动状态（首次 reached() 为 True，
-        与原有各处重复实现的行为一致）。
+        计时器未启动时首次放行且不自动启动，命中后由调用方 reset() 开始节流。
         """
         if not interval:
             return True
@@ -195,6 +196,8 @@ class BaseTask(GlobalGameAssets, CostumeBase):
                 self.interval_timer[name] = Timer(interval)
         else:
             self.interval_timer[name] = Timer(interval)
+        if not self.interval_timer[name].started():
+            return True
         return self.interval_timer[name].reached()
 
     def appear(self,
@@ -222,7 +225,7 @@ class BaseTask(GlobalGameAssets, CostumeBase):
 
     def appear_then_click(self,
                           target: RuleImage | RuleGif | RuleOcr,
-                          action: Union[RuleClick, RuleLongClick] = None,
+                          action: Union[RuleClick, RuleLongClick, RuleImage, RuleOcr] = None,
                           interval: float = None,
                           threshold: float = None,
                           duration: float = None):
@@ -319,13 +322,13 @@ class BaseTask(GlobalGameAssets, CostumeBase):
                           wait_time: int = None) -> bool:
         """
         等待直到出现目标
-        :param wait_time: 等待时间，单位秒
+        :param wait_time: 等待时间，单位秒；0 表示不超时，None 表示 60 秒兜底且超时抛 GameStuckError，正数超时返回 False
         :param target:
         :param skip_first_screenshot:
         :return:
         """
         # 未指定 wait_time 时给一个总超时兜底，避免目标永不出现时永久挂死
-        wait_timer = Timer(60 if wait_time is None else wait_time).start()
+        wait_timer = None if wait_time == 0 else Timer(60 if wait_time is None else wait_time).start()
         while 1:
             if skip_first_screenshot:
                 skip_first_screenshot = False
@@ -333,6 +336,8 @@ class BaseTask(GlobalGameAssets, CostumeBase):
                 self.screenshot()
             if wait_timer and wait_timer.reached():
                 logger.warning(f"Wait until appear {target.name} timeout")
+                if wait_time is None:
+                    raise GameStuckError(f'Wait until appear {target.name} timeout')
                 return False
             if isinstance(target, (RuleImage, RuleGif)) and self.appear(target):
                 return True
@@ -461,13 +466,13 @@ class BaseTask(GlobalGameAssets, CostumeBase):
         不同与上面的wait_until_stable，这个将会匹配连续的两帧图片的特定区域
         @param rule:
         @param interval:
-        @param timeout:
+        @param timeout: 超时时间，单位秒；0 表示不超时，None 表示 60 秒兜底，超时返回 False、稳定返回 True
         @return:
         """
         if not isinstance(rule, RuleAnimate):
             rule = RuleAnimate(rule)
         # 未指定 timeout 时给总超时兜底，避免动画永不稳定时永久挂死
-        timeout_timer = Timer(60 if timeout is None else timeout).start()
+        timeout_timer = None if timeout == 0 else Timer(60 if timeout is None else timeout).start()
         while 1:
             self.screenshot()
 
@@ -478,11 +483,11 @@ class BaseTask(GlobalGameAssets, CostumeBase):
             if stable:
                 if interval:
                     self.interval_timer[rule.name].reset()
-                break
+                return True
 
-            if timeout_timer.reached():
+            if timeout_timer and timeout_timer.reached():
                 logger.warning(f'Wait_animate_stable({rule}) timeout')
-                break
+                return False
 
     def swipe(self, swipe: RuleSwipe, interval: float = None) -> None:
         """
@@ -569,7 +574,7 @@ class BaseTask(GlobalGameAssets, CostumeBase):
 
     def ocr_appear_click(self,
                          target: RuleOcr,
-                         action: Union[RuleClick, RuleLongClick] = None,
+                         action: Union[RuleClick, RuleLongClick, RuleImage, RuleOcr] = None,
                          interval: float = None,
                          duration: float = None,
                          exact: bool = False) -> bool:
@@ -588,16 +593,21 @@ class BaseTask(GlobalGameAssets, CostumeBase):
             return False
 
         if action:
-            # ocr_appear 已做过 interval 门控并在命中后重置计时器，这里直接点击，
-            # 不再经 self.click 二次门控，避免命中却跳过点击
-            x, y = action.coord()
             if isinstance(action, RuleLongClick):
+                x, y = action.coord()
                 if duration is None:
-                    self.device.long_click(x, y, duration=action.duration / 1000, control_name=target.name)
+                    self.device.long_click(x, y, duration=action.duration / 1000, control_name=action.name)
                 else:
-                    self.device.long_click(x, y, duration=duration / 1000, control_name=target.name)
+                    self.device.long_click(x, y, duration=duration / 1000, control_name=action.name)
             elif isinstance(action, RuleClick):
-                self.device.click(x, y, control_name=target.name)
+                x, y = action.coord()
+                self.device.click(x, y, control_name=action.name)
+            elif isinstance(action, (RuleImage, RuleOcr)):
+                x, y = action.coord()
+                self.device.click(x, y, control_name=action.name)
+            else:
+                logger.warning(f'ocr_appear_click unknown action type: {type(action).__name__}')
+                return False
         else:
             x, y = target.coord()
             self.device.click(x=x, y=y, control_name=target.name)
