@@ -4,6 +4,7 @@ from functools import wraps
 from module.logger import logger
 from module.atom.image import RuleImage
 from module.atom.ocr import RuleOcr
+from module.base.timer import Timer
 
 from tasks.Component.GeneralBattle.battle_wait import (
     BattleWait, battle_wait_strategy, battle_wait_options,
@@ -35,7 +36,16 @@ class Battle(BattleWait):
         Returns:
             在战斗中就返回
         """
+        def try_click_fire(button) -> bool:
+            if isinstance(button, RuleOcr):
+                return self.ocr_appear_click(button, interval=2)
+            if isinstance(button, RuleImage):
+                return self.appear_then_click(button, interval=2)
+            return False
+
         click_times, max_times = 0, random.randint(4, 8)
+        # 总超时兜底：checks 永不出现时 click_times 不增长，单靠次数上限无法退出
+        fire_timer = Timer(120).start()
         while 1:
             self.screenshot()
             if self.is_in_battle(False):
@@ -43,16 +53,15 @@ class Battle(BattleWait):
             if click_times >= max_times:
                 logger.warning(f'Climb {self.climb_type} cannot enter, maybe already end, try next')
                 return False
+            if fire_timer.reached():
+                logger.warning(f'Climb {self.climb_type} cannot enter, start fire timeout, try next')
+                return False
             if (self.appear_then_click(self.I_UI_CONFIRM_SAMLL, interval=1) or
                     self.appear_then_click(self.I_UI_CONFIRM, interval=1)):
                 continue
             if any([self.appear(check, interval=1) for check in checks]):
                 for button in buttons:
-                    if isinstance(button, RuleOcr) and self.ocr_appear_click(button, interval=2):
-                        click_times += 1
-                        logger.info(f'Try click fire, remain times[{max_times - click_times}]')
-                        continue
-                    if isinstance(button, RuleImage) and self.appear_then_click(button, interval=2):
+                    if try_click_fire(button):
                         click_times += 1
                         logger.info(f'Try click fire, remain times[{max_times - click_times}]')
                         continue

@@ -6,14 +6,13 @@ import random
 import difflib
 from time import sleep
 
-import cv2
 from module.base.timer import Timer
 
 from module.base.utils import get_color, color_similar
+from module.exception import GameStuckError
 from tasks.base_task import BaseTask
 from tasks.Component.GeneralBattle.config_general_battle import GreenMarkType, GreenMarkEnum, GeneralBattleConfig
 from tasks.Component.GeneralBattle.assets import GeneralBattleAssets
-from tasks.Component.GeneralBattle.config_general_battle import GreenMarkType, GreenMarkEnum, GeneralBattleConfig
 from tasks.Component.GeneralBuff.config_buff import BuffClass
 from tasks.Component.GeneralBuff.general_buff import GeneralBuff
 from tasks.Component.GeneralBattle.battle_wait import BattleWait
@@ -26,7 +25,7 @@ class GeneralBattle(BattleWait, GeneralBuff):
     使用这个通用的战斗必须要求这个任务的config有config_general_battle
     """
 
-    def run_general_battle(self, config: GeneralBattleConfig = None, buff: BuffClass or list[BuffClass] = None) -> bool:
+    def run_general_battle(self, config: GeneralBattleConfig = None, buff: BuffClass | list[BuffClass] | None = None) -> bool:
         """
         运行脚本
         :return:
@@ -45,10 +44,7 @@ class GeneralBattle(BattleWait, GeneralBuff):
             self.green_mark(config.green_enable, config.green_mark)
         # 战中设置
         win = self.battle_wait(random_click_swipt_enable=config.random_click_swipt_enable)
-        if win:
-            return True
-        else:
-            return False
+        return bool(win)
 
     def battle_before(self, buff: BuffClass | list[BuffClass], config: GeneralBattleConfig, timeout: float = 5) -> bool:
         """战斗前设置
@@ -85,44 +81,58 @@ class GeneralBattle(BattleWait, GeneralBuff):
         :param config:
         :return:
         """
+        if config is None:
+            config = GeneralBattleConfig()
         # 如果没有锁定队伍那么在点击准备后才退出的,退四的话就直接退出
         if not config.lock_team_enable and not exit_four:
             # 点击准备按钮
             self.wait_until_appear(self.I_PREPARE_HIGHLIGHT, wait_time=5)
+            prepare_timer = Timer(60).start()
             while 1:
                 self.screenshot()
                 if self.appear_then_click(self.I_PREPARE_HIGHLIGHT, interval=1.5):
                     continue
                 if not (self.appear(self.I_PRESET) or self.appear(self.I_PRESET_WIT_NUMBER)):
                     break
+                if prepare_timer.reached():
+                    raise GameStuckError('Run general battle back: click prepare timeout')
             logger.info(f"Click {self.I_PREPARE_HIGHLIGHT.name}")
 
         # 点击返回
+        exit_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if self.appear_then_click(self.I_EXIT, interval=1.5):
                 continue
             if self.appear(self.I_UI_CONFIRM):
                 break
+            if exit_timer.reached():
+                raise GameStuckError('Run general battle back: click exit timeout')
         logger.info(f"Click {self.I_EXIT.name}")
 
         # 点击返回确认
+        confirm_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if self.appear_then_click(self.I_UI_CONFIRM, interval=1.5):
                 continue
             if self.appear(self.I_FALSE):
                 break
+            if confirm_timer.reached():
+                raise GameStuckError('Run general battle back: click confirm timeout')
         logger.info(f"Click {self.I_UI_CONFIRM.name}")
 
         # 点击失败确认
         self.wait_until_appear(self.I_FALSE)
+        false_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if self.appear_then_click(self.I_FALSE, interval=1.5):
                 continue
             if not self.appear(self.I_FALSE):
                 break
+            if false_timer.reached():
+                raise GameStuckError('Run general battle back: click false timeout')
         logger.info(f"Click {self.I_FALSE.name}")
 
         return True
@@ -140,14 +150,18 @@ class GeneralBattle(BattleWait, GeneralBuff):
 
         # 点击返回
         logger.info(f"Click {self.I_EXIT.name}")
+        exit_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if self.appear_then_click(self.I_EXIT, interval=1.5):
                 continue
             if self.appear(self.I_UI_CONFIRM):
                 break
+            if exit_timer.reached():
+                raise GameStuckError('Exit battle: click exit timeout')
 
         # 点击返回确认
+        confirm_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if self.appear_then_click(self.I_UI_CONFIRM, interval=1.5):
@@ -156,6 +170,8 @@ class GeneralBattle(BattleWait, GeneralBuff):
                 continue
             if not self.appear(self.I_EXIT):
                 break
+            if confirm_timer.reached():
+                raise GameStuckError('Exit battle: click confirm timeout')
 
         return True
 
@@ -173,8 +189,12 @@ class GeneralBattle(BattleWait, GeneralBuff):
         # 战斗过程 随机点击和滑动 防封
         logger.info("Start battle process")
         win: bool = False
+        # 总超时兜底：合法长战斗给足时间，只防战斗永不结束时永久挂死
+        battle_timer = Timer(600).start()
         while 1:
             self.screenshot()
+            if battle_timer.reached():
+                raise GameStuckError('Battle wait timeout')
             # 如果出现赢 就点击, 第二个是针对封魔的图片
             if self.appear(self.I_WIN, threshold=0.8) or self.appear(self.I_DE_WIN):
                 logger.info("Battle result is win")
@@ -204,8 +224,11 @@ class GeneralBattle(BattleWait, GeneralBuff):
 
         # 再次确认战斗结果
         logger.info("Reconfirm the results of the battle")
+        reconfirm_timer = Timer(60).start()
         while 1:
             self.screenshot()
+            if reconfirm_timer.reached():
+                raise GameStuckError('Battle reconfirm timeout')
             if win:
                 # 点击赢了
                 action_click = random.choice([self.C_WIN_1, self.C_WIN_2, self.C_WIN_3])
@@ -226,8 +249,11 @@ class GeneralBattle(BattleWait, GeneralBuff):
                 logger.info("There is no reward, Exit battle")
                 return win
         logger.info("Get reward")
+        reward_timer = Timer(60).start()
         while 1:
             self.screenshot()
+            if reward_timer.reached():
+                raise GameStuckError('Get reward timeout')
 
             if self.appear(self.I_OVER_GHOST):
                 self.click(self.I_OVER_GHOST)
@@ -265,14 +291,25 @@ class GeneralBattle(BattleWait, GeneralBuff):
         第二版战斗等待，参考 Orochi 和 Secret 的优化版本。
         :return: 胜利返回 True，失败返回 False
         """
-        # 统一点击名称，防止 GameTooManyClickError 误报
+        # 统一点击名称，防止 GameTooManyClickError 误报；资产对象是共享的，
+        # 必须在结束时恢复原名称，避免跨任务污染
+        reward_names = (self.C_REWARD_1.name, self.C_REWARD_2.name, self.C_REWARD_3.name)
         self.C_REWARD_1.name, self.C_REWARD_2.name, self.C_REWARD_3.name = 'C_REWARD', 'C_REWARD', 'C_REWARD'
+        try:
+            return self._battle_wait_v2_run(random_click_swipt_enable)
+        finally:
+            self.C_REWARD_1.name, self.C_REWARD_2.name, self.C_REWARD_3.name = reward_names
+
+    def _battle_wait_v2_run(self, random_click_swipt_enable: bool) -> bool:
         self.device.stuck_record_add('BATTLE_STATUS_S')
         self.device.click_record_clear()
 
         logger.info("Start battle process")
+        battle_timer = Timer(600).start()
         while 1:
             self.screenshot()
+            if battle_timer.reached():
+                raise GameStuckError('Battle wait v2 timeout')
             # 出现赢的鼓，点击直到消失
             if self.appear_then_click(self.I_WIN, interval=0.8):
                 continue
@@ -337,12 +374,16 @@ class GeneralBattle(BattleWait, GeneralBuff):
             return
         logger.info("Green is enable")
         self.device.screenshot_interval_set()
-        match green_mark_type:
-            case GreenMarkEnum.CHOOSE:
-                self.green_mark_choose(mark_mode)
-            case GreenMarkEnum.NAME:
-                self.green_mark_name(green_mark_name)
-        self.device.screenshot_interval_set('combat')
+        try:
+            match green_mark_type:
+                case GreenMarkEnum.CHOOSE:
+                    self.green_mark_choose(mark_mode)
+                case GreenMarkEnum.NAME:
+                    self.green_mark_name(green_mark_name)
+                case _:
+                    logger.warning(f'Unknown green mark type: {green_mark_type!r}')
+        finally:
+            self.device.screenshot_interval_set('combat')
 
     def green_mark_choose(self, mark_mode: GreenMarkType = GreenMarkType.GREEN_MAIN):
         x, y = None, None
@@ -365,10 +406,18 @@ class GeneralBattle(BattleWait, GeneralBuff):
             case GreenMarkType.GREEN_MAIN:
                 x, y = self.C_GREEN_MAIN.coord()
                 logger.info("Green main")
+            case _:
+                logger.warning(f'Unknown green mark mode: {mark_mode!r}')
+        if x is None or y is None:
+            logger.warning('Green mark coordinate is None, skip click')
+            return
+        prepare_timer = Timer(30).start()
         while 1:
             self.screenshot()
             if not self.appear(self.I_PREPARE_HIGHLIGHT):
                 break
+            if prepare_timer.reached():
+                raise GameStuckError('Green mark: wait prepare disappear timeout')
         if self.appear_then_click(self.I_LOCAL):
             time.sleep(0.3)
         self.device.click(x, y)
@@ -387,8 +436,8 @@ class GeneralBattle(BattleWait, GeneralBuff):
                 if similarity > best['similarity']:
                     x = self.O_GREEN_MARK_AREA.roi[0] + ret.box[0, 0] + 5
                     y = self.O_GREEN_MARK_AREA.roi[1] + ret.box[0, 1] + 30
-                    x = 1280 if x > 1280 else x
-                    y = 720 if y > 720 else y
+                    x = max(0, min(1279, int(x)))
+                    y = max(0, min(719, int(y)))
                     best = {'name': ret.ocr_text, 'x': x, 'y': y, 'similarity': similarity}
             if best['similarity'] > 0.5:
                 logger.info(f'Green name success, text: {best["name"]}[{best["similarity"]:.2f}]')
@@ -410,6 +459,7 @@ class GeneralBattle(BattleWait, GeneralBuff):
 
         logger.info("Preset is enable")
         # 点击预设按钮
+        preset_timer = Timer(60).start()
         while 1:
             self.screenshot()
 
@@ -418,6 +468,8 @@ class GeneralBattle(BattleWait, GeneralBuff):
             # 首个队伍没有满足5个式神，未出现预设按钮的情况下跳出循环
             if self.appear(self.I_PRESENT_LESS_THAN_5):
                 break
+            if preset_timer.reached():
+                raise GameStuckError('Switch preset: click preset button timeout')
             if self.appear_then_click(self.I_PRESET, threshold=0.8, interval=1):
                 continue
             if self.appear_then_click(self.I_PRESET_WIT_NUMBER, threshold=0.8, interval=1):
@@ -430,63 +482,44 @@ class GeneralBattle(BattleWait, GeneralBuff):
                 continue
         logger.info("Click preset button")
 
-        def get_unselect_color(tmp1, tmp2, tmp3, size):
-            # 获取未选择分组的颜色，3组之中必定存在两个颜色相似
-            # area 参数格式是（x1,y1,x2,y2）
-            color_1 = get_color(self.device.image,
-                                (tmp1.roi_back[0], tmp1.roi_back[1],
-                                 tmp1.roi_back[0] + size[0], tmp1.roi_back[1] + size[1]))
-            color_2 = get_color(self.device.image,
-                                (tmp2.roi_back[0], tmp2.roi_back[1],
-                                 tmp2.roi_back[0] + size[0], tmp2.roi_back[1] + size[1]))
-            color_3 = get_color(self.device.image,
-                                (tmp3.roi_back[0], tmp3.roi_back[1],
-                                 tmp3.roi_back[0] + size[0], tmp3.roi_back[1] + size[1]))
+        def get_preset_click(prefix: str, number: int):
+            # 资产不存在时 getattr 返回 None（__getattribute__ 会先抛 AttributeError 使兜底不可达）
+            click = getattr(self, f'{prefix}_{number}', None)
+            if click is None:
+                logger.warning(f'Preset asset {prefix}_{number} not found, fallback to {prefix}_1')
+                click = getattr(self, f'{prefix}_1')
+            return click
 
-            if color_similar(color_1, color_2):
-                return color_1
-            if color_similar(color_2, color_3):
-                return color_2
-            return color_3
+        def select_preset(click, color_size, unselected_color, label: str):
+            select_timer = Timer(30).start()
+            while True:
+                self.screenshot()
+                # roi_back 格式为 (x, y, w, h)，color_size 是取色区域的宽高
+                color_tmp = get_color(self.device.image,
+                                      (click.roi_back[0], click.roi_back[1], click.roi_back[0] + color_size[0],
+                                       click.roi_back[1] + color_size[1]))
+                if color_similar(color_tmp, unselected_color):
+                    if select_timer.reached():
+                        raise GameStuckError(f'Switch preset: select {label} timeout')
+                    self.click(click, interval=0.2)
+                    continue
+                break
 
         # 选择预设组
-        tmp = self.__getattribute__("C_PRESET_GROUP_" + str(preset_group))
-        if tmp is None:
-            tmp = self.C_PRESET_GROUP_1
+        tmp = get_preset_click('C_PRESET_GROUP', preset_group)
         color_size = [self.C_PRESET_GROUP_1.roi_back[2],
                       self.C_PRESET_GROUP_1.roi_back[3]]
-        # unselected_color = get_unselect_color(self.C_PRESET_GROUP_1, self.C_PRESET_GROUP_2, self.C_PRESET_GROUP_3, size=color_size)
         # 考虑到有些预设组没有预设，所以这里取一个比较固定的颜色
         unselected_color = (224.9, 208.3, 187.4)
-        while True:
-            self.screenshot()
-            color_tmp = get_color(self.device.image,
-                                  (tmp.roi_back[0], tmp.roi_back[1], tmp.roi_back[0] + color_size[0],
-                                   tmp.roi_back[1] + color_size[1]))
-            if color_similar(color_tmp, unselected_color):
-                self.click(tmp, interval=0.2)
-                continue
-            break
-
+        select_preset(tmp, color_size, unselected_color, 'preset group')
         logger.info("Select preset group")
 
         # 选择预设的队伍
         time.sleep(0.5)
-        tmp = self.__getattribute__("C_PRESET_TEAM_" + str(preset_team))
-        if tmp is None:
-            tmp = self.C_PRESET_TEAM_1
+        tmp = get_preset_click('C_PRESET_TEAM', preset_team)
         color_size = [5, 5]
-        # unselected_color = get_unselect_color(self.C_PRESET_TEAM_1, self.C_PRESET_TEAM_2, self.C_PRESET_TEAM_3, size=color_size )
         unselected_color = (216.8, 185.0, 146.8)
-        while True:
-            self.screenshot()
-            color_tmp = get_color(self.device.image,
-                                  (tmp.roi_back[0], tmp.roi_back[1], tmp.roi_back[0] + color_size[0],
-                                   tmp.roi_back[1] + color_size[1]))
-            if color_similar(color_tmp, unselected_color):
-                self.click(tmp, interval=0.2)
-                continue
-            break
+        select_preset(tmp, color_size, unselected_color, 'preset team')
 
         self.click(tmp)
         logger.info("Select preset team")
@@ -496,17 +529,17 @@ class GeneralBattle(BattleWait, GeneralBuff):
         click_timer = Timer(10).start()
         while 1:
             self.screenshot()
-            if click_timer.reached():
-                logger.warning("Switch preset failure")
             if not self.appear(self.I_PRESET_ENSURE):
                 break
+            if click_timer.reached():
+                raise GameStuckError('Switch preset failure: ensure timeout')
             if self.appear_then_click(self.I_PRESET_ENSURE, threshold=0.8, interval=1):
                 continue
         logger.info("Click preset ensure")
         return None
 
     def random_click_swipt(self):
-        if 0 <= random.randint(0, 500) <= 3:  # 百分之4的概率
+        if random.random() < 0.04:  # 百分之4的概率
             rand_type = random.randint(0, 2)
             match rand_type:
                 case 0:
@@ -566,7 +599,7 @@ class GeneralBattle(BattleWait, GeneralBuff):
         else:
             return False
 
-    def check_take_over_battle(self, is_screenshot: bool, config: GeneralBattleConfig) -> bool or None:
+    def check_take_over_battle(self, is_screenshot: bool, config: GeneralBattleConfig) -> bool | None:
         """
         中途接入战斗，并且接管
         :return:  赢了返回True， 输了返回False, 不是在战斗中返回None
@@ -586,12 +619,15 @@ class GeneralBattle(BattleWait, GeneralBuff):
         :param unlock_image:
         :return:
         """
+        lock_timer = Timer(60).start()
         if enable:
             logger.info("Lock team")
             while 1:
                 self.screenshot()
                 if self.appear(lock_image):
                     break
+                if lock_timer.reached():
+                    raise GameStuckError('Check lock: lock team timeout')
                 if self.appear_then_click(unlock_image, interval=1):
                     continue
         else:
@@ -600,10 +636,12 @@ class GeneralBattle(BattleWait, GeneralBuff):
                 self.screenshot()
                 if self.appear(unlock_image):
                     break
+                if lock_timer.reached():
+                    raise GameStuckError('Check lock: unlock team timeout')
                 if self.appear_then_click(lock_image, interval=1):
                     continue
 
-    def check_and_open_buff(self, buff: BuffClass or list[BuffClass] = None):
+    def check_and_open_buff(self, buff: BuffClass | list[BuffClass] | None = None):
         """
         检测是否开启buff
         :param buff:
@@ -630,14 +668,21 @@ class GeneralBattle(BattleWait, GeneralBuff):
             BuffClass.EXP_100_CLOSE: (self.exp_100, False),
         }
         for b in buff:
-            func, is_open = match_method[b]
+            action = match_method.get(b)
+            if action is None:
+                logger.warning(f'Unknown buff: {b!r}, skip')
+                continue
+            func, is_open = action
             func(is_open)
             time.sleep(0.1)
         logger.info(f'Open buff success')
+        close_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if not self.appear(self.I_CLOUD):
                 break
+            if close_timer.reached():
+                raise GameStuckError('Check and open buff: close buff timeout')
             if self.appear_then_click(self.I_BUFF, interval=1):
                 continue
         self.ui_click_until_disappear(self.I_PREPARE_HIGHLIGHT, interval=0.8)
@@ -663,51 +708,6 @@ class GeneralBattle(BattleWait, GeneralBuff):
 
     def boss_mark_reset(self):
         self._boss_mark_flag = False
-
-
-if __name__ == '__main__':
-    from module.config.config import Config
-    from module.device.device import Device
-
-    c = Config('oas1')
-    d = Device(c)
-    t = GeneralBattle(c, d)
-    self = t
-    # t.check_buff([BuffClass.EXP_50, BuffClass.GOLD_50])
-
-    img = cv2.imread(r"E:\preset3.png")
-    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    self.device.image = img
-
-
-    def get_unselect_color(tmp1, tmp2, tmp3, size):
-        # 获取未选择分组的颜色，3组之中必定存在两个颜色相似
-        # area 参数格式是（x1,y1,x2,y2）
-        color_1 = get_color(self.device.image,
-                            (tmp1.roi_back[0], tmp1.roi_back[1],
-                             tmp1.roi_back[0] + size[0], tmp1.roi_back[1] + size[1]))
-        color_2 = get_color(self.device.image,
-                            (tmp2.roi_back[0], tmp2.roi_back[1],
-                             tmp2.roi_back[0] + size[0], tmp2.roi_back[1] + size[1]))
-        color_3 = get_color(self.device.image,
-                            (tmp3.roi_back[0], tmp3.roi_back[1],
-                             tmp3.roi_back[0] + size[0], tmp3.roi_back[1] + size[1]))
-
-        if color_similar(color_1, color_2):
-            return color_1
-        if color_similar(color_2, color_3):
-            return color_2
-        return color_3
-
-
-    color_size = [self.C_PRESET_GROUP_1.roi_back[2],
-                  self.C_PRESET_GROUP_1.roi_back[3]]
-    unselected_color = get_unselect_color(self.C_PRESET_GROUP_1, self.C_PRESET_GROUP_2, self.C_PRESET_GROUP_3,
-                                          size=color_size)
-    color_size = [5, 5]
-    unselected_color = get_unselect_color(self.C_PRESET_TEAM_1, self.C_PRESET_TEAM_2, self.C_PRESET_TEAM_3,
-                                          size=color_size
-                                          )
 
 
 def run_task_or_default_general_battle(task) -> bool:
