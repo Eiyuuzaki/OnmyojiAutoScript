@@ -6,7 +6,7 @@ from datetime import timedelta, datetime, time
 from cached_property import cached_property
 
 from tasks.GameUi.game_ui import GameUi
-from tasks.GameUi.page import page_main, page_team
+from tasks.GameUi.page import page_team
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
 from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig
 from tasks.Component.GeneralRoom.general_room import GeneralRoom
@@ -22,16 +22,15 @@ from module.base.timer import Timer
 class ScriptTask(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, NianAssets):
 
     def run(self) -> None:
-        def cd_exit(cd: timedelta=False):
+        def cd_exit(cd: timedelta | None = None):
             logger.warning(f'Nian in CD {cd}')
-            if cd is False:
+            if cd is None:
                 self.set_next_run(task='Nian', success=False, finish=True)
                 raise TaskEnd('Nian')
             next_run = datetime.now() + cd
             self.set_next_run(task='Nian', success=False, finish=False, target=next_run)
             raise TaskEnd('Nian')
 
-        self.goto_page(page_team)
         con = self.config.nian.nian_config
 
         # 进入
@@ -42,7 +41,11 @@ class ScriptTask(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, NianAssets):
             cd_exit(cd)
         # 但是这个时候还不一定可以完全判断有没有进入cd
         cd_count = 0
+        enter_timeout = Timer(60).start()
         while 1:
+            if enter_timeout.reached():
+                logger.warning('Nian: entering matchmaking timed out')
+                cd_exit()
             self.screenshot()
             if self.appear(self.I_N_WAITING):
                 break
@@ -74,7 +77,7 @@ class ScriptTask(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, NianAssets):
                         buff.append(BuffClass.GOLD_50)
                     if con.buff_gold_100_click:
                         buff.append(BuffClass.GOLD_100)
-                    if buff is []:
+                    if not buff:
                         buff = None
                     self.run_general_battle(config=self.battle_config, buff=buff)
                     # 打完后返回庭院，记得关闭buff
@@ -100,7 +103,11 @@ class ScriptTask(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, NianAssets):
 
             if check_timer.reached():
                 logger.warning('Nian match timeout')
+                exit_timeout = Timer(60).start()
                 while 1:
+                    if exit_timeout.reached():
+                        logger.warning('Nian: leaving matchmaking timed out')
+                        break
                     self.screenshot()
                     if not self.appear(self.I_N_WAITING):
                         break
@@ -120,26 +127,27 @@ class ScriptTask(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, NianAssets):
         self.set_next_run(task='Nian', success=True, finish=False)
         raise TaskEnd('Nian')
 
-    def check_cd(self) -> False or timedelta:
+    def check_cd(self) -> timedelta | None:
         """
         检查是否在冷却中,
-        :return: 如果是冷却中, 返回剩余时间, 否则返回False
+        :return: 如果是冷却中, 返回剩余时间, 否则返回None
+                 冷却时间解析失败时记录错误，并回退到 4 小时冷却
         """
         self.screenshot()
         if not self.appear(self.I_N_CHECK):
-            return False
+            return None
         if not self.ocr_appear(self.O_N_BATTLE_AGAIN):
-            return False
+            return None
         # 可以判断是在冷却了
         result = self.O_N_CD.ocr(self.device.image)
         if not isinstance(result, str):
             logger.error(f'OCR error {result}')
-            return False
+            return None
         try:
-            result = re.search(r'(\d+)时(\d+)分后可', result)
-            time_delta = timedelta(hours=int(result.group(1)), minutes=int(result.group(2)))
-        except Exception as e:
-            logger.error(f'{e} {result}')
+            match = re.search(r'(\d+)时(\d+)分后可', result)
+            time_delta = timedelta(hours=int(match.group(1)), minutes=int(match.group(2)))
+        except (AttributeError, ValueError, TypeError, OverflowError) as e:
+            logger.error(f'Nian cooldown parse failed for {result!r}: {e}; using 4-hour fallback')
             time_delta = timedelta(hours=4)
         return time_delta
 

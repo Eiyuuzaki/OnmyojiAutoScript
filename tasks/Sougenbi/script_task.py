@@ -11,7 +11,8 @@ from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
 from tasks.GameUi.game_ui import GameUi
 from tasks.GameUi.page import page_main, page_soul_zones, page_shikigami_records
 from module.logger import logger
-from module.exception import TaskEnd
+from module.base.timer import Timer
+from module.exception import GameStuckError, TaskEnd
 
 class ScriptTask(GeneralBattle, GameUi, SwitchSoul, SougenbiAssets):
 
@@ -42,7 +43,10 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, SougenbiAssets):
             self.run_switch_soul_by_name(con.switch_soul_config.group_name, con.switch_soul_config.team_name)
 
         self.goto_page(page_soul_zones)
+        enter_timeout = Timer(60).start()
         while 1:
+            if enter_timeout.reached():
+                raise GameStuckError('Sougenbi: entering Sougenbi timed out')
             self.screenshot()
             if self.appear(self.I_S_CHECK_SOUGENBI):
                 break
@@ -69,7 +73,10 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, SougenbiAssets):
             case _:
                 raise ValueError('Sougenbi class error')
         self.check_lock(con.general_battle_config.lock_team_enable, self.I_S_TEAM_LOCK, self.I_S_TEAM_UNLOCK)
+        select_timeout = Timer(60).start()
         while 1:
+            if select_timeout.reached():
+                raise GameStuckError('Sougenbi: selecting target timed out')
             self.screenshot()
             if self.appear(image_target):
                 break
@@ -77,7 +84,11 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, SougenbiAssets):
                 pass
 
         # 开始循环
+        # 总时长由 limit_time/limit_count 控制，用无进展超时拦截页面丢失等卡死
+        progress_timeout = Timer(300).start()
         while 1:
+            if progress_timeout.reached():
+                raise GameStuckError('Sougenbi: no battle progress for 300 seconds')
             self.screenshot()
 
             if not self.appear(self.I_S_CHECK_SOUGENBI):
@@ -93,16 +104,23 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, SougenbiAssets):
                 break
 
             # 点击挑战
+            challenge_timeout = Timer(60).start()
             while 1:
+                if challenge_timeout.reached():
+                    raise GameStuckError('Sougenbi: starting challenge timed out')
                 self.screenshot()
                 if self.appear_then_click(self.I_S_FIRE, interval=1):
                     pass
                 if not self.appear(self.I_S_FIRE):
                     self.run_general_battle(config=con.general_battle_config)
+                    progress_timeout.reset()
                     break
 
         # 回去到探索大世界
+        return_timeout = Timer(60).start()
         while 1:
+            if return_timeout.reached():
+                raise GameStuckError('Sougenbi: returning to exploration timed out')
             self.screenshot()
             if self.appear(self.I_CHECK_EXPLORATION):
                 break
