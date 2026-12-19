@@ -1,6 +1,7 @@
 # This Python file uses the following encoding: utf-8
 # copy from alas https://github.com/LmeSzinc/AzurLaneAutoScript
 import os
+import sys
 
 from deploy.config import DeployConfig, ExecutionError
 from deploy.logger import logger
@@ -88,6 +89,9 @@ class ProcessManager(DeployConfig):
         Args:
             name (str): Process name
         """
+        if sys.platform != 'win32':
+            logger.info(f'taskkill is Windows-only, skip killing {name} on {sys.platform}')
+            return
         logger.hr(f'Kill {name}', 1)
         failed = []
         for row in self.iter_process_by_name(name):
@@ -101,6 +105,9 @@ class ProcessManager(DeployConfig):
                 raise ExecutionError(f'Failed to kill processes: {still}')
 
     def process_kill(self):
+        if sys.platform != 'win32':
+            logger.info(f'taskkill is Windows-only, skip process_kill on {sys.platform}')
+            return
         logger.hr(f'Kill existing Alas', 0)
         names = ['oas.exe', 'python.exe', 'pythonw.exe']
         rows = list(self.iter_processes_by_names(names))

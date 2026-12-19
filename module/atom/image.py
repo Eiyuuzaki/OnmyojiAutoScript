@@ -411,12 +411,30 @@ class RuleImage(RuleImageMallResourceMixin):
         locations = np.where(results >= threshold)
         matches = []
         x0, y0 = effective_roi[:2]
-        for pt in zip(*locations[::-1]):  # (x, y) coordinates
-            score = results[pt[1], pt[0]]
-            # 得分, x, y, w, h
-            x = x0 + pt[0]
-            y = y0 + pt[1]
-            matches.append((score, x, y, mat.shape[1], mat.shape[0]))
+        if locations[0].size:
+            # 贪心 NMS：按 score 降序遍历，抑制与已保留点距离小于
+            # 模板宽/高一半的点（半径 (w-1)//2、(h-1)//2 严格小于一半），
+            # 最多保留 64 个，避免模板邻域内成千上万重叠点
+            scores = results[locations]
+            order = np.argsort(-scores)
+            ys = locations[0][order]
+            xs = locations[1][order]
+            scores = scores[order]
+            radius_x = (mat.shape[1] - 1) // 2
+            radius_y = (mat.shape[0] - 1) // 2
+            suppressed = np.zeros(results.shape, dtype=bool)
+            for score, y, x in zip(scores, ys, xs):
+                if suppressed[y, x]:
+                    continue
+                # 得分, x, y, w, h（全局坐标）
+                matches.append((score, x0 + x, y0 + y, mat.shape[1], mat.shape[0]))
+                if len(matches) >= 64:
+                    break
+                y1 = max(0, y - radius_y)
+                y2 = min(results.shape[0], y + radius_y + 1)
+                x1 = max(0, x - radius_x)
+                x2 = min(results.shape[1], x + radius_x + 1)
+                suppressed[y1:y2, x1:x2] = True
         return matches
 
     def match_all_any(self, image: np.array, threshold: float = None, roi: list = None, nms_threshold: float = 0.3) -> list[tuple]:

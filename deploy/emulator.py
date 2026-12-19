@@ -215,20 +215,30 @@ class VirtualBoxEmulator:
                 self._atomic_copy(adb, ori)
                 replaced.append((ori, bak))
         except Exception:
-            # 整组回滚已替换项，恢复到替换前状态后把失败如实抛出
+            # 整组回滚已替换项，恢复到替换前状态后把失败如实抛出。
+            # 回滚走 adb_recover(rollback=...)：成功项删除备份与记录
+            # （已恢复原状，陈旧记录会误导后续 recover），失败项保留
+            # 备份与记录；单项失败只记日志、不中断其余回滚
             for ori, bak in replaced:
                 try:
-                    self._atomic_copy(bak, ori)
+                    self.adb_recover(rollback={ori: bak})
                 except Exception as rollback_error:
                     logger.info(f'Rollback failed for {ori}: {rollback_error}')
             raise
 
-    def adb_recover(self):
-        """ Revert adb replacement """
+    def adb_recover(self, rollback=None):
+        """ Revert adb replacement
+
+        Args:
+            rollback (dict): Optional {ori: bak} mapping for in-process
+                rollback after a failed adb_replace; when given, only
+                those pairs are recovered and the backup path is taken
+                from the mapping instead of _find_backup.
+        """
         failures = []
-        for ori in self.adb_binary:
+        for ori in (self.adb_binary if rollback is None else rollback):
             logger.info(f'Recovering {ori}')
-            bak = self._find_backup(ori)
+            bak = self._find_backup(ori) if rollback is None else rollback[ori]
             if bak is None:
                 logger.info(f'No backup found for {ori}, skip')
                 continue

@@ -16,7 +16,7 @@ from oashya.tracker import Tracker
 from oashya.labels import label2id, CLASSINDEX as CI, id2name
 from oashya.utils import draw_tracks
 
-from module.exception import TaskEnd
+from module.exception import GameStuckError, TaskEnd
 from module.base.timer import Timer
 from module.logger import logger
 from module.exception import RequestHumanTakeover
@@ -265,7 +265,11 @@ class ScriptTask(GameUi, HyaSlave, SwitchOnmyoji):
         # 这里改成：在三个候选中选择稀有度最高的作为鬼王
         self._best_boss_button = None
         self._select_best_boss()
+        # 选鬼王后等 I_HTITLE 消失：120s 未进入战斗判卡死，避免无限循环
+        boss_select_timeout = Timer(120).start()
         while 1:
+            if boss_select_timeout.reached():
+                raise GameStuckError('Hyakkiyakou: boss selection did not finish within 120s')
             self.screenshot()
             if not self.appear(self.I_HTITLE):
                 break
@@ -285,7 +289,13 @@ class ScriptTask(GameUi, HyaSlave, SwitchOnmyoji):
         if self._config.debug_config.hya_show:
             self.debugger.show_start()
         try:
+            # 战斗无进展超时：I_CHECK_RUN 不出现或 freeze 持续时不 reset，
+            # 有正常决策动作（do_action 执行）时 reset；超时 break 走 finally 清理
+            battle_progress_timeout = Timer(600).start()
             while 1:
+                if battle_progress_timeout.reached():
+                    logger.error('Hyakkiyakou: no battle progress for 600s, exit battle loop')
+                    break
                 self.fast_screenshot(screenshot=self._config.debug_config.hya_screenshot_method)
                 if self.appear(self.I_HEND):
                     break
@@ -304,6 +314,7 @@ class ScriptTask(GameUi, HyaSlave, SwitchOnmyoji):
                     tracks = self.tracker(image=self.device.image, response=last_action)
                     last_action = self.agent.decision(tracks=tracks, state=self.slave_state, freeze=freeze)
                     self.do_action(last_action, state=self.slave_state)
+                    battle_progress_timeout.reset()
                 else:
                     # TODO freeze state
                     tracks = []

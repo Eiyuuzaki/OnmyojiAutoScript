@@ -106,6 +106,8 @@ class GitManager(DeployConfig):
             './.git/index.lock',
             './.git/HEAD.lock',
             './.git/refs/heads/master.lock',
+            f'./.git/refs/heads/{branch}.lock',
+            './.git/packed-refs.lock',
         ]:
             if os.path.exists(lock_file):
                 if _git_lock_is_stale(lock_file):

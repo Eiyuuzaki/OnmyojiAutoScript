@@ -160,6 +160,8 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RyouToppaAssets):
         success = True
         # 主循环总时长由 limit_time 控制，这里用无进展超时拦截记录图标缺失等卡死
         attack_progress_timeout = Timer(300).start()
+        # 全部区域持续失败时的 flush 周期计数：连续 3 个周期无成功进攻判卡死
+        failed_flush_cycles = 0
         while 1:
             if attack_progress_timeout.reached():
                 raise GameStuckError('Timed out without progress in the RyouToppa attack loop')
@@ -180,11 +182,19 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, RyouToppaAssets):
                 break
             # 进攻
             res = self.attack_area(area_index)
-            attack_progress_timeout.reset()
+            if res:
+                # 有进展才重置无进展超时并清零失败 flush 周期计数；
+                # 全部区域持续失败时靠计数拦截，避免 flush 循环永不超时
+                attack_progress_timeout.reset()
+                failed_flush_cycles = 0
             # 如果战斗失败或区域不可用，则弹出当前区域索引，开始进攻下一个
             if not res:
                 area_index += 1
                 if area_index >= len(area_map):
+                    failed_flush_cycles += 1
+                    if failed_flush_cycles >= 3:
+                        raise GameStuckError(
+                            'RyouToppa: all areas unavailable for 3 consecutive flush cycles')
                     logger.warning('All areas are not available, it will flush the area cache')
                     area_index = 0
                     self.flush_area_cache()
