@@ -1,6 +1,7 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
+import copy
 import random
 from module.base.timer import Timer
 from module.exception import RequestHumanTakeover, GameTooManyClickError, GameStuckError
@@ -9,6 +10,7 @@ from tasks.Restart.assets import RestartAssets
 from tasks.GameUi.assets import GameUiAssets
 from tasks.Component.SwitchAccount.assets import SwitchAccountAssets
 from tasks.Component.GeneralBuff.assets import GeneralBuffAssets
+from tasks.Component.GeneralInvite.assets import GeneralInviteAssets as gia
 from tasks.base_task import BaseTask
 import time
 
@@ -21,8 +23,9 @@ class LoginHandler(BaseTask, RestartAssets, GameUiAssets, GeneralBuffAssets):
 
     def __init__(self, *wargs, **kwargs):
         super().__init__(*wargs, **kwargs)
+        # 只保存角色名到实例，不写共享 OCR 规则的 keyword（资产为类级共享对象，
+        # 写回会污染后续切号/登录）；使用处用局部副本设置 keyword
         self.character = self.config.restart.login_character_config.character
-        self.O_LOGIN_SPECIFIC_SERVE.keyword = self.character
         # self.specific_usr = kwargs['config'].
 
     def _app_handle_login(self) -> bool:
@@ -35,6 +38,11 @@ class LoginHandler(BaseTask, RestartAssets, GameUiAssets, GeneralBuffAssets):
 
         confirm_timer = Timer(1.5, count=2).start()
         orientation_timer = Timer(10)
+        # 登录整体预算：资源下载等正常流程可能超过设备层 300s stuck 线，
+        # 这里给 600s 硬上限，画面长时间不变时设备层 stuck 检测会先触发
+        login_total_timer = Timer(600).start()
+        # I_LOGIN_16 连续未命中计时（None 表示当前未处于未命中状态）
+        login16_timer = None
         login_success = False
         # 本次登录已处理过的 MPay 弹窗次数，用于给「关掉又重弹」封顶
         popup_handled = 0
@@ -60,6 +68,8 @@ class LoginHandler(BaseTask, RestartAssets, GameUiAssets, GeneralBuffAssets):
             return True
 
         while 1:
+            if login_total_timer.reached():
+                raise GameStuckError('Login exceeded its 600-second total budget')
             # MPay 可能在启动后、重登时或登录中途反复出现，每轮都要处理
             if handle_desktop_login_popup():
                 continue
@@ -125,14 +135,16 @@ class LoginHandler(BaseTask, RestartAssets, GameUiAssets, GeneralBuffAssets):
                 continue
             # 绑定手机号弹窗
             if self.appear_then_click(self.I_LOGIN_LOGIN_GOTO_BIND_PHONE):
+                bind_phone_timer = Timer(30).start()
                 while 1:
+                    if bind_phone_timer.reached():
+                        raise GameStuckError('Timed out closing the phone-binding dialog')
                     self.screenshot()
                     if self.appear_then_click(self.I_UI_CANCEL_SAMLL):
                         logger.info("Close bind phone")
                         break
                 continue
             # 关闭各种邀请弹窗(主要时结界卡寄养邀请)
-            from tasks.Component.GeneralInvite.assets import GeneralInviteAssets as gia
             if self.appear_then_click(gia.I_I_REJECT, interval=0.8):
                 logger.info("reject invites")
                 continue
@@ -144,14 +156,23 @@ class LoginHandler(BaseTask, RestartAssets, GameUiAssets, GeneralBuffAssets):
             if self.appear_then_click(self.I_UPDATE_BACKGROUND, interval=2):
                 continue
             # 点击屏幕进入游戏
+            # 角色名关键字只写局部副本，不污染共享 OCR 规则
+            serve_rule = copy.copy(self.O_LOGIN_SPECIFIC_SERVE)
+            serve_rule.keyword = self.character
             if self.appear(self.I_LOGIN_SPECIFIC_SERVE, interval=0.6) \
-                    and self.ocr_appear_click(self.O_LOGIN_SPECIFIC_SERVE, interval=0.6):
+                    and self.ocr_appear_click(serve_rule, interval=0.6):
+                ensure_timer = Timer(60).start()
+                ensure_clicks = 0
                 while True:
                     self.screenshot()
-                    if self.appear(self.I_LOGIN_SPECIFIC_SERVE):
-                        self.click(self.C_LOGIN_ENSURE_LOGIN_CHARACTER_IN_SAME_SVR, interval=2)
-                        continue
-                    break
+                    if not self.appear(self.I_LOGIN_SPECIFIC_SERVE):
+                        break
+                    if ensure_timer.reached():
+                        raise GameStuckError('Server confirmation timed out')
+                    if ensure_clicks >= 15:
+                        raise GameStuckError('Server confirmation exceeded 15 actual clicks')
+                    if self.click(self.C_LOGIN_ENSURE_LOGIN_CHARACTER_IN_SAME_SVR, interval=2):
+                        ensure_clicks += 1
                 logger.info('login specific user')
                 continue
             
@@ -167,8 +188,15 @@ class LoginHandler(BaseTask, RestartAssets, GameUiAssets, GeneralBuffAssets):
                 self.device.click(x=106, y=535)
                 
             # Accept the 16+ age-rating badge used by the current login screen.
+            # 徽标连续 120 秒未识别（登录页改版/分辨率变化）则交外层重启，
+            # 避免硬门禁让主循环无进展空转
             if not self.appear(self.I_LOGIN_16):
+                if login16_timer is None:
+                    login16_timer = Timer(120).start()
+                if login16_timer.reached():
+                    raise GameStuckError('I_LOGIN_16 was not detected for 120 seconds')
                 continue
+            login16_timer = None
             
             # 登录体验服时，点击“进入游戏”速度过快，可能会出现体验服的弹窗
             if self.appear(self.I_EARLY_SERVER):
@@ -182,7 +210,8 @@ class LoginHandler(BaseTask, RestartAssets, GameUiAssets, GeneralBuffAssets):
         return login_success
 
     def app_handle_login(self) -> bool:
-        for _ in range(2):
+        attempts = 2
+        for attempt in range(attempts):
             self.device.stuck_record_clear()
             self.device.click_record_clear()
             try:
@@ -194,12 +223,12 @@ class LoginHandler(BaseTask, RestartAssets, GameUiAssets, GeneralBuffAssets):
                     self.harvest()
                 return True
             except (GameTooManyClickError, GameStuckError) as e:
-                logger.warning(e)
+                logger.warning(f'Login attempt {attempt + 1}/{attempts} failed: {e}')
                 self.device.app_stop()
                 self.device.app_start()
                 continue
 
-        logger.critical('Login failed more than 3')
+        logger.critical(f'Login failed after {attempts} attempts')
         logger.critical('Onmyoji server may be under maintenance, or you may lost network connection')
         raise RequestHumanTakeover
 
@@ -210,9 +239,15 @@ class LoginHandler(BaseTask, RestartAssets, GameUiAssets, GeneralBuffAssets):
         """
         logger.hr('Harvest')
         timer_harvest = Timer(5)  # 如果连续5秒没有发现任何奖励，退出
+        # 收菜整体预算：某个奖励点击反复"成功"但页面无进展时兜底退出
+        harvest_total_timer = Timer(300).start()
         skip_default = False
         courtyard_affairs_done = False  # 庭院事务只执行一次
+        courtyard_affairs_attempts = 0  # 庭院事务失败重试上限（总尝试次数）
         while 1:
+            if harvest_total_timer.reached():
+                logger.warning('Harvest exceeded its 300-second total budget')
+                return
             self.device.screenshot()
             # https://github.com/runhey/OnmyojiAutoScript/pull/1761
             if not self.device.check_screen_size_sample():
@@ -260,18 +295,36 @@ class LoginHandler(BaseTask, RestartAssets, GameUiAssets, GeneralBuffAssets):
                 continue
             # 关闭姿度出现的蒙版
             if self.appear(self.I_HARVEST_ZIDU, interval=1):
-                timer_harvest.reset()
-                self.I_HARVEST_ZIDU.roi_front[0] -= 200
-                self.I_HARVEST_ZIDU.roi_front[1] -= 200
-                if self.click(self.I_HARVEST_ZIDU, interval=2):
+                # roi_front 是共享资产：临时替换为偏移副本，点击后还原原引用，
+                # 避免每次出现都累计偏移 200px；点击未实际执行时不重置计时器
+                zidu_rule = self.I_HARVEST_ZIDU
+                original_roi = zidu_rule.roi_front
+                try:
+                    shifted_roi = list(original_roi)
+                    shifted_roi[0] = max(0, shifted_roi[0] - 200)
+                    shifted_roi[1] = max(0, shifted_roi[1] - 200)
+                    zidu_rule.roi_front = shifted_roi
+                    clicked = self.click(zidu_rule, interval=2)
+                finally:
+                    zidu_rule.roi_front = original_roi
+                if clicked:
+                    timer_harvest.reset()
                     logger.info('Close zidu')
                 continue
 
             # 庭院事务
-            if self.config.restart.harvest_config.enable_courtyard_affairs and not courtyard_affairs_done:
-                self.harvest_courtyard_affairs()
-                timer_harvest.reset()
-                courtyard_affairs_done = True
+            if self.config.restart.harvest_config.enable_courtyard_affairs \
+                    and not courtyard_affairs_done and courtyard_affairs_attempts < 3:
+                courtyard_affairs_attempts += 1
+                # 单次预算不超过收菜整体预算的剩余时间
+                affairs_timeout = min(180, max(30, harvest_total_timer.remain()))
+                if self.harvest_courtyard_affairs(timeout=affairs_timeout):
+                    courtyard_affairs_done = True
+                    timer_harvest.reset()
+                else:
+                    logger.error(
+                        f'Harvest courtyard affairs failed '
+                        f'(attempt {courtyard_affairs_attempts}/3)')
                 continue
             # 勾玉
             if self.appear_then_click(self.I_HARVEST_JADE, interval=1.5):
@@ -339,8 +392,8 @@ class LoginHandler(BaseTask, RestartAssets, GameUiAssets, GeneralBuffAssets):
                     return
 
     def set_specific_usr(self, character: str):
+        # 只更新实例角色名，共享 OCR 规则的 keyword 在使用处用局部副本设置
         self.character = character
-        self.O_LOGIN_SPECIFIC_SERVE.keyword = character
 
     def harvest_mail(self) -> bool:
         if not self.appear_multi_scale(self.I_HARVEST_MAIL,scale_range=(0.8, 1.1)) and \
@@ -366,28 +419,46 @@ class LoginHandler(BaseTask, RestartAssets, GameUiAssets, GeneralBuffAssets):
                 continue
         timeout_timer = Timer(6).start()
         logger.info('Exec harvest mail')
+        # 是否真正执行过领取动作；没有进展时返回 False，
+        # 调用方不重置收菜计时器，邮件图标常驻也不会让 harvest 无法退出
+        made_progress = False
+        timed_out = False
         while 1:
             self.screenshot()
             if timeout_timer.reached():
+                timed_out = True
                 break
             if self.appear_then_click(self.I_UI_CONFIRM, interval=0.8):
+                made_progress = True
                 break
 
             if self.appear_then_click(self.I_READ_ALL_MAIL, interval=1.5):
+                made_progress = True
                 continue
             if self.appear_then_click(self.I_HARVEST_MAIL_ALL, interval=1.5):
+                made_progress = True
                 continue
             if self.appear_then_click(self.I_MAIL_RED_POINT, interval=4):
+                made_progress = True
                 continue
         self.ui_click_until_disappear(self.I_LOGIN_RED_CLOSE)
-        return True
+        if timed_out:
+            logger.warning('Harvest mail timed out')
+            return False
+        return made_progress
     
-    def harvest_courtyard_affairs(self) -> bool:
+    def harvest_courtyard_affairs(self, timeout: float = 180) -> bool:
         if not self.ui_click_multi_scale(self.I_NOTE, self.I_PAGE, timeout=3, scale_range=(0.8, 1.2)):
             logger.warning('courtyard affairs timeout!')
             return False
         count_success = 0
+        # 内层循环整体超时：页面出现未覆盖弹窗/加载卡住时返回 False 交调用方重试，
+        # 不再永久空转挂死整个 Restart 流程
+        timeout_timer = Timer(timeout).start()
         while 1:
+            if timeout_timer.reached():
+                logger.warning(f'Courtyard affairs timed out after {timeout:.0f} seconds')
+                return False
             self.screenshot()
             if self.appear(self.I_NO_TASKS):
                 logger.info('courtyard affairs completed！')
