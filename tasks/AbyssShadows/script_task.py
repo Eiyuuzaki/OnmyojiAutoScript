@@ -74,6 +74,25 @@ class ClickArea:
     __repr__ = __str__
 
 
+def _select_boss_should_click(
+    click_times, first_click_at, last_click_at, now,
+    max_clicks=6, min_click_interval=5.0
+):
+    """select_boss 点击节流：30 秒容忍窗内最多点 6 次、间隔至少 5 秒。
+
+    放弃条件（≥3 次且跨度 ≥30 秒）达成前不再多点，避免同坐标高频
+    点击误触界面元素；界面真无响应时 30 秒到点由放弃条件收口。
+    """
+    if (click_times >= max_clicks
+            and first_click_at is not None
+            and now - first_click_at < 30.0):
+        return False
+    if (last_click_at is not None
+            and now - last_click_at < min_click_interval):
+        return False
+    return True
+
+
 def _select_boss_should_give_up(
     click_times, first_click_at, now, min_clicks=3, min_span_seconds=30.0
 ):
@@ -416,30 +435,39 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         '''
         click_times = 0
         first_click_at = None
+        last_click_at = None
         timer = Timer(120).start()
         while not timer.reached():
             self.screenshot()
             # 区域图片与入口图片不一致，使用点击进去
-            
+
             if self.appear(self.I_ABYSS_DRAGON):
-                match area_name:
-                    case AreaType.DRAGON: is_click = self.click(self.C_ABYSS_DRAGON,interval=2)
-                    case AreaType.PEACOCK: is_click = self.click(self.C_ABYSS_PEACOCK,interval=2)
-                    case AreaType.FOX: is_click = self.click(self.C_ABYSS_FOX,interval=2)
-                    case AreaType.LEOPARD: is_click = self.click(self.C_ABYSS_LEOPARD,interval=2)
-                if is_click:
-                    click_times += 1
-                    if first_click_at is None:
-                        first_click_at = time.monotonic()
-                    logger.info(f"Click {area_name.name} {click_times} times")
-                    if _select_boss_should_give_up(
-                        click_times, first_click_at, time.monotonic()
-                    ):
-                        logger.info(f"select boss: {area_name.name} failed")
-                        return False
-                if click_times >= 3:
+                now = time.monotonic()
+                if not _select_boss_should_click(
+                    click_times, first_click_at, last_click_at, now
+                ):
+                    # 节流等待中：不点击，但仍继续检测导航是否已出现
                     self.device.sleep(1)
-                continue
+                else:
+                    match area_name:
+                        case AreaType.DRAGON: is_click = self.click(self.C_ABYSS_DRAGON,interval=2)
+                        case AreaType.PEACOCK: is_click = self.click(self.C_ABYSS_PEACOCK,interval=2)
+                        case AreaType.FOX: is_click = self.click(self.C_ABYSS_FOX,interval=2)
+                        case AreaType.LEOPARD: is_click = self.click(self.C_ABYSS_LEOPARD,interval=2)
+                    if is_click:
+                        click_times += 1
+                        now = time.monotonic()
+                        if first_click_at is None:
+                            first_click_at = now
+                        last_click_at = now
+                        logger.info(f"Click {area_name.name} {click_times} times")
+                        if _select_boss_should_give_up(
+                            click_times, first_click_at, now
+                        ):
+                            logger.info(f"select boss: {area_name.name} failed")
+                            return False
+                    if click_times >= 3:
+                        self.device.sleep(1)
             if self.appear(self.I_ABYSS_NAVIGATION):
                 return True
         logger.warning(f"select boss: {area_name.name} timeout")

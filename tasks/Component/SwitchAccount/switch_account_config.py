@@ -134,8 +134,15 @@ class AccountInfo(BaseModel):
         def _domain_matches(ocr_domain, candidate_domain):
             if not isinstance(ocr_domain, str) or not isinstance(candidate_domain, str):
                 return False
+            # 完全相等先判：候选域名来自用户配置可信，OCR 读到一致即
+            # 命中，不受下方长度门槛影响（短域名如 'x.y' 亦然）
+            if ocr_domain == candidate_domain:
+                return True
             if len(ocr_domain) < 4 or '.' not in ocr_domain:
                 return False
+            # 只容忍末标签截断（OCR 常截断行尾）；非末标签截断如
+            # 'sina.c' 对 'sina.com.cn' 标签数不等一律拒绝——那可能是
+            # 另一个真实域名，放宽会把账号串到别人头上，宁可漏配走人工
             ocr_labels = ocr_domain.split('.')
             candidate_labels = candidate_domain.split('.')
             if len(ocr_labels) != len(candidate_labels):

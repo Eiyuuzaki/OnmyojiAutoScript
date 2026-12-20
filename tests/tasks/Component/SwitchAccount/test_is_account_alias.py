@@ -98,5 +98,25 @@ def test_email_account_domain_truncation_boundaries():
     assert info.is_account_alias("player12@163.c") is False
 
 
+def test_email_account_domain_label_boundaries_and_separator():
+    info = _info(account="x@sina.com.cn")
+    # 非末标签截断：标签数不等一律拒绝
+    assert info.is_account_alias("x@sina.c") is False
+    assert info.is_account_alias("x@sina.com") is False
+    assert info.is_account_alias("x@sina.com.cn") is True
+    # 末标签截断容忍
+    assert _info(account="x@sina.com").is_account_alias("x@sina.co") is True
+    # 短域名完全相等命中（相等判断先于长度门槛，经分隔符路径触发）
+    assert _info(account="a@x.y").is_account_alias("a#x.y") is True
+    # 分隔符放宽：'@' 误识别为非字母数字字符
+    assert info.is_account_alias("x#sina.com.cn") is True
+    assert _info(account="player1@sina.com.cn").is_account_alias(
+        "player1#sina.com.cn") is True
+    # 本地部分后直接跟字母数字（无分隔符）不命中
+    assert _info(account="player1@sina.com.cn").is_account_alias(
+        "player1x@sina.com.cn") is False
+    assert info.is_account_alias("x.y") is False
+
+
 def test_email_account_separator_domain_truncation():
     assert _info().is_account_alias("player1©163.c") is True
