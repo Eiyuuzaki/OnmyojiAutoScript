@@ -32,6 +32,7 @@ from ctypes import c_long, byref, POINTER, Structure, wintypes
 
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Optional
 
 from win32api import SendMessage
 from win32process import GetWindowThreadProcessId
@@ -52,7 +53,10 @@ from module.logger import logger
 DESKTOP_WINDOW_TITLES = ('阴阳师-网易游戏', '阴阳师-MuMu模拟器专版')
 
 # 祖先/中间进程已退出时，凭登记创建时间认领后代的时间窗口（FILETIME 100ns 单位）：
-# 子进程创建时间须落在登记值 -1 秒（时钟粒度容差）到登记值 +30 分钟之间
+# 子进程创建时间须落在登记值 -1 秒（时钟粒度容差）到登记值 +30 分钟之间。
+# 30 分钟经评估保留：启动器拉起游戏后可能先走更新/补丁流程才 spawn 主进程，
+# 窗口须容纳该时长；窗口偏宽的误认领风险由 exclude（foreign|pending）与
+# 保护路径的 unknown_result=True 极性兜底，收紧反而会让慢启动误拒认领。
 _DESKTOP_DESCENT_WINDOW = 30 * 60 * 10_000_000
 
 # 档案文件 OSError 连续失败计数（路径字符串 -> 次数）：瞬时失败下轮重试，
@@ -62,6 +66,16 @@ _DESKTOP_READ_OSError_COUNTS = {}
 # warning 限频记录（key -> 上次警告的 monotonic 时间）
 _DESKTOP_WARN_TIMES = {}
 
+# error 限频记录（key -> 上次错误的 monotonic 时间）
+_DESKTOP_ERROR_TIMES = {}
+
+
+def _desktop_bounded_set(mapping, key, value):
+    """插入限频或计数记录，并限制字典最多保留 256 个路径/类型键。"""
+    if key not in mapping and len(mapping) >= 256:
+        mapping.pop(next(iter(mapping)))
+    mapping[key] = value
+
 
 def _desktop_note_read_success(path):
     """档案文件读取成功后清零该路径的 OSError 连续失败计数。"""
@@ -69,22 +83,35 @@ def _desktop_note_read_success(path):
 
 
 def _desktop_note_read_oserror(path, error):
-    """记录一次档案文件 OSError；连续失败达 3 次升级 error 提示人工检查。"""
+    """记录一次档案文件 OSError；返回连续失败次数，第三次提示人工检查。"""
     key = str(path)
     count = _DESKTOP_READ_OSError_COUNTS.get(key, 0) + 1
-    _DESKTOP_READ_OSError_COUNTS[key] = count
-    if count >= 3:
+    _desktop_bounded_set(_DESKTOP_READ_OSError_COUNTS, key, count)
+    if count == 3:
         logger.error(
             f'连续 {count} 次读取桌面档案文件失败，请人工检查: {path}: '
             f'errno={getattr(error, "errno", None)}: {error}')
+    elif count < 3:
+        _desktop_warn_throttled(
+            f'desktop-read-oserror:{key}',
+            f'读取桌面档案文件暂时失败，稍后重试: {path}: {error}')
+    return count
 
 
 def _desktop_warn_throttled(key, message):
     """同 key 的 warning 600 秒内只发一次，避免高频轮询路径刷屏淹没真故障。"""
     now = time.monotonic()
     if now - _DESKTOP_WARN_TIMES.get(key, float('-inf')) >= 600:
-        _DESKTOP_WARN_TIMES[key] = now
+        _desktop_bounded_set(_DESKTOP_WARN_TIMES, key, now)
         logger.warning(message)
+
+
+def _desktop_error_throttled(key, message):
+    """同 key 的 error 600 秒内只发一次，保留错误级别但避免轮询刷屏。"""
+    now = time.monotonic()
+    if now - _DESKTOP_ERROR_TIMES.get(key, float('-inf')) >= 600:
+        _desktop_bounded_set(_DESKTOP_ERROR_TIMES, key, now)
+        logger.error(message)
 
 
 def desktop_window_titles(config=None) -> tuple:
@@ -351,24 +378,30 @@ def _desktop_process_identity(pid) -> dict:
 
 
 def _desktop_parse_created(value) -> tuple:
-    """解析创建时间字段，无法确认身份时返回明确的缺失或脏值状态。"""
+    """解析创建时间字段，无法确认身份时返回明确的缺失或脏值状态。
+
+    全仓 created 均为 _desktop_process_creation_time 的 FILETIME 原始
+    整数，单位 100ns（2020 年约 1.325e17、2100 年约 1.58e17）；小于
+    1e16 的正数是秒/毫秒级单位误写，判 garbage 而非 valid，避免窗口
+    计算静默失效。0/空串/None 是明确的缺失（absent），与脏值区分。
+    """
     if isinstance(value, bool):
         return ('garbage', 0) if value else ('absent', 0)
     if value is None:
         return 'absent', 0
     if isinstance(value, int):
-        if value > 0:
-            return 'valid', value
         if value == 0:
             return 'absent', 0
-        return 'garbage', 0
+        return ('valid', value) if value >= 10 ** 16 else ('garbage', 0)
     if isinstance(value, str):
         text = value.strip()
         if not text:
             return 'absent', 0
         if text.isdecimal():
             parsed = int(text)
-            return ('valid', parsed) if parsed > 0 else ('absent', 0)
+            if parsed == 0:
+                return 'absent', 0
+            return ('valid', parsed) if parsed >= 10 ** 16 else ('garbage', 0)
         return 'garbage', 0
     if isinstance(value, float):
         if value == 0.0:
@@ -547,19 +580,84 @@ def _desktop_process_parent_pid(pid):
         return 0
 
 
+def _desktop_toolhelp_api_ready() -> None:
+    """给 kernel32 的 Toolhelp32 导出声明指针尺寸的 argtypes/restype。
+
+    ctypes 默认按 32 位 int 收发返回值，x64 上快照句柄高位会被截断
+    （与 _desktop_job_api_ready 同理）。
+    """
+    kernel32 = ctypes.windll.kernel32
+    if kernel32.CreateToolhelp32Snapshot.restype is wintypes.HANDLE:
+        return
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+
+
+def _desktop_process_table_snapshot() -> dict:
+    """用 Toolhelp32 快照枚举当前全进程表，失败时返回空表。"""
+    _desktop_toolhelp_api_ready()
+    kernel32 = ctypes.windll.kernel32
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ('dwSize', wintypes.DWORD),
+            ('cntUsage', wintypes.DWORD),
+            ('th32ProcessID', wintypes.DWORD),
+            ('th32DefaultHeapID', ctypes.c_void_p),
+            ('th32ModuleID', wintypes.DWORD),
+            ('cntThreads', wintypes.DWORD),
+            ('th32ParentProcessID', wintypes.DWORD),
+            ('pcPriClassBase', ctypes.c_long),
+            ('dwFlags', wintypes.DWORD),
+            ('szExeFile', wintypes.WCHAR * 260),
+        ]
+
+    snapshot = None
+    try:
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+            return {}
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if not kernel32.Process32FirstW(snapshot, byref(entry)):
+            return {}
+        result = {}
+        while True:
+            result[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+            if not kernel32.Process32NextW(snapshot, byref(entry)):
+                break
+        return result
+    except Exception:
+        return {}
+    finally:
+        if snapshot and snapshot != ctypes.c_void_p(-1).value:
+            try:
+                kernel32.CloseHandle(snapshot)
+            except Exception:
+                pass
+
+
 def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
                                ancestor_created=None, recorded=None,
-                               exclude=None) -> bool:
+                               exclude=None, unknown_result=False) -> bool:
     """沿父链有限上溯，避免把别的实例进程树认领进来。
 
     ancestor_created 为祖先登记创建时间（pid -> FILETIME）：父活着时实读
     创建时间与登记不一致说明祖先 PID 已被复用，拒绝认领；父已死（实读
     创建时间读不到）时须子创建时间落在登记值窗口内且子 exe 在白名单内
-    才认领，无登记值一律拒绝。recorded 为已知中间进程记录
+    才认领，无登记值一律拒绝。这里的“无登记值一律拒绝”只适用于死祖先；
+    祖先为本轮 spawned 且身份采样失败时登记值可能缺失，祖先仍活着时可
+    通过实读创建时间不晚于子进程来认领。recorded 为已知中间进程记录
     （pid -> {'created': int, 'parent': int}）：中间进程已死时实读父链
     断裂，用记录中的创建时间做窗口校验、记录中的父 PID 桥接继续上溯。
     exclude 中的 PID（子本身或任一跳父）一律拒绝，防止把兄弟档案的
-    进程树认领进来。
+    进程树认领进来。中间进程若在两次快照之间出生并退出且从未被观察到，
+    没有记录可供桥接，只能返回 unknown_result 表示证据不足；Job 对象的
+    严格路径不依赖这项桥接。
     """
     def normalize_int(value):
         try:
@@ -569,7 +667,7 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
 
     current = normalize_int(pid)
     if current is None or current <= 0:
-        return False
+        return unknown_result
     normalized = set()
     try:
         for ancestor in ancestors or ():
@@ -577,7 +675,7 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
             if ancestor_int is not None and ancestor_int > 0:
                 normalized.add(ancestor_int)
     except TypeError:
-        return False
+        return unknown_result
     created_map = {}
     if isinstance(ancestor_created, dict):
         for key, value in ancestor_created.items():
@@ -603,6 +701,11 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
             value_int = normalize_int(value)
             if value_int is not None:
                 excluded.add(value_int)
+    elif exclude is not None:
+        _desktop_warn_throttled(
+            f'desktop-descends-exclude:{type(exclude).__name__}',
+            f'桌面进程归属 exclude 类型非法: {type(exclude).__name__}')
+        return unknown_result
     if current in excluded:
         return False
 
@@ -611,28 +714,47 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
                 and child_created >= registered - 10_000_000
                 and child_created - registered <= _DESKTOP_DESCENT_WINDOW)
 
-    def child_exe_whitelisted(child_pid):
-        image = _desktop_process_image(child_pid)
-        return (isinstance(image, str)
-                and Path(image).name.lower()
-                in ('onmyoji.exe', 'launch.exe'))
+    leaf_pid = current
+    leaf_whitelist_state = None
+
+    def leaf_whitelisted():
+        """叶子（原始 pid）exe 白名单三态：'yes'/'no'/'unknown'。
+
+        白名单只查叶子一次：桥接上溯时 current 换成中间进程，对已死
+        中间进程查 exe 必假，不能作为证据。exe 读不到（权限/已退出）
+        是证据不足（unknown），读到且不在白名单才是硬否定（no）。
+        """
+        nonlocal leaf_whitelist_state
+        if leaf_whitelist_state is None:
+            image = _desktop_process_image(leaf_pid)
+            if isinstance(image, str) and image:
+                leaf_whitelist_state = (
+                    'yes' if Path(image).name.lower()
+                    in ('onmyoji.exe', 'launch.exe') else 'no')
+            else:
+                leaf_whitelist_state = 'unknown'
+        return leaf_whitelist_state
 
     seen = set()
     child_created = _desktop_process_creation_time(current)
     try:
         hops = max(0, int(max_hops))
     except (TypeError, ValueError, OverflowError):
-        return False
+        return unknown_result
     for _ in range(hops):
-        parent = _desktop_process_parent_pid(current)
+        parent = normalize_int(_desktop_process_parent_pid(current))
+        if parent is None:
+            return unknown_result
         if parent <= 0:
             # 活进程父查询返回 0（已死或查询失败）：用登记记录桥接父 PID
             bridge = recorded_map.get(current)
             parent = bridge.get('parent', 0) if bridge else 0
             if parent <= 0:
-                return False
-        if parent in excluded or parent in seen:
+                return unknown_result
+        if parent in excluded:
             return False
+        if parent in seen:
+            return unknown_result
         parent_created = _desktop_process_creation_time(parent)
         if parent in normalized:
             registered = created_map.get(parent, 0)
@@ -640,36 +762,52 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
                 # 祖先活着：实读创建时间与登记不一致 = 祖先 PID 已被复用
                 if registered > 0 and registered != parent_created:
                     return False
-                if child_created <= 0 or parent_created > child_created:
+                if child_created <= 0:
+                    return unknown_result
+                if parent_created > child_created:
                     return False
                 return True
-            # 祖先已退出：登记创建时间窗口 + 子 exe 白名单双证据才认领，
-            # 无登记值或任一不满足都 fail-closed
-            return (child_in_descent_window(child_created, registered)
-                    and child_exe_whitelisted(current))
+            # 祖先已退出：登记创建时间窗口 + 叶子 exe 白名单双证据才认领
+            if not child_in_descent_window(child_created, registered):
+                return unknown_result
+            state = leaf_whitelisted()
+            if state == 'yes':
+                return True
+            return False if state == 'no' else unknown_result
         if parent_created <= 0:
             # 中间进程已死：实读父链在此断裂，凭登记记录校验时间窗口并
             # 以记录中的父 PID 桥接继续上溯
             bridge = recorded_map.get(parent)
-            intermediate_created = bridge.get('created', 0) if bridge else 0
-            if (not child_in_descent_window(child_created,
-                                            intermediate_created)
-                    or not child_exe_whitelisted(current)):
+            if bridge is None:
+                return unknown_result
+            intermediate_created = bridge.get('created', 0)
+            if not child_in_descent_window(child_created,
+                                           intermediate_created):
+                return unknown_result
+            state = leaf_whitelisted()
+            if state == 'no':
                 return False
+            if state == 'unknown':
+                return unknown_result
             next_parent = bridge.get('parent', 0)
-            if (next_parent <= 0 or next_parent in excluded
-                    or next_parent in seen):
+            if next_parent <= 0:
+                return unknown_result
+            if next_parent in excluded:
                 return False
+            if next_parent in seen:
+                return unknown_result
             seen.add(parent)
             current = parent
             child_created = intermediate_created
             continue
-        if child_created <= 0 or parent_created > child_created:
+        if child_created <= 0:
+            return unknown_result
+        if parent_created > child_created:
             return False
         seen.add(parent)
         current = parent
         child_created = parent_created
-    return False
+    return unknown_result
 
 
 def _desktop_pid_created_after(pid, reference_created) -> bool:
@@ -744,6 +882,7 @@ def _desktop_pending_cleanup_records(profile) -> dict:
         _desktop_note_read_success(read_path)
     except FileNotFoundError:
         # exists 与 read 之间的删除竞态：文件已不存在等同无记录
+        _desktop_note_read_success(read_path)
         return {}
     except OSError as e:
         # 瞬时读失败（权限/共享冲突）不是损坏：返回 None 表示不可确认，
@@ -756,6 +895,9 @@ def _desktop_pending_cleanup_records(profile) -> dict:
             RecursionError) as e:
         try:
             mtime = read_path.stat().st_mtime
+        except FileNotFoundError:
+            _desktop_note_read_success(read_path)
+            return {}
         except Exception:
             return None
         if time.time() - mtime <= 600:
@@ -764,6 +906,9 @@ def _desktop_pending_cleanup_records(profile) -> dict:
             read_path.name + f'.corrupt-{int(mtime)}')
         try:
             os.replace(read_path, corrupt)
+        except FileNotFoundError:
+            _desktop_note_read_success(read_path)
+            return {}
         except Exception as rename_error:
             logger.error(
                 f'隔离损坏的待清理桌面进程记录失败: {read_path}: {rename_error}')
@@ -947,6 +1092,9 @@ def _desktop_foreign_pending_launcher_identities(profile) -> dict:
                     ValueError, RecursionError):
                 try:
                     mtime = path.stat().st_mtime
+                except FileNotFoundError:
+                    # stat 与读取之间兄弟登记已消失
+                    continue
                 except Exception:
                     return None
                 if time.time() - mtime > 600:
@@ -968,12 +1116,6 @@ def _desktop_foreign_pending_launcher_identities(profile) -> dict:
     except Exception:
         return None
     return result
-
-
-def _desktop_foreign_pending_launchers(profile) -> set:
-    """收集兄弟档案仍在启动中的、未确认不匹配的启动器 PID（兼容包装）。"""
-    identities = _desktop_foreign_pending_launcher_identities(profile)
-    return None if identities is None else set(identities)
 
 
 def _desktop_foreign_owned_pids(profile) -> set:
@@ -998,10 +1140,36 @@ def _desktop_foreign_owned_pids(profile) -> set:
             except OSError as e:
                 _desktop_note_read_oserror(path, e)
                 return None
-            except Exception:
-                return None
-            if not isinstance(state, dict):
-                return None
+            except (json.JSONDecodeError, UnicodeDecodeError, TypeError,
+                    ValueError, RecursionError) as e:
+                state = None
+                corrupt_error = e
+            else:
+                corrupt_error = None
+                if not isinstance(state, dict):
+                    corrupt_error = ValueError('兄弟档案状态不是对象')
+            if corrupt_error is not None:
+                try:
+                    mtime = path.stat().st_mtime
+                except FileNotFoundError:
+                    continue
+                except Exception:
+                    return None
+                if time.time() - mtime <= 600:
+                    return None
+                corrupt = path.with_name(
+                    path.name + f'.corrupt-{int(mtime)}')
+                try:
+                    os.replace(path, corrupt)
+                except FileNotFoundError:
+                    continue
+                except Exception:
+                    return None
+                _desktop_note_read_success(path)
+                logger.warning(
+                    f'已隔离过期损坏的兄弟桌面状态文件: {path} -> {corrupt}: '
+                    f'{corrupt_error}')
+                continue
             try:
                 main_pid = int(str(state.get('pid')))
             except (TypeError, ValueError, OverflowError):
@@ -1375,14 +1543,17 @@ def desktop_instance_state_path(profile):
     return Path(profile) / 'oas_instance.json'
 
 
-def desktop_read_instance_state(profile) -> dict:
+def desktop_read_instance_state(profile) -> Optional[dict]:
     """读档案状态文件；不存在/损坏/未配档案返回空 dict。
 
     瞬时 OSError（权限/共享冲突）返回 None 表示归属不可确认，调用方必须
     fail-closed（拒绝启动/拒绝认领），不能按无状态继续拉起新实例。
     """
     path = desktop_instance_state_path(profile)
-    if path is None or not path.is_file():
+    if path is None:
+        return {}
+    if not path.is_file():
+        _desktop_note_read_success(path)
         return {}
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
@@ -1390,18 +1561,22 @@ def desktop_read_instance_state(profile) -> dict:
         return data if isinstance(data, dict) else {}
     except FileNotFoundError:
         # is_file 与 read 之间的删除竞态：文件已不存在等同无状态
+        _desktop_note_read_success(path)
         return {}
     except OSError as e:
         _desktop_note_read_oserror(path, e)
-        logger.error(f'读取桌面实例状态文件失败，无法确认归属: {path}: {e}')
         return None
     # RecursionError：json 深嵌套触发的损坏；MemoryError 不捕获
     # （进程级紧急状态，捕获也无法可靠恢复）
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as e:
-        logger.error(f'桌面实例状态文件损坏: {path}: {e}')
+        _desktop_error_throttled(
+            f'desktop-state-corrupt:{path}',
+            f'桌面实例状态文件损坏: {path}: {e}')
         return {}
     except Exception as e:
-        logger.error(f'读取桌面实例状态文件失败，无法确认归属: {path}: {e}')
+        _desktop_error_throttled(
+            f'desktop-state-read:{path}',
+            f'读取桌面实例状态文件失败，无法确认归属: {path}: {e}')
         return None
 
 
@@ -1432,7 +1607,10 @@ def desktop_write_instance_state(profile, pid, spawned=None, spawned_identities=
                 'created': identity.get('created', 0)}
         if spawned is None:
             previous = desktop_read_instance_state(profile)
-            # previous 为 None（状态不可确认）时按无既有记录处理，不崩
+            if previous is None:
+                logger.warning(
+                    f'桌面实例状态不可确认，为保全 spawned 记录放弃写入: {path}')
+                return
             if isinstance(previous, dict) and 'spawned' in previous:
                 data['spawned'] = previous['spawned']
         else:
@@ -1869,7 +2047,7 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
     logger.info(f'启动桌面客户端（第 {attempt} 轮）: {exe}')
     spawned = set()
     spawned_identities = {}
-    spawned_parents = {}
+    observed = {}
     keep_pending = False
     cwd = str(profile) if profile is not None else root
     env = desktop_profile_env(Path(profile)) if profile is not None else None
@@ -1882,7 +2060,6 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
         proc = subprocess.Popen([exe], cwd=cwd, env=env,
                                 creationflags=getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))
         spawned.add(proc.pid)
-        spawned_parents[proc.pid] = _desktop_process_parent_pid(proc.pid)
         identity = _desktop_process_identity(proc.pid)
         if identity:
             spawned_identities[proc.pid] = _desktop_merge_identity(
@@ -1931,6 +2108,30 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
         stable_hwnd = 0
         stable_count = 0
         while time.monotonic() < deadline:
+            process_table = _desktop_process_table_snapshot()
+            for observed_pid, observed_parent in process_table.items():
+                record = observed.get(observed_pid)
+                if record is None:
+                    try:
+                        created = _desktop_process_creation_time(observed_pid)
+                    except Exception:
+                        created = 0
+                    observed[observed_pid] = {
+                        'parent': observed_parent,
+                        'created': created,
+                    }
+                else:
+                    if record.get('parent') != observed_parent:
+                        # 父 PID 变化说明该 PID 已被新进程复用，旧创建时间
+                        # 作废重采样，避免拿旧进程的窗口证据桥接新进程
+                        record['created'] = 0
+                    record['parent'] = observed_parent
+                    if not record.get('created', 0):
+                        try:
+                            record['created'] = \
+                                _desktop_process_creation_time(observed_pid)
+                        except Exception:
+                            record['created'] = 0
             job_pids = _desktop_job_member_pids(job) if job else None
             if job and job_pids is None and not job_query_warned:
                 logger.warning('Job 成员查询失败，多开窗口归属退回宽松匹配（可能误认领）')
@@ -1948,7 +2149,6 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
                 new_pids = set(job_pids) - spawned
                 spawned.update(job_pids)
                 for pid in new_pids:
-                    spawned_parents[pid] = _desktop_process_parent_pid(pid)
                     identity = _desktop_process_identity(pid)
                     if identity:
                         spawned_identities[pid] = _desktop_merge_identity(
@@ -1975,16 +2175,12 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
                              and w['pid'] not in pending
                              and not _desktop_pid_descends_from(
                                  w['pid'], pending,
-                                 ancestor_created=pending_identities)]
+                                 ancestor_created=pending_identities,
+                                 unknown_result=True)]
                     spawned_created = {
                         p: ident.get('created', 0)
                         for p, ident in spawned_identities.items()
                         if isinstance(ident, dict)
-                    }
-                    spawned_recorded = {
-                        p: {'created': spawned_created.get(p, 0),
-                            'parent': spawned_parents.get(p, 0)}
-                        for p in spawned
                     }
                     strong = {
                         w['pid'] for w in loose
@@ -1993,8 +2189,9 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
                         or _desktop_pid_descends_from(
                             w['pid'], spawned,
                             ancestor_created=spawned_created,
-                            recorded=spawned_recorded,
-                            exclude=foreign | pending)
+                            recorded=observed,
+                            exclude=foreign | pending,
+                            unknown_result=False)
                     }
                     if strong:
                         candidates = [w for w in loose if w['pid'] in strong]
@@ -2026,8 +2223,6 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
                     stable_count = 1
                 if stable_count >= 2:
                     spawned.add(candidate['pid'])
-                    spawned_parents[candidate['pid']] = \
-                        _desktop_process_parent_pid(candidate['pid'])
                     identity = _desktop_process_identity(candidate['pid'])
                     if identity:
                         spawned_identities[candidate['pid']] = _desktop_merge_identity(
@@ -2040,8 +2235,6 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
                         new_pids = set(final_job_pids) - spawned
                         spawned.update(final_job_pids)
                         for pid in new_pids:
-                            spawned_parents[pid] = \
-                                _desktop_process_parent_pid(pid)
                             identity = _desktop_process_identity(pid)
                             if identity:
                                 spawned_identities[pid] = _desktop_merge_identity(
@@ -2076,7 +2269,8 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
                 if p not in spawned and desktop_pid_alive(p)
                 and p not in foreign
                 and not _desktop_pid_descends_from(
-                    p, pending, ancestor_created=pending_identities)
+                    p, pending, ancestor_created=pending_identities,
+                    unknown_result=True)
             }
             if extra:
                 extra_identities = {
@@ -2106,7 +2300,6 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
             new_pids = set(final_job_pids) - spawned
             spawned.update(final_job_pids)
             for pid in new_pids:
-                spawned_parents[pid] = _desktop_process_parent_pid(pid)
                 identity = _desktop_process_identity(pid)
                 if identity:
                     spawned_identities[pid] = _desktop_merge_identity(
