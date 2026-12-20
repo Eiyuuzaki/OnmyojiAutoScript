@@ -12,6 +12,64 @@ from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleCon
 from tasks.Component.config_base import ConfigBase, TimeDelta
 
 
+class _DefaultValueConfig(ConfigBase):
+    # TimeDelta 格式错误走 FormatValueError 回退，必经 _default_value
+    value: TimeDelta = Field(default=timedelta(seconds=5))
+
+
+def _trigger_default_value_fallback():
+    return _DefaultValueConfig(value="not-a-timedelta")
+
+
+def test_default_value_passes_validated_data(monkeypatch):
+    import functools
+
+    from pydantic.fields import FieldInfo
+
+    original = FieldInfo.get_default
+    seen = {}
+
+    @functools.wraps(original)
+    def spy(self, *args, **kwargs):
+        seen.update(kwargs)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(FieldInfo, "get_default", spy)
+    cfg = _trigger_default_value_fallback()
+    assert cfg.value == timedelta(seconds=5)
+    assert seen.get("validated_data") == {}
+
+
+def test_default_value_supports_old_get_default_signature(monkeypatch):
+    from pydantic.fields import FieldInfo
+
+    def old_signature(self, call_default_factory=False):
+        return timedelta(seconds=7)
+
+    monkeypatch.setattr(FieldInfo, "get_default", old_signature)
+    cfg = _trigger_default_value_fallback()
+    assert cfg.value == timedelta(seconds=7)
+
+
+def test_default_value_propagates_factory_type_error(monkeypatch):
+    from pydantic.fields import FieldInfo
+
+    def boom(self, call_default_factory=False, validated_data=None):
+        raise TypeError("factory boom")
+
+    monkeypatch.setattr(FieldInfo, "get_default", boom)
+    with pytest.raises(TypeError, match="factory boom"):
+        _trigger_default_value_fallback()
+
+
+def test_kitty_shop_farming_hard_cap_clamps_to_minimum():
+    # 钳制在 ConfigBase 顶层加载路径生效，嵌套叶子同样夹取到 ge 下限
+    from tasks.KittyShop.config import KittyShop
+
+    cfg = KittyShop(kitty_shop_config={"farming_hard_cap_seconds": 100})
+    assert cfg.kitty_shop_config.farming_hard_cap_seconds == 600
+
+
 @pytest.mark.parametrize("kwargs,field,expected", [
     ({"ap_limit": -1}, "ap_limit", 0),       # 旧配置禁用语义：钳制到 0 而非默认 300
     ({"pass_limit": -5}, "pass_limit", 0),

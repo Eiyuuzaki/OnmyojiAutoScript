@@ -1,6 +1,7 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
+import inspect
 import re
 from datetime import timedelta, time, datetime
 from typing import Any, get_args
@@ -206,17 +207,33 @@ class ConfigBase(BaseModel):
                     )
 
                 try:
-                    default = field.get_default(
-                        call_default_factory=True, validated_data={})
-                except TypeError as type_error:
-                    if not _is_signature_mismatch(type_error):
-                        raise
+                    signature = inspect.signature(field.get_default)
+                except (TypeError, ValueError):
+                    # 个别可调用对象不提供签名，沿用兼容旧签名的回退路径。
                     try:
-                        default = field.get_default(call_default_factory=True)
-                    except TypeError as fallback_error:
-                        if not _is_signature_mismatch(fallback_error):
+                        default = field.get_default(
+                            call_default_factory=True, validated_data={})
+                    except TypeError as type_error:
+                        if not _is_signature_mismatch(type_error):
                             raise
-                        default = field.default
+                        try:
+                            default = field.get_default(call_default_factory=True)
+                        except TypeError as fallback_error:
+                            if not _is_signature_mismatch(fallback_error):
+                                raise
+                            default = field.default
+                else:
+                    parameters = signature.parameters.values()
+                    supports_validated_data = any(
+                        parameter.name == 'validated_data'
+                        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                        for parameter in parameters
+                    )
+                    if supports_validated_data:
+                        default = field.get_default(
+                            call_default_factory=True, validated_data={})
+                    else:
+                        default = field.get_default(call_default_factory=True)
                 if default is PydanticUndefined:
                     raise exc
                 return default

@@ -74,6 +74,21 @@ class ClickArea:
     __repr__ = __str__
 
 
+def _select_boss_should_give_up(
+    click_times, first_click_at, now, min_clicks=3, min_span_seconds=30.0
+):
+    """select_boss 放弃条件：点击次数达标且距首次点击已满最小间隔。
+
+    只数次数会让三次点击在数秒内打完、120 秒容忍窗形同虚设；要求
+    时间跨度后，界面迟迟不响应才放弃，偶发慢响应有机会恢复。
+    """
+    return (
+        click_times >= min_clicks
+        and first_click_at is not None
+        and now - first_click_at >= min_span_seconds
+    )
+
+
 class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
     
 
@@ -400,6 +415,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         :return 
         '''
         click_times = 0
+        first_click_at = None
         timer = Timer(120).start()
         while not timer.reached():
             self.screenshot()
@@ -413,10 +429,16 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                     case AreaType.LEOPARD: is_click = self.click(self.C_ABYSS_LEOPARD,interval=2)
                 if is_click:
                     click_times += 1
+                    if first_click_at is None:
+                        first_click_at = time.monotonic()
                     logger.info(f"Click {area_name.name} {click_times} times")
+                    if _select_boss_should_give_up(
+                        click_times, first_click_at, time.monotonic()
+                    ):
+                        logger.info(f"select boss: {area_name.name} failed")
+                        return False
                 if click_times >= 3:
-                    logger.info(f"select boss: {area_name.name} failed")
-                    return False
+                    self.device.sleep(1)
                 continue
             if self.appear(self.I_ABYSS_NAVIGATION):
                 return True

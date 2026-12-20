@@ -44,6 +44,17 @@ def test_bare_account_matches_local_part():
     assert info.is_account_alias("") is False
 
 
+@pytest.mark.parametrize("candidate,ocr,expected", [
+    ("x@sina.com.cn", "x@sina.com", False),
+    ("x@sina.com", "x@sina.com.cn", False),
+    ("player@163.com", "player@163.c", True),
+    ("a@mail.163.com", "a@163.com", False),
+    ("player", "player1.163.com", False),
+])
+def test_domain_label_boundaries(candidate, ocr, expected):
+    assert _info(account=candidate).is_account_alias(ocr) is expected
+
+
 @pytest.mark.parametrize("ocr", [
     "player_2",
     "player-x",

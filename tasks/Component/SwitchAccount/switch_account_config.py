@@ -111,7 +111,9 @@ class AccountInfo(BaseModel):
                 return True
             local_chars = []
             for char in ocr_text:
-                if not char.isalnum():
+                # 账号本地部分为 ASCII；CJK 等噪声字符应截断本地部分，
+                # 而不是并入账号。
+                if not (char.isascii() and char.isalnum()):
                     break
                 local_chars.append(char)
             local_part = ''.join(local_chars)
@@ -130,10 +132,24 @@ class AccountInfo(BaseModel):
             return False
 
         def _domain_matches(ocr_domain, candidate_domain):
+            if not isinstance(ocr_domain, str) or not isinstance(candidate_domain, str):
+                return False
+            if len(ocr_domain) < 4 or '.' not in ocr_domain:
+                return False
+            ocr_labels = ocr_domain.split('.')
+            candidate_labels = candidate_domain.split('.')
+            if len(ocr_labels) != len(candidate_labels):
+                return False
+            if ocr_labels[:-1] != candidate_labels[:-1]:
+                return False
             return (
-                ocr_domain == candidate_domain
-                or (len(ocr_domain) >= 4 and '.' in ocr_domain
-                    and candidate_domain.startswith(ocr_domain)))
+                ocr_labels[-1] == candidate_labels[-1]
+                or (
+                    len(ocr_labels[-1]) >= 1
+                    and candidate_labels[-1].startswith(ocr_labels[-1])
+                    and ocr_labels[-1] != candidate_labels[-1]
+                )
+            )
 
         if '@' in ocr_text:
             ocr_local, ocr_domain = ocr_text.split('@', 1)
@@ -145,7 +161,7 @@ class AccountInfo(BaseModel):
         if not ocr_text.startswith(account_local):
             return False
         rest = ocr_text[len(account_local):]
-        if not rest or rest[0].isalnum():
+        if not rest or (rest[0].isascii() and rest[0].isalnum()):
             return False
         return _domain_matches(rest[1:], domain)
 
