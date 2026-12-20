@@ -155,17 +155,28 @@ def ensure_time(second, n=3, precision=3):
         float:
     """
     if isinstance(second, tuple):
+        if second[0] < 0 or second[1] < 0:
+            raise ValueError(f'Time cannot be negative: {second!r}')
         multiply = 10 ** precision
         result = random_normal_distribution_int(second[0] * multiply, second[1] * multiply, n) / multiply
         return round(result, precision)
     elif isinstance(second, str):
-        numbers = re.findall(r'-?\d+(?:\.\d+)?', second)
-        if len(numbers) == 2:
-            lower, upper = float(numbers[0]), float(numbers[1])
-            return ensure_time((lower, upper), n=n, precision=precision)
-        if len(numbers) == 1:
-            value = float(numbers[0])
+        # 与基线一致先去除全部空白，再全串匹配：'-' 是区间分隔符而非负号，
+        # 嵌入的垃圾字符（如 "abc5xyz"）不能被静默提取为数字
+        text = ''.join(second.split())
+        number = r'[+-]?\d+(?:\.\d+)?'
+        single = re.fullmatch(number, text)
+        if single:
+            value = float(text)
+            if value < 0:
+                raise ValueError(f'Time cannot be negative: {second!r}')
             return int(value) if value.is_integer() else value
+        pair = re.fullmatch(rf'({number})\s*[-,]\s*({number})', text)
+        if pair:
+            lower, upper = float(pair.group(1)), float(pair.group(2))
+            if lower < 0 or upper < 0:
+                raise ValueError(f'Time cannot be negative: {second!r}')
+            return ensure_time((lower, upper), n=n, precision=precision)
         raise ValueError(f'Invalid time string: {second!r}')
     else:
         return second

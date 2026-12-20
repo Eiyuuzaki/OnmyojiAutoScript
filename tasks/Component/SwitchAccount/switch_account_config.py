@@ -26,20 +26,55 @@ class AccountInfo(BaseModel):
         # 不拦截会把列表第一个 OCR 结果误判为目标账号
         if not self.account or not ocr_account:
             return False
-        tmp_account = AccountInfo.preprocessAccount(self.account)
-        if not tmp_account:
+        if not isinstance(ocr_account, str):
             return False
-        if ocr_account == self.account or ocr_account.startswith(tmp_account):
+        ocr_text = ocr_account.strip()
+        if not ocr_text:
+            return False
+
+        candidates = [self.account]
+        if self.account_alias:
+            candidates.extend(
+                alias for alias in self.account_alias.split('#') if alias
+            )
+        return any(
+            self._match_account_text(candidate, ocr_text)
+            for candidate in candidates
+        )
+
+    @staticmethod
+    def _match_account_text(candidate, ocr_text):
+        # 边界规则：邮箱只按「本地部分完全相同 + 域名完全相同」判定，
+        # 不做前缀匹配，避免 player1 误匹配 player12 或别的域名
+        if not isinstance(candidate, str) or not candidate:
+            return False
+        candidate = candidate.strip()
+        if not candidate:
+            return False
+        if ocr_text == candidate:
             return True
-        if not self.account_alias:
+        if '@' not in candidate:
             return False
-        _accountAliasList = self.account_alias.split('#')
-        for alias in _accountAliasList:
-            if not alias:
-                continue
-            if ocr_account.startswith(alias):
-                return True
-        return False
+        account_local = AccountInfo.preprocessAccount(candidate)
+        if not account_local:
+            return False
+        domain = candidate.split('@', 1)[1]
+        if not domain:
+            return False
+        if '@' in ocr_text:
+            ocr_local, ocr_domain = ocr_text.split('@', 1)
+            return ocr_local == account_local and ocr_domain == domain
+        # OCR 常把 '@' 误识别成其它符号：本地部分后紧跟单个非字母数字分隔符
+        if ocr_text == account_local:
+            return True
+        if not ocr_text.startswith(account_local):
+            return False
+        rest = ocr_text[len(account_local):]
+        if len(rest) != len(domain) + 1:
+            return False
+        if rest[0].isalnum():
+            return False
+        return rest[1:] == domain
 
     @staticmethod
     def preprocessAccount(account: str):

@@ -5,7 +5,7 @@ import re
 from datetime import timedelta, time, datetime
 from typing import Any
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, model_validator
 from pydantic import (BeforeValidator,
                       PlainSerializer,
                       WithJsonSchema,
@@ -23,18 +23,22 @@ def format_timedelta(tdelta: timedelta):
 _TIMEDELTA_PATTERN = re.compile(r'(\d{1,2})\s+(\d{1,2}):(\d{1,2}):(\d{1,2})')
 
 
+class FormatValueError(ValueError):
+    """格式错误（时长/日期/时间解析失败），仅此类 value_error 允许回退默认值。"""
+
+
 def datadelta_validator(v: Any) -> timedelta:
     if isinstance(v, str):
         match = _TIMEDELTA_PATTERN.fullmatch(v.strip())
         if not match:
-            raise ValueError(
+            raise FormatValueError(
                 f'Invalid interval value: {v!r}. Expected format: "DD HH:MM:SS"')
         days = int(match.group(1))
         hours = int(match.group(2))
         minutes = int(match.group(3))
         seconds = int(match.group(4))
         if hours >= 24 or minutes >= 60 or seconds >= 60:
-            raise ValueError(
+            raise FormatValueError(
                 f'Invalid interval value: {v!r}. Hours must be < 24, minutes and seconds < 60')
         return timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds)
     return v
@@ -42,13 +46,19 @@ def datadelta_validator(v: Any) -> timedelta:
 
 def datetime_validator(v: Any) -> datetime:
     if isinstance(v, str):
-        return datetime.fromisoformat(v)
+        try:
+            return datetime.fromisoformat(v)
+        except ValueError as exc:
+            raise FormatValueError(str(exc)) from exc
     return v
 
 
 def time_validator(v: Any) -> time:
     if isinstance(v, str):
-        return time.fromisoformat(v)
+        try:
+            return time.fromisoformat(v)
+        except ValueError as exc:
+            raise FormatValueError(str(exc)) from exc
     return v
 
 
@@ -85,42 +95,163 @@ def dynamic_hide(*fields: str,):
 
 
 class ConfigBase(BaseModel):
+    @model_validator(mode='before')
+    @classmethod
+    def _clamp_numeric_bounds(cls, data: Any) -> Any:
+        # 越界数字按约束边界夹取，而不是回退默认值：
+        # 旧配置里 ap_limit=-1 表示禁用，回退 300 会把功能悄悄打开。
+        # mode='before' 在嵌套模型校验时同样执行，覆盖 ConfigModel 顶层加载路径
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        for name, field in cls.model_fields.items():
+            if name not in data:
+                continue
+            raw = data[name]
+            if isinstance(raw, bool):
+                continue
+            if isinstance(raw, (int, float)):
+                value = raw
+                integral = isinstance(raw, int) or float(raw).is_integer()
+            elif isinstance(raw, str):
+                try:
+                    value = float(raw)
+                except ValueError:
+                    continue
+                integral = value.is_integer()
+            else:
+                continue
+            if value != value:  # NaN 不参与比较
+                continue
+            new_value = value
+            # gt/lt 的 ±1 夹取只对整数字段成立；浮点严格界（如 gt=0 的截图间隔）
+            # 夹到 bound+1 会把 0.0 变成 1.0，改用满足约束的字段默认值
+            is_int_field = getattr(field, 'annotation', None) is int
+            default_value = field.default
+            for constraint in field.metadata:
+                ge = getattr(constraint, 'ge', None)
+                if ge is not None and new_value < ge:
+                    new_value = ge
+                gt = getattr(constraint, 'gt', None)
+                if gt is not None and new_value <= gt:
+                    if integral and is_int_field:
+                        new_value = gt + 1
+                    elif isinstance(default_value, (int, float)) and default_value > gt:
+                        new_value = default_value
+                le = getattr(constraint, 'le', None)
+                if le is not None and new_value > le:
+                    new_value = le
+                lt = getattr(constraint, 'lt', None)
+                if lt is not None and new_value >= lt:
+                    if integral and is_int_field:
+                        new_value = lt - 1
+                    elif isinstance(default_value, (int, float)) and default_value < lt:
+                        new_value = default_value
+            if new_value == value:
+                continue
+            # 保持整数性：原来是整数且夹取结果仍是整数时存 int，否则存 float
+            if integral and float(new_value).is_integer():
+                new_value = int(new_value)
+            else:
+                new_value = float(new_value)
+            from module.logger import logger
+            logger.warning(
+                f'Field {name} value {raw!r} out of range, clamped to {new_value!r}')
+            data[name] = new_value
+        return data
+
     def __init__(self, *args, **kwargs):
+        def _is_integral(value: Any) -> bool:
+            if isinstance(value, bool):
+                return False
+            if isinstance(value, int):
+                return True
+            if isinstance(value, float):
+                return value.is_integer()
+            if isinstance(value, str):
+                try:
+                    return float(value).is_integer()
+                except ValueError:
+                    return False
+            return False
+
         try:
             super().__init__(*args, **kwargs)
         except ValidationError as exc:
             """
-            During the initialization of the ConfigBase class, 
-            if a ValidationError occurs, the default value of the field is used to initialize the field, 
-            and the exception is re-raised after the initialization is complete.
+            During the initialization of the ConfigBase class,
+            if a ValidationError occurs, out-of-range numeric fields are
+            clamped to the violated bound and format errors
+            (FormatValueError) fall back to the field default; business-rule
+            rejections and all other errors are re-raised.
             """
+            from pydantic_core import PydanticUndefined
             range_error_types = ('greater_than_equal', 'greater_than',
-                                 'less_than', 'less_than_equal', 'value_error')
-            # Substitute defaults for *every* out-of-range field, not just the
-            # first error, otherwise fixing one field still leaves the rest
-            # to fail the retry.
-            fixed_keys = []
+                                 'less_than', 'less_than_equal')
+            # Fix *every* fixable field, not just the first error, otherwise
+            # fixing one field still leaves the rest to fail the retry.
+            fixed = []
             for exc_info in exc.errors():
-                if exc_info.get('type') not in range_error_types:
-                    raise exc
+                error_type = exc_info.get('type')
                 loc = exc_info.get('loc') or ()
                 if len(loc) != 1 or loc[0] not in self.model_fields:
                     raise exc
-                # 格式类非法值（value_error）同样字段级回退默认，避免单个手改
-                # 字段让整个配置加载失败；无默认值的字段无法回退，维持上抛
-                from pydantic_core import PydanticUndefined
-                if self.model_fields[loc[0]].default is PydanticUndefined:
+                key = loc[0]
+                field = self.model_fields[key]
+                # 值可能来自 positional 参数或 default_factory，kwargs 里没有就无从修补
+                if key not in kwargs:
                     raise exc
-                fixed_keys.append(loc[0])
+                original_value = kwargs[key]
+                new_value = None
+                clamped = False
+                if error_type in range_error_types:
+                    ctx = exc_info.get('ctx') or {}
+                    if error_type == 'greater_than_equal':
+                        bound = ctx.get('ge')
+                        if bound is not None:
+                            new_value, clamped = bound, True
+                    elif error_type == 'less_than_equal':
+                        bound = ctx.get('le')
+                        if bound is not None:
+                            new_value, clamped = bound, True
+                    elif error_type == 'greater_than':
+                        bound = ctx.get('gt')
+                        if (bound is not None and _is_integral(original_value)
+                                and getattr(field, 'annotation', None) is int):
+                            new_value, clamped = bound + 1, True
+                    elif error_type == 'less_than':
+                        bound = ctx.get('lt')
+                        if (bound is not None and _is_integral(original_value)
+                                and getattr(field, 'annotation', None) is int):
+                            new_value, clamped = bound - 1, True
+                    if not clamped:
+                        # 无法夹取（非整数或缺少边界）时退回默认值
+                        if field.default is PydanticUndefined:
+                            raise exc
+                        new_value = field.default
+                elif error_type == 'value_error':
+                    # 只有格式解析失败允许回退默认值，业务规则拒绝必须上抛
+                    ctx = exc_info.get('ctx') or {}
+                    if not isinstance(ctx.get('error'), FormatValueError):
+                        raise exc
+                    if field.default is PydanticUndefined:
+                        raise exc
+                    new_value = field.default
+                else:
+                    raise exc
+                fixed.append((key, new_value, clamped))
             from module.logger import logger
-
-            for val_error_key in fixed_keys:
-                default_value = self.model_fields[val_error_key].default
-                original_value = kwargs.get(val_error_key, '<missing>')
-                kwargs[val_error_key] = default_value
-                logger.warning(
-                    f'Field {val_error_key} has invalid value {original_value!r}, '
-                    f'using default value {default_value!r}')
+            for key, new_value, clamped in fixed:
+                original_value = kwargs.get(key, '<missing>')
+                kwargs[key] = new_value
+                if clamped:
+                    logger.warning(
+                        f'Field {key} value {original_value!r} out of range, '
+                        f'clamped to {new_value!r}')
+                else:
+                    logger.warning(
+                        f'Field {key} has invalid value {original_value!r}, '
+                        f'using default value {new_value!r}')
             logger.warning(repr(exc))
             logger.warning(str(kwargs))
             super().__init__(*args, **kwargs)

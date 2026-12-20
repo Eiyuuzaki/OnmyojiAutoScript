@@ -6,6 +6,7 @@ from time import sleep
 from typing import Union
 
 from module.atom.click import RuleClick
+from module.atom.image import RuleImage
 from module.atom.long_click import RuleLongClick
 from module.atom.ocr import RuleOcr
 from module.base.timer import Timer
@@ -360,7 +361,7 @@ class SwitchSoul(BaseTask, SwitchSoulAssets):
 
     def ocr_appear_click_by_rule(self,
                                  target: RuleOcr,
-                                 action: Union[RuleClick, RuleLongClick] = None,
+                                 action: Union[RuleClick, RuleLongClick, RuleImage] = None,
                                  interval: float = None,
                                  duration: float = None) -> bool:
         """
@@ -382,13 +383,15 @@ class SwitchSoul(BaseTask, SwitchSoulAssets):
             self.device.click(x=x, y=y, control_name=target.name)
             return True
         # 显式动作：保留原语义，x 取动作坐标、y 取识别目标 area 的上边
+        # RuleLongClick 是 RuleClick 的子类，必须先判
         if isinstance(action, RuleLongClick):
             x, _ = action.coord()
             duration_ms = action.duration if duration is None else duration
             self.device.long_click(x=x, y=y1, duration=duration_ms / 1000,
                                    control_name=target.name)
             return True
-        if isinstance(action, RuleClick):
+        # RuleImage 动作（如 I_SOU_CLICK_PRESENT）同样用自身 coord() 的 x 坐标点击
+        if isinstance(action, (RuleClick, RuleImage)):
             x, _ = action.coord()
             self.device.click(x=x, y=y1, control_name=target.name)
             return True

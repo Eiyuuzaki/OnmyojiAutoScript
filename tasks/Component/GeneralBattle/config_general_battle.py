@@ -2,7 +2,9 @@
 # @author runhey
 # github https://github.com/runhey
 from enum import Enum
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from module.logger import logger
 
 class GreenMarkType(str, Enum):
     GREEN_LEFT1 = 'green_left1'
@@ -55,6 +57,40 @@ class GeneralBattleConfig(BaseModel):
 
     # 是否启动战斗时随机点击或者随机滑动
     random_click_swipt_enable: bool = Field(default=False, description='random_click_swipt_enable_help')
+
+    @field_validator('preset_team', mode='before')
+    @classmethod
+    def _clamp_preset_team(cls, value):
+        # 旧配置允许 preset_team=5，但队伍资产只有 1-4：在字段校验前夹到 [1, 4]；
+        # 非数字值原样返回，交给正常校验报错
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            number = value
+        elif isinstance(value, float):
+            if not value.is_integer():
+                return value
+            number = int(value)
+        elif isinstance(value, str):
+            text = value.strip()
+            try:
+                number = int(text)
+            except ValueError:
+                try:
+                    parsed = float(text)
+                except ValueError:
+                    return value
+                if not parsed.is_integer():
+                    return value
+                number = int(parsed)
+        else:
+            return value
+        clamped = min(max(number, 1), 4)
+        if clamped != number:
+            logger.warning(
+                f'preset_team value {value!r} out of range, clamped to {clamped!r}'
+            )
+        return clamped
 
     @model_validator(mode='after')
     def _check_green_mark_name(self):

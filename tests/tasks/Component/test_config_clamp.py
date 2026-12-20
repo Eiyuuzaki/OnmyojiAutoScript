@@ -1,0 +1,108 @@
+# MF-N / S-BH / S-BI / S-BF 回归测试：负数上限钳制到 0、格式/业务错误区分、
+# run_sequence 空段清洗、preset_team=5 迁移钳制。
+# 纯函数测试，只写不跑——待 Rin/NAS 在 OAS 运行环境执行。
+from datetime import timedelta
+
+import pytest
+from pydantic import Field, ValidationError, field_validator
+
+from tasks.Component.BaseActivity.config_activity import GeneralClimb
+from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig
+from tasks.Component.config_base import ConfigBase, TimeDelta
+
+
+@pytest.mark.parametrize("kwargs,field,expected", [
+    ({"ap_limit": -1}, "ap_limit", 0),       # 旧配置禁用语义：钳制到 0 而非默认 300
+    ({"pass_limit": -5}, "pass_limit", 0),
+    ({"boss_limit": -1}, "boss_limit", 0),
+    ({"ap100_limit": -1}, "ap100_limit", 0),
+    ({"ap_limit": "-1"}, "ap_limit", 0),     # 数字字符串同样钳制
+    ({"ap_limit": 10}, "ap_limit", 10),      # 正常值不动
+    ({"ap_limit": 0}, "ap_limit", 0),
+])
+def test_negative_limits_clamp_to_zero(kwargs, field, expected):
+    assert getattr(GeneralClimb(**kwargs), field) == expected
+
+
+def test_nested_clamp_via_parent_model():
+    # ConfigModel 顶层加载时 GeneralClimb 是嵌套模型，before 校验器仍须生效
+    from tasks.ActivityShikigami.config import ActivityShikigami
+
+    cfg = ActivityShikigami(general_climb={"ap_limit": -1, "pass_limit": -2})
+    assert cfg.general_climb.ap_limit == 0
+    assert cfg.general_climb.pass_limit == 0
+
+
+def test_bondling_limit_num_clamp():
+    # MF-N 兄弟路径：BondlingConfig.limit_num 同为 ge=0，负数不得回退默认 2000
+    from tasks.BondlingFairyland.config import BondlingConfig
+
+    assert BondlingConfig(limit_num=-1).limit_num == 0
+
+
+@pytest.mark.parametrize("raw,cleaned", [
+    ("pass,ap,", "pass,ap"),
+    ("pass,,ap", "pass,ap"),
+    (" pass , ap ", "pass,ap"),
+    ("pass,ap100,boss,ap", "pass,ap100,boss,ap"),
+])
+def test_run_sequence_empty_segments_cleaned(raw, cleaned):
+    cfg = GeneralClimb(run_sequence=raw)
+    assert cfg.run_sequence == cleaned
+    assert cfg.run_sequence_v == cleaned.split(",")
+
+
+@pytest.mark.parametrize("raw", [",,,", "", "pass,unknown"])
+def test_run_sequence_still_rejects_invalid(raw):
+    with pytest.raises(ValidationError):
+        GeneralClimb(run_sequence=raw)
+
+
+@pytest.mark.parametrize("value,expected", [(5, 4), (0, 1), (-3, 1), (3, 3), ("5", 4), (5.0, 4)])
+def test_preset_team_migration_clamp(value, expected):
+    assert GeneralBattleConfig(preset_team=value).preset_team == expected
+
+
+def test_preset_team_non_numeric_still_rejected():
+    with pytest.raises(ValidationError):
+        GeneralBattleConfig(preset_team="abc")
+
+
+class _Probe(ConfigBase):
+    interval: TimeDelta = Field(default=timedelta(hours=1))
+    guarded: int = Field(default=1)
+
+    @field_validator("guarded")
+    @classmethod
+    def _business_rule(cls, v):
+        if v == 13:
+            raise ValueError("business rule rejection")
+        return v
+
+
+def test_format_error_falls_back_to_default():
+    assert _Probe(interval="not-a-delta").interval == timedelta(hours=1)
+
+
+def test_business_rejection_propagates():
+    # S-BH：业务校验拒绝不得被静默改默认
+    with pytest.raises(ValidationError):
+        _Probe(guarded=13)
+
+
+class _BoundsProbe(ConfigBase):
+    count: int = Field(default=30, ge=1)
+    interval: float = Field(default=0.3, gt=0)
+
+
+def test_ge1_clamps_to_bound():
+    # ge=1 字段的 0 钳制到下界 1（最近合法值），不回退默认 30
+    assert _BoundsProbe(count=0).count == 1
+    assert _BoundsProbe(count=-2).count == 1
+
+
+def test_float_gt_falls_back_to_default_not_bound_plus_one():
+    # 浮点 gt=0：0.0 钳到默认值 0.3，而不是 bound+1 的 1.0
+    assert _BoundsProbe(interval=0.0).interval == 0.3
+    assert _BoundsProbe(interval=-1.0).interval == 0.3
+    assert _BoundsProbe(interval=0.5).interval == 0.5
