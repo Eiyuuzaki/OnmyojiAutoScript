@@ -22,6 +22,7 @@ PID 生命周期约定：客户端进程 PID 每次重启都会变，因此它**
 import os
 import re
 import json
+import getpass
 import shutil
 import subprocess
 import tempfile
@@ -358,7 +359,7 @@ def _desktop_state_is_new_format(state) -> bool:
 
 def _desktop_identity_verdict(recorded, current) -> str:
     """逐字段比较记录身份与当前身份，冲突时立即判定不匹配。"""
-    if not isinstance(recorded, dict):
+    if not isinstance(recorded, dict) or not _desktop_identity_record_valid(recorded):
         return 'unverifiable'
 
     recorded_exe = recorded.get('exe')
@@ -374,9 +375,6 @@ def _desktop_identity_verdict(recorded, current) -> str:
 
     recorded_created_status, recorded_created = _desktop_parse_created(
         recorded.get('created'))
-    if not (recorded_exe_status == 'valid'
-            or recorded_created_status == 'valid'):
-        return 'unverifiable'
     if recorded_exe_status == 'garbage' or recorded_created_status == 'garbage':
         return 'mismatch'
 
@@ -446,7 +444,17 @@ def _desktop_merge_identity(a, b) -> dict:
     else:
         created = created_a or created_b
 
-    return {'exe': exe, 'created': created}
+    merged = {'exe': exe, 'created': created}
+    if not _desktop_identity_record_valid(merged):
+        for normalized_exe, normalized_created in (
+                (exe_a, created_a), (exe_b, created_b)):
+            normalized = {
+                'exe': normalized_exe,
+                'created': normalized_created,
+            }
+            if _desktop_identity_record_valid(normalized):
+                return normalized
+    return merged
 
 
 def _desktop_exe_trusted_for_kill(exe, root=None) -> bool:
@@ -454,9 +462,10 @@ def _desktop_exe_trusted_for_kill(exe, root=None) -> bool:
     if not isinstance(exe, str) or not exe.strip():
         return False
     exe = exe.strip()
-    if os.path.basename(exe).lower() in ('onmyoji.exe', 'launch.exe'):
-        return True
-    return bool(root and _desktop_exe_under_root(exe, root))
+    return bool(
+        os.path.basename(exe).lower() in ('onmyoji.exe', 'launch.exe')
+        and root
+        and _desktop_exe_under_root(exe, root))
 
 
 def _desktop_process_parent_pid(pid):
@@ -525,6 +534,11 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4) -> bool:
         parent = _desktop_process_parent_pid(current)
         if parent <= 0 or parent in seen:
             return False
+        parent_created = _desktop_process_creation_time(parent)
+        child_created = _desktop_process_creation_time(current)
+        if (parent_created <= 0 or child_created <= 0
+                or parent_created > child_created):
+            return False
         if parent in normalized:
             return True
         seen.add(parent)
@@ -573,20 +587,51 @@ def _desktop_pending_cleanup_path(profile):
     """返回待清理记录文件路径。"""
     if profile is not None:
         return Path(profile) / 'oas_pending_cleanup.json'
+    try:
+        user = re.sub(r'[^A-Za-z0-9]', '_', getpass.getuser())
+    except Exception:
+        user = ''
+    if not user:
+        user = 'default'
+    return Path(tempfile.gettempdir()) / f'oas_pending_cleanup_{user}.json'
+
+
+def _desktop_pending_cleanup_legacy_path(profile):
+    if profile is not None:
+        return None
     return Path(tempfile.gettempdir()) / 'oas_pending_cleanup.json'
 
 
 def _desktop_pending_cleanup_records(profile) -> dict:
-    """读取跨轮次待核验清理记录；损坏或不可读时返回 None。"""
+    """读取跨轮次待核验清理记录；旧文件兼容一轮，过期损坏文件自动隔离。"""
     path = _desktop_pending_cleanup_path(profile)
+    read_path = path
     if not path.exists():
-        return {}
+        legacy = _desktop_pending_cleanup_legacy_path(profile)
+        if legacy is None or not legacy.exists():
+            return {}
+        read_path = legacy
     try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-    except Exception:
-        return None
-    if not isinstance(data, list):
-        return None
+        data = json.loads(read_path.read_text(encoding='utf-8'))
+        if not isinstance(data, list):
+            raise ValueError('待清理记录不是列表')
+    except Exception as e:
+        try:
+            mtime = read_path.stat().st_mtime
+        except Exception:
+            return None
+        if time.time() - mtime <= 600:
+            return None
+        corrupt = read_path.with_name(
+            read_path.name + f'.corrupt-{int(mtime)}')
+        try:
+            os.replace(read_path, corrupt)
+        except Exception as rename_error:
+            logger.error(
+                f'隔离损坏的待清理桌面进程记录失败: {read_path}: {rename_error}')
+            return None
+        logger.error(f'已隔离损坏的待清理桌面进程记录: {read_path} -> {corrupt}: {e}')
+        return {}
     records = {}
     for item in data:
         if not isinstance(item, dict):
@@ -612,9 +657,15 @@ def _desktop_pending_cleanup_records(profile) -> dict:
 def _desktop_write_pending_cleanup(profile, records) -> bool:
     """原子保存待核验清理记录。"""
     path = _desktop_pending_cleanup_path(profile)
+    legacy = _desktop_pending_cleanup_legacy_path(profile)
     try:
         if not records:
             path.unlink(missing_ok=True)
+            if legacy is not None and legacy != path:
+                try:
+                    legacy.unlink(missing_ok=True)
+                except Exception as e:
+                    logger.warning(f'删除旧待清理桌面进程记录失败: {legacy}: {e}')
             return True
         path.parent.mkdir(parents=True, exist_ok=True)
         data = []
@@ -630,6 +681,11 @@ def _desktop_write_pending_cleanup(profile, records) -> bool:
         temporary.write_text(json.dumps(data, ensure_ascii=False),
                              encoding='utf-8')
         os.replace(temporary, path)
+        if legacy is not None and legacy != path and legacy.exists():
+            try:
+                legacy.unlink()
+            except Exception as e:
+                logger.warning(f'删除旧待清理桌面进程记录失败: {legacy}: {e}')
         return True
     except Exception as e:
         logger.warning(f'写入待清理桌面进程记录失败: {path}: {e}')
@@ -637,7 +693,7 @@ def _desktop_write_pending_cleanup(profile, records) -> bool:
 
 
 def _desktop_cleanup_recorded_leftovers(state, exclude_pids=None,
-                                        profile=None) -> dict:
+                                        profile=None, root=None) -> dict:
     """按身份清理历史残留；无法确认归属的进程只登记待核验。"""
     records = _desktop_state_spawned_records(state)
     pending = _desktop_pending_cleanup_records(profile)
@@ -690,7 +746,7 @@ def _desktop_cleanup_recorded_leftovers(state, exclude_pids=None,
             current_exe = current.get('exe') if isinstance(current, dict) else ''
             if not current_exe:
                 remaining[pid] = recorded
-            elif _desktop_exe_trusted_for_kill(current_exe):
+            elif _desktop_exe_trusted_for_kill(current_exe, root):
                 to_kill.add(pid)
             else:
                 logger.warning(
@@ -701,7 +757,7 @@ def _desktop_cleanup_recorded_leftovers(state, exclude_pids=None,
 
     if to_kill:
         try:
-            still = _desktop_terminate_pids(to_kill, identities=records)
+            still = _desktop_terminate_pids(to_kill, root=root, identities=records)
         except Exception as e:
             logger.warning(f'清理历史桌面进程失败: {e}')
             still = to_kill
@@ -731,9 +787,16 @@ def _desktop_foreign_pending_launchers(profile) -> set:
             try:
                 data = json.loads(path.read_text(encoding='utf-8'))
                 if not isinstance(data, dict):
-                    return None
+                    raise ValueError('启动登记不是对象')
                 pid = int(str(data.get('launcher_pid')))
             except Exception:
+                try:
+                    mtime = path.stat().st_mtime
+                except Exception:
+                    return None
+                if time.time() - mtime > 600:
+                    logger.warning(f'跳过过期损坏的兄弟档案启动登记: {path}')
+                    continue
                 return None
             if pid <= 0 or not desktop_pid_alive(pid):
                 continue
@@ -1170,7 +1233,14 @@ def desktop_write_instance_state(profile, pid, spawned=None, spawned_identities=
         return
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        identity = _desktop_process_identity(pid)
+        identities = spawned_identities if isinstance(spawned_identities, dict) else {}
+        try:
+            pid_int = int(str(pid))
+        except (TypeError, ValueError, OverflowError):
+            pid_int = None
+        identity = _desktop_merge_identity(
+            identities.get(pid_int) if pid_int is not None else None,
+            _desktop_process_identity(pid))
         data = {'pid': int(pid), 'exe': identity.get('exe', ''),
                 'created': identity.get('created', 0)}
         if spawned is None:
@@ -1178,7 +1248,6 @@ def desktop_write_instance_state(profile, pid, spawned=None, spawned_identities=
             if 'spawned' in previous:
                 data['spawned'] = previous['spawned']
         else:
-            identities = spawned_identities or {}
             saved_spawned = {}
             for item in spawned:
                 try:
@@ -1187,11 +1256,11 @@ def desktop_write_instance_state(profile, pid, spawned=None, spawned_identities=
                 except (TypeError, ValueError, OverflowError):
                     continue
                 item_id = identities.get(spawned_pid) or item_identity
-                if not item_id.get('exe') and not item_id.get('created'):
-                    try:
-                        item_id = _desktop_process_identity(spawned_pid)
-                    except Exception:
-                        item_id = {}
+                try:
+                    item_id = _desktop_merge_identity(
+                        item_id, _desktop_process_identity(spawned_pid))
+                except Exception:
+                    pass
                 try:
                     created = int(item_id.get('created') or 0)
                 except (TypeError, ValueError, OverflowError):
@@ -1230,13 +1299,19 @@ def _desktop_state_identity_matches(state: dict) -> bool:
             return False
         try:
             hwnd = find_desktop_window_by_pid(pid)
-            return bool(hwnd)
         except EmulatorNotRunningError:
             return False
+        if not hwnd:
+            return False
+        exe = _desktop_process_image(pid)
+        if not exe:
+            return True
+        return os.path.basename(exe).lower() in (
+            'onmyoji.exe', 'launch.exe')
     current_exe = _desktop_process_image(pid)
-    if current_exe and os.path.basename(current_exe).lower() in (
-            'onmyoji.exe', 'launch.exe'):
-        return True
+    if current_exe:
+        return os.path.basename(current_exe).lower() in (
+            'onmyoji.exe', 'launch.exe')
     try:
         find_desktop_window_by_pid(pid)
         return True
@@ -1385,8 +1460,7 @@ def _desktop_terminate_pids(pids, wait: float = 5.0, root=None,
                     should_terminate = True
                 elif verdict == 'unverifiable':
                     exe = identity.get('exe', '')
-                    if os.path.basename(exe).lower() in (
-                            'onmyoji.exe', 'launch.exe'):
+                    if _desktop_exe_trusted_for_kill(exe, root):
                         should_terminate = True
                     else:
                         remaining.add(pid_int)
@@ -1575,7 +1649,7 @@ def _desktop_clear_launch_pending(profile) -> None:
 
 def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
                          attempt: int = 1, on_bound=None):
-    """启动客户端并等其窗口就绪；返回 (bound_pid, spawned_pids)，Popen 失败返回 None。
+    """启动客户端并等其窗口就绪；返回 (bound_pid, spawned_pids, spawned_identities)，Popen 失败返回 None。
 
     profile 非空时按档案隔离启动：cwd=档案目录（游戏数据 <cwd>\Documents 独立），
     env 的 USERPROFILE 指向档案内假主目录（SDK 账号库 Netease\\Mpay 独立）。
@@ -1609,16 +1683,19 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
         if pending_path is not None:
             try:
                 pending_path.parent.mkdir(parents=True, exist_ok=True)
-                pending_path.write_text(json.dumps({
+                pending_temporary = pending_path.with_name(
+                    pending_path.name + '.tmp')
+                pending_temporary.write_text(json.dumps({
                     'launcher_pid': proc.pid,
                     'exe': _desktop_process_image(proc.pid) or exe,
                     'created': launcher_created,
                 }, ensure_ascii=False), encoding='utf-8')
+                os.replace(pending_temporary, pending_path)
             except Exception as e:
                 logger.error(f'写入桌面启动登记失败，终止本轮进程: {pending_path}: {e}')
                 _desktop_terminate_pids(
                     spawned, root=root, identities=spawned_identities)
-                return 0, spawned
+                return 0, spawned, spawned_identities
     except Exception as e:
         logger.error(f'启动桌面客户端失败: {e}')
         return None
@@ -1740,7 +1817,7 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
                                     spawned_identities.get(pid), identity)
                     keep_pending = True
                     logger.info(f'桌面客户端已启动并就绪 PID={candidate["pid"]}')
-                    return candidate['pid'], spawned
+                    return candidate['pid'], spawned, spawned_identities
             time.sleep(1)
 
         final_job_pids = _desktop_job_member_pids(job) if job else None
@@ -1754,9 +1831,14 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
         if foreign is None or pending is None:
             extra = set()
             pending_orphans = {
-                p for p in last_candidate_pids | ambiguous_pids
+                p for p in last_candidate_pids
                 if desktop_pid_alive(p)
             }
+            ambiguous_alive = sorted(
+                p for p in ambiguous_pids if desktop_pid_alive(p))
+            if ambiguous_alive:
+                logger.warning(
+                    f'弱候选不登记待清理: {ambiguous_alive}')
         else:
             extra = {
                 p for p in last_candidate_pids
@@ -1770,12 +1852,12 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
                 }
                 remaining.update(_desktop_terminate_pids(
                     extra, root=root, identities=extra_identities))
-            pending_orphans = {
-                p for p in ambiguous_pids
-                if desktop_pid_alive(p)
-                and p not in foreign
-                and not _desktop_pid_descends_from(p, pending)
-            }
+            pending_orphans = set()
+            ambiguous_alive = sorted(
+                p for p in ambiguous_pids if desktop_pid_alive(p))
+            if ambiguous_alive:
+                logger.warning(
+                    f'弱候选不登记待清理: {ambiguous_alive}')
         pending_records = _desktop_pending_cleanup_records(profile)
         if pending_records is None:
             logger.error('无法读取待清理进程登记，启动超时进程未能持久化')
@@ -1788,7 +1870,7 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
                 logger.error('写入启动超时待清理进程登记失败')
         if remaining or pending_orphans:
             logger.error('启动超时进程身份无法立即确认，已登记待核验清理')
-        return 0, spawned
+        return 0, spawned, spawned_identities
     except Exception:
         final_job_pids = _desktop_job_member_pids(job) if job else None
         if final_job_pids:
@@ -1802,9 +1884,13 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
         remaining = _desktop_terminate_pids(
             spawned, root=root, identities=spawned_identities)
         pending_records = _desktop_pending_cleanup_records(profile)
+        ambiguous_alive = sorted(
+            p for p in ambiguous_pids if desktop_pid_alive(p))
+        if ambiguous_alive:
+            logger.warning(
+                f'异常清理时弱候选不登记待清理: {ambiguous_alive}')
         if pending_records is not None:
-            for pid in set(remaining) | {
-                    p for p in ambiguous_pids if desktop_pid_alive(p)}:
+            for pid in remaining:
                 identity = _desktop_process_identity(pid)
                 pending_records[pid] = _desktop_merge_identity(
                     pending_records.get(pid), identity)
@@ -1866,7 +1952,16 @@ def desktop_launch_instance(config) -> bool:
                 except (TypeError, ValueError, OverflowError):
                     parsed_state_pid = None
                 foreign = _desktop_foreign_owned_pids(profile)
-                if foreign is None or parsed_state_pid in foreign:
+                if foreign is None:
+                    logger.error(
+                        f'档案状态 PID={state_pid} 属于兄弟档案或归属不可确认，拒绝复用')
+                    return False
+                if parsed_state_pid in foreign:
+                    verdict = _desktop_state_identity_verdict(state)
+                    if verdict != 'mismatch':
+                        logger.warning(
+                            f'档案状态 PID={state_pid} 属于兄弟档案或归属不可确认，拒绝复用')
+                        return False
                     identity_ok = False
                     logger.warning(f'档案状态 PID={state_pid} 属于兄弟档案或归属不可确认，拒绝复用')
             if identity_ok:
@@ -1894,7 +1989,7 @@ def desktop_launch_instance(config) -> bool:
             on_bound=lambda pid, hwnd: desktop_rename_window(hwnd, config))
         if result is None:
             return False
-        bound_pid, spawned = result
+        bound_pid, spawned, spawned_identities = result
         if not bound_pid:
             logger.error('客户端已启动但未识别到游戏窗口')
             return False
@@ -1902,7 +1997,8 @@ def desktop_launch_instance(config) -> bool:
             remaining = _desktop_cleanup_recorded_leftovers(
                 state,
                 exclude_pids=set(spawned) | {bound_pid},
-                profile=profile)
+                profile=profile,
+                root=root)
         except Exception as e:
             logger.warning(f'清理旧实例残留失败，保留其状态记录: {e}')
             excluded = set(spawned) | {bound_pid}
@@ -1913,9 +2009,12 @@ def desktop_launch_instance(config) -> bool:
             }
         merged = set(spawned) | set(remaining)
         identities = {
-            p: _desktop_process_identity(p) for p in spawned
+            p: _desktop_merge_identity(
+                spawned_identities.get(p), _desktop_process_identity(p))
+            for p in spawned
         }
-        identities.update(remaining)
+        for p, identity in remaining.items():
+            identities[p] = _desktop_merge_identity(identities.get(p), identity)
         desktop_write_instance_state(
             profile, bound_pid, spawned=merged,
             spawned_identities=identities)
@@ -2189,10 +2288,7 @@ class DesktopWindow:
             except (TypeError, ValueError, OverflowError):
                 pid_int = None
             trusted = (
-                isinstance(exe, str)
-                and os.path.basename(exe).lower() in (
-                    'onmyoji.exe', 'launch.exe')
-                and (not root or _desktop_exe_under_root(exe, root))
+                _desktop_exe_trusted_for_kill(exe, root)
                 and foreign is not None
                 and pid_int is not None
                 and pid_int not in foreign)
@@ -2432,12 +2528,25 @@ class DesktopWindow:
 
             prior_state = desktop_read_instance_state(profile)
             prior_pid = prior_state.get('pid')
-            if (prior_pid and desktop_pid_alive(prior_pid)
-                    and _desktop_state_identity_verdict(prior_state) == 'unverifiable'
-                    and not _desktop_state_identity_matches(prior_state)):
-                logger.error(
-                    f'档案状态 PID={prior_pid} 身份不可确认，拒绝重复启动')
-                return False
+            if prior_pid and desktop_pid_alive(prior_pid):
+                prior_verdict = _desktop_state_identity_verdict(prior_state)
+                if (prior_verdict == 'unverifiable'
+                        and not _desktop_state_identity_matches(prior_state)):
+                    logger.error(
+                        f'档案状态 PID={prior_pid} 身份不可确认，拒绝重复启动')
+                    return False
+                if profile is not None:
+                    foreign = _desktop_foreign_owned_pids(profile)
+                    try:
+                        prior_pid_int = int(str(prior_pid))
+                    except (TypeError, ValueError, OverflowError):
+                        prior_pid_int = None
+                    if (foreign is None
+                            or (prior_pid_int in foreign
+                                and prior_verdict != 'mismatch')):
+                        logger.error(
+                            f'档案状态 PID={prior_pid} 属于兄弟档案或归属不可确认，拒绝重复启动')
+                        return False
             carried = {}
 
             def persist_carried():
@@ -2459,7 +2568,7 @@ class DesktopWindow:
                     if carried:
                         persist_carried()
                     return False
-                bound_pid, spawned_pid = pids
+                bound_pid, spawned_pid, spawned_identities = pids
                 if bound_pid:
                     spawned_pid = set(spawned_pid)
                     try:
@@ -2468,7 +2577,8 @@ class DesktopWindow:
                             exclude_pids=spawned_pid
                             | ({bound_pid} if bound_pid else set())
                             | set(carried),
-                            profile=profile)
+                            profile=profile,
+                            root=root)
                     except Exception as e:
                         logger.warning(f'清理旧实例残留失败，保留其状态记录: {e}')
                         excluded = spawned_pid | {bound_pid} | set(carried)
@@ -2480,10 +2590,17 @@ class DesktopWindow:
                     self._desktop_spawned_pids = (
                         spawned_pid | set(remaining) | set(carried))
                     identities = {
-                        p: _desktop_process_identity(p) for p in spawned_pid
+                        p: _desktop_merge_identity(
+                            spawned_identities.get(p),
+                            _desktop_process_identity(p))
+                        for p in spawned_pid
                     }
-                    identities.update(remaining)
-                    identities.update(carried)
+                    for p, identity in remaining.items():
+                        identities[p] = _desktop_merge_identity(
+                            identities.get(p), identity)
+                    for p, identity in carried.items():
+                        identities[p] = _desktop_merge_identity(
+                            identities.get(p), identity)
                     self._desktop_spawned_identities = identities
                     desktop_write_instance_state(
                         profile, bound_pid,
@@ -2494,12 +2611,18 @@ class DesktopWindow:
                 if attempt == 1:
                     logger.warning('第 1 轮启动未就绪，清理本轮客户端后重试')
                 identities = {
-                    p: _desktop_process_identity(p) for p in spawned_pid
+                    p: _desktop_merge_identity(
+                        spawned_identities.get(p), _desktop_process_identity(p))
+                    for p in spawned_pid
                 }
                 self._desktop_kill_pids(spawned_pid, identities=identities)
                 for p in spawned_pid:
                     if desktop_pid_alive(p):
-                        carried[p] = _desktop_process_identity(p)
+                        carried[p] = _desktop_merge_identity(
+                            carried.get(p),
+                            _desktop_merge_identity(
+                                spawned_identities.get(p),
+                                _desktop_process_identity(p)))
             logger.error('桌面客户端连续 2 轮启动均未就绪，请检查客户端状态与机器负载')
             if carried:
                 persist_carried()
@@ -2557,10 +2680,8 @@ class DesktopWindow:
                             logger.warning(
                                 f'跳过清理桌面客户端 PID={pid_int}：身份判定为 {verdict}')
                             break
-                        if verdict == 'unverifiable' and not (
-                                isinstance(exe, str)
-                                and os.path.basename(exe).lower() in (
-                                    'onmyoji.exe', 'launch.exe')):
+                        if (verdict == 'unverifiable'
+                                and not _desktop_exe_trusted_for_kill(exe, root)):
                             logger.warning(
                                 f'跳过清理桌面客户端 PID={pid_int}：身份不可确认且进程映像不可信')
                             break
@@ -2643,7 +2764,8 @@ class DesktopWindow:
             excluded = {excluded_pid} if excluded_pid is not None else set()
             try:
                 remaining = _desktop_cleanup_recorded_leftovers(
-                    state, exclude_pids=excluded, profile=profile)
+                    state, exclude_pids=excluded, profile=profile,
+                    root=self.desktop_resolve_install_root())
             except Exception as e:
                 logger.warning(f'清理旧实例残留失败，保留其状态记录: {e}')
                 remaining = {
@@ -2751,7 +2873,9 @@ class DesktopWindow:
             identities = {}
             self._desktop_spawned_identities = identities
         try:
-            identities[int(str(pid))] = _desktop_process_identity(pid)
+            pid_int = int(str(pid))
+            identities[pid_int] = _desktop_merge_identity(
+                identities.get(pid_int), _desktop_process_identity(pid))
         except (TypeError, ValueError, OverflowError):
             pass
         desktop_write_instance_state(
@@ -2893,6 +3017,7 @@ class DesktopWindow:
             bound = None
 
         profile = self.desktop_profile_dir()
+        root = self.desktop_resolve_install_root()
         foreign = _desktop_foreign_owned_pids(profile)
         if foreign is None:
             self._desktop_spawned_pids = {
@@ -2925,9 +3050,7 @@ class DesktopWindow:
                 current_exe = current.get('exe') if isinstance(current, dict) else ''
                 if not current_exe:
                     retained.add(p)
-                elif (isinstance(current_exe, str)
-                      and os.path.basename(current_exe).lower() in (
-                          'onmyoji.exe', 'launch.exe')):
+                elif _desktop_exe_trusted_for_kill(current_exe, root):
                     leftovers.add(p)
                 else:
                     logger.warning(f'跳过清理 spawned PID={p}：身份不明且程序不可信')
@@ -2998,9 +3121,7 @@ class DesktopWindow:
             }
         if cached is not None and state_recorded is not None:
             return _desktop_merge_identity(cached, state_recorded)
-        if cached is not None:
-            if _desktop_identity_record_valid(cached):
-                return cached
+        if cached is not None and _desktop_identity_record_valid(cached):
             return cached
         return state_recorded
 
@@ -3047,10 +3168,7 @@ class DesktopWindow:
             foreign = (_desktop_foreign_owned_pids(profile)
                        if profile is not None else set())
             trusted = (
-                isinstance(exe, str)
-                and os.path.basename(exe).lower() in (
-                    'onmyoji.exe', 'launch.exe')
-                and (not root or _desktop_exe_under_root(exe, root))
+                _desktop_exe_trusted_for_kill(exe, root)
                 and foreign is not None
                 and pid_int not in foreign)
             if not trusted:
