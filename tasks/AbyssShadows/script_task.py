@@ -93,6 +93,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         self.boss_fight_count = 0
         self.general_fight_count = 0
         self.elite_fight_count = 0
+        self.battle_failed = False
 
         today = datetime.now().weekday()
         if today not in [4, 5, 6]:
@@ -132,6 +133,9 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                     if not self.find_enemy(enemy_type):
                         logger.warning(f"Failed to find {enemy_type.name} enemy, exit")
                         break
+                if self.battle_failed:
+                    success = False
+                    break
                 logger.info(f"Current fight times: boss {self.boss_fight_count} times, general {self.general_fight_count}  times, elite {self.elite_fight_count} times")
                 # 正常应该打完一个区域了，检查攻打次数，如没打够则切换到下一个区域，默认神龙 -> 孔雀 -> 白藏主 -> 黑豹
                 if self.boss_fight_count >= 2 and self.general_fight_count >= 4 and self.elite_fight_count >= 6:
@@ -143,13 +147,19 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                     current_area = self.check_current_area()
                     logger.info(f"Current area is {current_area}, switch to next area")
                     if current_area == AreaType.DRAGON:
-                        self.change_area(AreaType.PEACOCK)
+                        if not self.change_area(AreaType.PEACOCK):
+                            success = False
+                            break
                         continue
                     elif current_area == AreaType.PEACOCK:
-                        self.change_area(AreaType.FOX)
+                        if not self.change_area(AreaType.FOX):
+                            success = False
+                            break
                         continue
                     elif current_area == AreaType.FOX:
-                        self.change_area(AreaType.LEOPARD)
+                        if not self.change_area(AreaType.LEOPARD):
+                            success = False
+                            break
                         continue
                     else:
                         logger.warning("All enemy types have been defeated, but not enough enemy to fight, exit")
@@ -162,16 +172,25 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                 if self.boss_fight_count < 2:
                     self.boss_fight_count = self.fight_and_switch(EnemyType.BOSS, 2, self.boss_fight_count,
                                                              lambda: self.switch_area())
+                    if self.battle_failed:
+                        success = False
+                        break
 
                 # 2. 攻打 2 个 GENERAL
                 if self.general_fight_count < 4:
                     self.general_fight_count = self.fight_and_switch(EnemyType.GENERAL, 4, self.general_fight_count,
                                                                 lambda: self.switch_area())
+                    if self.battle_failed:
+                        success = False
+                        break
 
                 # 3. 攻打 3 个 ELITE
                 if self.elite_fight_count < 6:
                     self.elite_fight_count = self.fight_and_switch(EnemyType.ELITE, 6, self.elite_fight_count,
                                                               lambda: self.switch_area())
+                    if self.battle_failed:
+                        success = False
+                        break
 
                 # 检查是否已完成所有任务
                 logger.info(f"Current fight times: boss {self.boss_fight_count} times, general {self.general_fight_count} times, elite {self.elite_fight_count} times")
@@ -189,7 +208,8 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                             break
                     logger.info(f"Current fight times: boss {self.boss_fight_count} times, general {self.general_fight_count}  times, elite {self.elite_fight_count} times")
                     logger.warning("All enemy types have been defeated, but not enough enemy to fight, exit")
-                    success = True
+                    # 兜底战斗失败时不得按成功收尾
+                    success = not self.battle_failed
                     break
 
         # 保持好习惯，一个任务结束了就返回到庭院，方便下一任务的开始
@@ -218,24 +238,38 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
 
     #攻击并进行区域切换
     def fight_and_switch(self, enemy_type, required_count, fight_count, next_area_func):
+        if enemy_type == EnemyType.BOSS:
+            count_attr = "boss_fight_count"
+        elif enemy_type == EnemyType.GENERAL:
+            count_attr = "general_fight_count"
+        else:
+            count_attr = "elite_fight_count"
         while fight_count < required_count: # 0-2
+            before = getattr(self, count_attr)
             if not self.find_enemy(enemy_type):
                 logger.warning(f"Failed to find {enemy_type.name} enemy, exit")
-                return fight_count
-            else:
-                if enemy_type == EnemyType.BOSS:
-                    fight_count += 1
-                elif enemy_type == EnemyType.GENERAL:
-                    fight_count += 2
-                elif enemy_type == EnemyType.ELITE:
-                    fight_count += 3
+                if self.battle_failed:
+                    return getattr(self, count_attr)
+                current_area = self.check_current_area()
+                if current_area == AreaType.LEOPARD:
+                    return getattr(self, count_attr)
+                if not next_area_func():
+                    return getattr(self, count_attr)
+                continue
+            fight_count = getattr(self, count_attr)
             logger.info(
                 f"Current fight times: boss {self.boss_fight_count} times, general {self.general_fight_count} times, elite {self.elite_fight_count} times")
 
             # 完成攻打后切换区域
             current_area = self.check_current_area()
-            if fight_count < required_count and current_area != AreaType.LEOPARD:
-                next_area_func()
+            if fight_count == before:
+                if current_area == AreaType.LEOPARD:
+                    return fight_count
+                if not next_area_func():
+                    return fight_count
+            elif fight_count < required_count and current_area != AreaType.LEOPARD:
+                if not next_area_func():
+                    return fight_count
         return fight_count
 
     def switch_area(self):
@@ -244,14 +278,19 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         current_area = self.check_current_area()
         logger.info(f"Current area is {current_area}, switch to next area")
         if current_area == AreaType.DRAGON:
-            self.change_area(AreaType.PEACOCK)
+            if self.change_area(AreaType.PEACOCK):
+                return True
         elif current_area == AreaType.PEACOCK:
-            self.change_area(AreaType.FOX)
+            if self.change_area(AreaType.FOX):
+                return True
         elif current_area == AreaType.FOX:
-            self.change_area(AreaType.LEOPARD)
+            if self.change_area(AreaType.LEOPARD):
+                return True
         else:
             logger.warning("All areas have been completed, exit")
-            raise StopIteration  # 退出循环
+            return False
+        self.battle_failed = True
+        return False
 
 
 
@@ -395,9 +434,14 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         logger.info(f"Run boss fight") 
         if self.click_enemy_area(ClickArea.BOSS):
             logger.info(f"Click {ClickArea.BOSS.name}")
-            self.run_general_battle_back(Monster_type="BOSS")
-            self.boss_fight_count += 1
-            logger.info(f'Fight, boss_fight_count {self.boss_fight_count} times')
+            battle_ok = self.run_general_battle_back(Monster_type="BOSS")
+            if battle_ok:
+                self.boss_fight_count += 1
+                logger.info(f'Fight, boss_fight_count {self.boss_fight_count} times')
+                return True
+            self.battle_failed = True
+            logger.warning("Boss battle did not complete, not counting fight")
+            return False
         else:
             success = False
         return success
@@ -415,9 +459,13 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                 break
             if self.click_enemy_area(general):
                 logger.info(f"Click {general.name}")
-                self.general_fight_count += 1
-                self.run_general_battle_back(Monster_type="GENERAL")
-                logger.info(f'Fight, general_fight_count {self.general_fight_count} times')
+                battle_ok = self.run_general_battle_back(Monster_type="GENERAL")
+                if battle_ok:
+                    self.general_fight_count += 1
+                    logger.info(f'Fight, general_fight_count {self.general_fight_count} times')
+                else:
+                    self.battle_failed = True
+                    return False
         return True
 
 
@@ -434,9 +482,13 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                 break
             if self.click_enemy_area(elite):
                 logger.info(f"Click {elite.name}")
-                self.elite_fight_count += 1
-                self.run_general_battle_back(Monster_type="ELITE")
-                logger.info(f'Fight, elite_fight_count {self.elite_fight_count} times')
+                battle_ok = self.run_general_battle_back(Monster_type="ELITE")
+                if battle_ok:
+                    self.elite_fight_count += 1
+                    logger.info(f'Fight, elite_fight_count {self.elite_fight_count} times')
+                else:
+                    self.battle_failed = True
+                    return False
         return True
 
     def click_enemy_area(self, click_area: ClickArea) -> bool:

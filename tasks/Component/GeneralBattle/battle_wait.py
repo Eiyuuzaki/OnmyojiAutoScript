@@ -88,6 +88,7 @@ from dataclasses import dataclass, field, fields
 from typing import TypeVar, ParamSpec, Callable
 from enum import Enum, auto
 from cached_property import cached_property
+import numpy as np
 
 from module.logger import logger
 from module.base.timer import Timer
@@ -806,6 +807,8 @@ class battle_wait_strategy:
                 options = battle_wait_options.options
                 if options is None:
                     options = {}
+            # 重入时先拒绝，避免破坏外层战斗状态；外层 handler 捕获异常后可继续战斗。
+            runtime.assert_battle_not_active()
             runtime.bind_owner(owner)
             runtime.reset_per_battle()
             runtime.update_options(options, plan=current_plan)
@@ -937,6 +940,24 @@ class runtime:
             cls.pub_ctx.cross.clear()
             for ctx in cls.pri_ctx.values():
                 ctx.cross.clear()
+
+    @classmethod
+    def assert_battle_not_active(cls):
+        with cls._lock:
+            if cls._battle_active:
+                raise RuntimeError('battle_wait_with_strategy is not reentrant: another battle is already running')
+
+    @classmethod
+    def acquire_battle(cls):
+        with cls._lock:
+            if cls._battle_active:
+                raise RuntimeError('battle_wait_with_strategy is not reentrant: another battle is already running')
+            cls._battle_active = True
+
+    @classmethod
+    def release_battle(cls):
+        with cls._lock:
+            cls._battle_active = False
 
     def __str__(self):
         pub = runtime.pub_ctx or PublicContext()
@@ -1812,12 +1833,12 @@ class BattleWait(BaseTask, GeneralBattleAssets):
         if battle_wait_plan is None:
             battle_wait_plan = BattleWaitPlan()
 
-        if runtime._battle_active:
-            raise RuntimeError('battle_wait_with_strategy is not reentrant: another battle is already running')
-        runtime._battle_active = True
-        # _bw_setup_default 会改写共享奖励资产的 name，结束时必须恢复
-        reward_names = (self.C_REWARD_1.name, self.C_REWARD_2.name, self.C_REWARD_3.name)
+        # acquire 失败时不得触发 finally 中的 release，故必须放在 try 之前。
+        runtime.acquire_battle()
+        reward_names = None
         try:
+            # _bw_setup_default 会改写共享奖励资产的 name，结束时必须恢复
+            reward_names = (self.C_REWARD_1.name, self.C_REWARD_2.name, self.C_REWARD_3.name)
             setup_name = battle_wait_plan.function_setup_name
             setup_func = getattr(self, setup_name, None)
             if not callable(setup_func):
@@ -1841,13 +1862,16 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                 handlers.append(handler)
             self.setup_hook(handlers=handlers)
 
-            # 无进展 300s 判定卡死（hook 集合变化或 handler 产生动作即算进展）；
-            # 整场 1800s 硬上限作为兜底，防止 handler 内部状态机停滞时永久挂死
-            progress_timer = Timer(300).start()
+            # 画面帧差、hook 集合变化或 handler 返回 BUSY 都算进展，1800s 硬上限为真正兜底。
+            progress_timer = Timer(600).start()
             hard_timer = Timer(1800).start()
             last_enabled = frozenset(runtime.hook_enabled())
+            previous_thumb = None
             while True:
                 self.screenshot()
+                previous_thumb, frame_changed = self._battle_frame_progress(previous_thumb)
+                if frame_changed:
+                    progress_timer.reset()
                 hook_enabled = runtime.hook_enabled()
                 enabled_snapshot = frozenset(hook_enabled)
                 if enabled_snapshot != last_enabled:
@@ -1870,8 +1894,26 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                     if result == HookSignal.CONTINUE:
                         continue
         finally:
-            runtime._battle_active = False
-            self.C_REWARD_1.name, self.C_REWARD_2.name, self.C_REWARD_3.name = reward_names
+            try:
+                # 先恢复共享资产名称，再释放重入标记，避免标记释放后新战斗读到未恢复的名称
+                if reward_names is not None:
+                    self.C_REWARD_1.name, self.C_REWARD_2.name, self.C_REWARD_3.name = reward_names
+            finally:
+                runtime.release_battle()
+
+    def _battle_frame_progress(self, previous_thumb):
+        """帧差进展检测：返回 (当前缩略图, 是否较上一帧有明显变化)。
+
+        步长采样避免全帧计算；image 为空或形状变化时不算进展。
+        astype 产生拷贝，避免缩略图与 device.image 缓冲别名导致帧差恒为 0。
+        """
+        image = self.device.image
+        if image is None:
+            return previous_thumb, False
+        thumb = image[::16, ::16].astype(np.int16)
+        if previous_thumb is None or previous_thumb.shape != thumb.shape:
+            return thumb, False
+        return thumb, bool(np.abs(thumb - previous_thumb).mean() > 2.0)
 
     @classmethod
     def setup_hook(cls, handlers: list[Callable]):

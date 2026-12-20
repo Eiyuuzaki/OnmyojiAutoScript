@@ -27,7 +27,7 @@ from module.config.utils import convert_to_underscore
 from module.config.config import Config
 from module.config.config_model import ConfigModel
 from module.config.instance_guard import InstanceGuard
-from module.config.anti_ban import AntiBanGuard
+from module.config.anti_ban import AntiBanGuard, pending_due
 from module.device.device import Device
 from module.device.env import IS_MACINTOSH, IS_WINDOWS
 from module.base.utils import load_module
@@ -353,8 +353,9 @@ class Script:
             # 排到当前时刻的任务；主动刷新调度器，发现已到期任务就提前结束等待。
             try:
                 self.config.update_scheduler()
-                pending = min((t.next_run for t in self.config.pending_task), default=None)
-                if pending is not None and pending <= datetime.now():
+                now = datetime.now()
+                wake = self.anti_ban_guard.wake_time(now, self.config.script.anti_ban)
+                if pending_due([t.next_run for t in self.config.pending_task], wake, now):
                     logger.info('Task due while waiting: break wait_until')
                     return False
             except Exception:
@@ -382,6 +383,7 @@ class Script:
             effective_next_run = task.next_run
             if antiban_wake is not None:
                 effective_next_run = max(effective_next_run, antiban_wake)
+            # effective_next_run 不写回 task.next_run，避免污染持久化调度；wait_until 到期检查已按 antiban wake 计算 effective 时间，不会活锁。
             if not self._try_acquire_queue_token():
                 self._reload_config()
                 continue
