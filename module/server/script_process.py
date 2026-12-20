@@ -35,11 +35,19 @@ class ScriptProcess(ScriptWSManager):
         # 启停串行化：start/stop 含 await 让出点，无锁并发会覆盖 _process 使先起进程成孤儿
         self._lifecycle_lock = asyncio.Lock()
 
-    async def start(self):
+    def is_process_alive(self) -> bool:
+        return self._process is not None and self._process.is_alive()
+
+    async def start(self) -> bool:
+        """Start the script process; return False if the previous process is still running."""
         async with self._lifecycle_lock:
-            if self._process is not None:
+            previous = self._process
+            if previous is not None:
                 logger.warning(f'Script {self.config_name} is initialized, first stop it')
-                await self._stop_locked()
+                stopped = await self._stop_locked()
+                if not stopped:
+                    logger.error(f'Script {self.config_name} process is still running; start refused')
+                    return False
             process = multiprocessing.Process(target=func,
                                               args=(self.config_name, self.state_queue, self.log_pipe_in,),
                                               name=self.config_name,
@@ -48,46 +56,71 @@ class ScriptProcess(ScriptWSManager):
             try:
                 process.start()
             except Exception:
-                # 启动失败回滚：不置 RUNNING、不留未启动的 Process 对象
-                self._process = None
-                self.state = ScriptState.INACTIVE
+                def alive_or_unknown(candidate):
+                    if candidate is None:
+                        return False
+                    try:
+                        return candidate.is_alive()
+                    except Exception:
+                        # start 状态无法确认时保留引用，避免丢失可能仍存活的进程
+                        return True
+
+                self._process = process if alive_or_unknown(process) else (
+                    previous if alive_or_unknown(previous) else None
+                )
+                self.state = ScriptState.WARNING if self._process is not None else ScriptState.INACTIVE
                 await self.broadcast_state({"state": self.state})
                 raise
             self._process = process
             self.state = ScriptState.RUNNING
             await self.broadcast_state({"state": self.state})
+            return True
 
-    async def stop(self):
+    async def stop(self) -> bool:
         async with self._lifecycle_lock:
-            await self._stop_locked()
+            return await self._stop_locked()
 
-    async def _stop_locked(self):
-        self.state = ScriptState.INACTIVE
+    async def _stop_locked(self) -> bool:
         if self._process is None:
+            if self.state != ScriptState.INACTIVE:
+                logger.warning(f'Script {self.config_name} has no process reference while state is {self.state}')
+            self.state = ScriptState.INACTIVE
             await self.broadcast_state({"state": self.state})
             logger.warning(f'Script {self.config_name} process is removed')
-            return
+            return True
+
         process = self._process
-        if process.is_alive():
-            process.terminate()
-        else:
-            logger.warning(f'Script {self.config_name} is not running')
-        # join 移到线程执行，不阻塞事件循环；未 start 的 Process 无 _popen，join 会抛错
-        if process._popen is not None:
-            await asyncio.to_thread(process.join, timeout=0.7)
-        if process.is_alive():
-            logger.error(f'Script {self.config_name} subprocess terminate failed')
-            process.kill()
-        # 确认旧进程退出并回收后，才允许启动新进程
-        if process._popen is not None:
-            await asyncio.to_thread(process.join, timeout=5)
-        if process.is_alive():
-            # 仍存活时保留引用并置 WARNING，不丢弃引用假装已停
-            logger.error(f'Script {self.config_name} subprocess still alive after kill')
+        try:
+            if process.is_alive():
+                process.terminate()
+            else:
+                logger.warning(f'Script {self.config_name} is not running')
+
+            # join 移到线程执行，不阻塞事件循环；未 start 的 Process 无 _popen，join 会抛错
+            if process._popen is not None:
+                await asyncio.to_thread(process.join, timeout=0.7)
+            if process.is_alive():
+                logger.error(f'Script {self.config_name} subprocess terminate failed')
+                process.kill()
+
+            # 确认旧进程退出并回收后，才允许启动新进程
+            if process._popen is not None:
+                await asyncio.to_thread(process.join, timeout=5)
+            if process.is_alive():
+                logger.error(f'Script {self.config_name} subprocess still alive after kill')
+                self.state = ScriptState.WARNING
+                await self.broadcast_state({"state": self.state})
+                return False
+        except Exception as e:
+            logger.exception(f'Script {self.config_name} stop failed: {e}')
             self.state = ScriptState.WARNING
-        else:
-            self._process = None
+            await self.broadcast_state({"state": self.state})
+            return False
+
+        self._process = None
+        self.state = ScriptState.INACTIVE
         await self.broadcast_state({"state": self.state})
+        return True
 
     async def coroutine_broadcast_state(self):
         try:

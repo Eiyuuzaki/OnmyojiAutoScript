@@ -16,6 +16,7 @@ from tasks.Component.config_base import TimeDelta
 
 
 script_app = APIRouter()
+_registry_lock = asyncio.Lock()
 
 
 @script_app.get('/test')
@@ -52,15 +53,54 @@ async def config_rename(old_name: str = '', new_name: str = ''):
     :param new_name: new config name
     :return: True or False
     """
-    if old_name == new_name or new_name == '':
-        return False
-    if old_name in mm.script_process:
-        if mm.script_process[old_name].state != ScriptState.INACTIVE:
-            await mm.script_process[old_name].stop()
-        del mm.script_process[old_name]
-    if not mm.rename(old_name, new_name):
-        raise HTTPException(status_code=400, detail='Rename failed')
-    return True
+    async with _registry_lock:
+        if old_name == new_name or new_name == '':
+            return False
+
+        sp = None
+        if new_name in mm.script_process:
+            target = mm.script_process[new_name]
+            try:
+                target_alive = target.is_process_alive()
+            except Exception:
+                target_alive = True
+            if target_alive or target.state != ScriptState.INACTIVE:
+                raise HTTPException(status_code=409, detail='Target script process is active, rename refused')
+
+        if old_name in mm.script_process:
+            sp = mm.script_process[old_name]
+            try:
+                old_alive = sp.is_process_alive()
+            except Exception:
+                old_alive = True
+            if sp.state != ScriptState.INACTIVE or old_alive:
+                if not await sp.stop():
+                    logger.error(f'Script {old_name} process is still running; rename refused')
+                    raise HTTPException(status_code=409, detail='Script process still running, rename refused')
+
+            try:
+                old_alive = sp.is_process_alive()
+            except Exception:
+                old_alive = True
+            if old_alive:
+                mm.script_process[old_name] = sp
+                raise HTTPException(status_code=409, detail='Script process still running, rename refused')
+            if mm.script_process.get(old_name) is sp:
+                del mm.script_process[old_name]
+
+        try:
+            renamed = mm.rename(old_name, new_name)
+        except Exception as e:
+            if sp is not None and old_name not in mm.script_process:
+                mm.script_process[old_name] = sp
+            logger.error(f'Rename failed: {e}')
+            raise HTTPException(status_code=400, detail='Rename failed') from e
+
+        if not renamed:
+            if sp is not None and old_name not in mm.script_process:
+                mm.script_process[old_name] = sp
+            raise HTTPException(status_code=400, detail='Rename failed')
+        return True
 
 
 @script_app.delete('/config')
@@ -70,15 +110,45 @@ async def config_delete(name: str = ''):
     :param name: config name
     :return: True or False
     """
-    if name == '' or name == 'template':
-        raise HTTPException(status_code=400, detail='Delete failed')
-    if name in mm.script_process:
-        if mm.script_process[name].state != ScriptState.INACTIVE:
-            await mm.script_process[name].stop()
-        del mm.script_process[name]
-    if not mm.delete(name):
-        raise HTTPException(status_code=400, detail='Delete failed')
-    return True
+    async with _registry_lock:
+        if name == '' or name == 'template':
+            raise HTTPException(status_code=400, detail='Delete failed')
+
+        sp = None
+        if name in mm.script_process:
+            sp = mm.script_process[name]
+            try:
+                process_alive = sp.is_process_alive()
+            except Exception:
+                process_alive = True
+            if sp.state != ScriptState.INACTIVE or process_alive:
+                if not await sp.stop():
+                    logger.error(f'Script {name} process is still running; delete refused')
+                    raise HTTPException(status_code=409, detail='Script process still running, delete refused')
+
+            try:
+                process_alive = sp.is_process_alive()
+            except Exception:
+                process_alive = True
+            if process_alive:
+                mm.script_process[name] = sp
+                raise HTTPException(status_code=409, detail='Script process still running, delete refused')
+            if mm.script_process.get(name) is sp:
+                del mm.script_process[name]
+
+        try:
+            deleted = mm.delete(name)
+        except Exception as e:
+            if sp is not None and name not in mm.script_process:
+                mm.script_process[name] = sp
+            logger.error(f'Delete failed: {e}')
+            raise HTTPException(status_code=400, detail='Delete failed') from e
+
+        if not deleted:
+            if sp is not None and name not in mm.script_process:
+                mm.script_process[name] = sp
+            raise HTTPException(status_code=400, detail='Delete failed')
+        return True
 
 
 @script_app.put('/config/task/copy')
@@ -104,9 +174,11 @@ async def task_group_copy(task_name: str, group_name: str, dest_config_name: str
 # ---------------------------------   脚本实例管理   ----------------------------------
 @script_app.get('/{script_name}/start')
 async def script_start(script_name: str):
-    if script_name not in mm.script_process:
-        mm.script_process[script_name] = ScriptProcess(script_name)
-    await mm.script_process[script_name].start()
+    async with _registry_lock:
+        if script_name not in mm.script_process:
+            mm.script_process[script_name] = ScriptProcess(script_name)
+        if not await mm.script_process[script_name].start():
+            raise HTTPException(status_code=409, detail='Script process still running, start refused')
     return
 
 @script_app.get('/{script_name}/stop')
