@@ -9,15 +9,22 @@ logger.info(BASE_FOLDER)
 def read_file(file):
     out = {}
     with open(file, 'r', encoding='utf-8') as f:
-        for line in f.readlines():
-            if not line.strip():
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith('#'):
                 continue
-            res = [s.strip() for s in line.split('==')]
-            if len(res) > 1:
-                name, version = res
+            # 限制分割次数并先处理三等号：合法的 package===version 用
+            # split('==') 会产生三段触发 ValueError。=== 的版本存为
+            # '=version'，write_file 以 name==version 拼回即可原样还原；
+            # 其余约束（>=、~=、URL、环境标记等）整行作 name 透传
+            if '===' in line:
+                name, version = line.split('===', 1)
+                out[name.strip()] = '=' + version.strip()
+            elif '==' in line:
+                name, version = line.split('==', 1)
+                out[name.strip()] = version.strip()
             else:
-                name, version = res[0], None
-            out[name] = version
+                out[line] = None
 
     return out
 

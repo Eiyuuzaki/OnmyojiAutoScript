@@ -42,21 +42,49 @@ class _QueueState:
         self._lock = FileLock(str(self.STATE_FILE) + ".lock", timeout=5)
 
     def read(self) -> dict:
-        """读取状态文件。
+        """读取并校验状态文件。
 
-        调用方需持有 _lock。文件不存在或损坏时返回空状态。
+        调用方需持有 _lock。仅文件不存在时返回空状态；
+        损坏或不可读时抛出异常，禁止自动接管执行权。
 
         Returns:
             dict: 包含 current、timestamp、queue 的状态字典。
         """
-        if not self.STATE_FILE.exists():
-            return {"current": None, "timestamp": None, "queue": []}
         try:
             with open(self.STATE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, IOError):
-            logger.warning("[InstanceGuard] State file corrupted, resetting")
+                state = json.load(f)
+            if (not isinstance(state, dict)
+                    or not {"current", "timestamp", "queue"}.issubset(state)):
+                raise ValueError("Invalid state structure")
+
+            current = state["current"]
+            timestamp = state["timestamp"]
+            queue = state["queue"]
+            if current is not None and (
+                    not isinstance(current, str) or not current):
+                raise ValueError("Invalid current holder")
+            if (not isinstance(queue, list)
+                    or any(not isinstance(name, str) or not name for name in queue)):
+                raise ValueError("Invalid waiting queue")
+
+            if current is None:
+                if timestamp is not None:
+                    raise ValueError("Timestamp without current holder")
+            else:
+                if not isinstance(timestamp, str):
+                    raise ValueError("Missing holder timestamp")
+                parsed = datetime.fromisoformat(timestamp)
+                if parsed.utcoffset() is not None:
+                    raise ValueError("Holder timestamp must use local naive time")
+            return state
+        except FileNotFoundError:
             return {"current": None, "timestamp": None, "queue": []}
+        except (ValueError, TypeError, OSError, UnicodeError) as e:
+            logger.error(
+                f"[InstanceGuard] Invalid state file; refusing takeover: {e}")
+            raise RuntimeError(
+                "Instance state is unreadable or corrupted; refusing takeover"
+            ) from e
 
     def write(self, state: dict) -> None:
         """写入状态文件。调用方需持有 _lock。"""
@@ -87,7 +115,12 @@ class _QueueState:
 
     def __enter__(self):
         self._lock.acquire()
-        return self.read()
+        try:
+            return self.read()
+        except BaseException:
+            # __enter__ 失败时不会调用 __exit__，必须自行释放锁
+            self._lock.release()
+            raise
 
     def __exit__(self, *args):
         self._lock.release()
@@ -120,22 +153,38 @@ class _Heartbeat:
         if self._thread and self._thread.is_alive():
             return
         self._token_lost.clear()
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
+        stop_event = threading.Event()
+        self._stop_event = stop_event
+        self._thread = threading.Thread(
+            target=self._loop, args=(stop_event,), daemon=True)
         self._thread.start()
         logger.info(
             f"[InstanceGuard] Heartbeat started for '{self._config_name}'")
 
     def stop(self) -> None:
-        """停止心跳线程。"""
-        self._stop_event.set()
-        self._thread = None
+        """通知心跳线程停止，并进行有界等待。"""
+        stop_event = self._stop_event
+        thread = self._thread
+        if stop_event is not None:
+            stop_event.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=6.0)
+        if thread is None or not thread.is_alive():
+            if self._thread is thread:
+                self._thread = None
+                self._stop_event = None
+        else:
+            # 保留仍存活的线程引用，防止提前启动第二个心跳线程
+            logger.warning("[InstanceGuard] Heartbeat is still stopping")
 
-    def _loop(self) -> None:
-        """心跳循环。每 INTERVAL 秒刷新 timestamp。"""
-        while not self._stop_event.wait(timeout=self.INTERVAL):
+    def _loop(self, stop_event: threading.Event) -> None:
+        """心跳循环。本轮始终使用启动时传入的停止事件。"""
+        while not stop_event.wait(timeout=self.INTERVAL):
             try:
                 with self._state._lock:
+                    # stop() 可能在等待文件锁期间被调用
+                    if stop_event.is_set():
+                        return
                     state = self._state.read()
                     if state["current"] == self._config_name:
                         state["timestamp"] = datetime.now().isoformat()

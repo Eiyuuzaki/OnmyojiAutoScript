@@ -73,12 +73,11 @@ class SelectedGrids:
             SelectedGrids:
         """
         def matched(obj):
-            flag = True
             for k, v in kwargs.items():
                 obj_v = obj.__getattribute__(k)
                 if type(obj_v) != type(v) or obj_v != v:
-                    flag = False
-            return flag
+                    return False
+            return True
 
         return SelectedGrids([grid for grid in self.grids if matched(grid)])
 
@@ -337,12 +336,13 @@ class RoadGrids:
         """
         grids = []
         for block in self.grids:
-            if any([grid.is_fleet for grid in block]):
+            if any(grid.is_fleet for grid in block):
                 continue
-            if any([grid.is_cleared for grid in block]):
+            if any(grid.is_cleared for grid in block):
                 continue
-            if block.count - block.select(is_enemy=True).count == 1:
-                grids += block.select(is_enemy=True).grids
+            enemies = block.select(is_enemy=True)
+            if block.count - enemies.count == 1:
+                grids += enemies.grids
         return SelectedGrids(grids)
 
     def first_roadblocks(self):
@@ -352,12 +352,13 @@ class RoadGrids:
         """
         grids = []
         for block in self.grids:
-            if any([grid.is_fleet for grid in block]):
+            if any(grid.is_fleet for grid in block):
                 continue
-            if any([grid.is_cleared for grid in block]):
+            if any(grid.is_cleared for grid in block):
                 continue
-            if block.select(is_enemy=True).count >= 1:
-                grids += block.select(is_enemy=True).grids
+            enemies = block.select(is_enemy=True)
+            if enemies.count >= 1:
+                grids += enemies.grids
         return SelectedGrids(grids)
 
     def combine(self, road):

@@ -1,6 +1,8 @@
 import operator
 import typing as t
 
+import numpy as np
+
 
 class SelectedGrids:
     def __init__(self, grids):
@@ -11,10 +13,9 @@ class SelectedGrids:
         return iter(self.grids)
 
     def __getitem__(self, item):
-        if isinstance(item, int):
-            return self.grids[item]
-        else:
+        if isinstance(item, slice):
             return SelectedGrids(self.grids[item])
+        return self.grids[item]
 
     def __contains__(self, item):
         return item in self.grids
@@ -73,12 +74,12 @@ class SelectedGrids:
             SelectedGrids:
         """
         def matched(obj):
-            flag = True
+            missing = object()
             for k, v in kwargs.items():
-                obj_v = obj.__getattribute__(k)
-                if type(obj_v) != type(v) or obj_v != v:
-                    flag = False
-            return flag
+                obj_v = getattr(obj, k, missing)
+                if obj_v is missing or obj_v != v:
+                    return False
+            return True
 
         return SelectedGrids([grid for grid in self.grids if matched(grid)])
 
@@ -110,10 +111,14 @@ class SelectedGrids:
         Returns:
             SelectedGrids:
         """
-        right.create_index(*on_attr)
+        on_attr = tuple(on_attr)
+        indexes = {}
+        for right_grid in right:
+            attr_value = tuple(getattr(right_grid, attr) for attr in on_attr)
+            indexes.setdefault(attr_value, right_grid)
         for grid in self:
-            attr_value = tuple([grid.__getattribute__(attr) for attr in on_attr])
-            right_grid = right.indexed_select(*attr_value).first_or_none()
+            attr_value = tuple(getattr(grid, attr) for attr in on_attr)
+            right_grid = indexes.get(attr_value)
             if right_grid is not None:
                 for attr in set_attr:
                     grid.__setattr__(attr, right_grid.__getattribute__(attr))
@@ -189,7 +194,10 @@ class SelectedGrids:
         Returns:
             SelectedGrids:
         """
-        return SelectedGrids(list(set(self.grids + grids.grids)))
+        try:
+            return SelectedGrids(list(set(self.grids + grids.grids)))
+        except TypeError:
+            return self.add_by_eq(grids)
 
     def add_by_eq(self, grids):
         """
@@ -216,7 +224,10 @@ class SelectedGrids:
         Returns:
             SelectedGrids:
         """
-        return SelectedGrids(list(set(self.grids).intersection(set(grids.grids))))
+        try:
+            return SelectedGrids(list(set(self.grids).intersection(set(grids.grids))))
+        except TypeError:
+            return self.intersect_by_eq(grids)
 
     def intersect_by_eq(self, grids):
         """
@@ -270,7 +281,6 @@ class SelectedGrids:
         Returns:
             SelectedGrids:
         """
-        import numpy as np
         if not self:
             return self
         location = np.array(self.location)
@@ -289,7 +299,6 @@ class SelectedGrids:
         Returns:
             SelectedGrids:
         """
-        import numpy as np
         if not self:
             return self
         vector = np.subtract(self.location, center)

@@ -18,6 +18,10 @@ from typing import Callable, List
 
 def cleanup_logs(log_dir: str = "./log", keep_days: int = 14):
     """删除 log_dir 下所有早于 keep_days 的文件夹和文件"""
+    if keep_days <= 0:
+        # 0/负数语义为不清理，避免把当天日志也删掉
+        logger.info(f"Skip log cleanup because keep_days is {keep_days}")
+        return
     log_path = Path(log_dir)
     if not log_path.exists():
         return  # 目录都没有，直接退出
@@ -109,7 +113,7 @@ console_hdlr = RichHandler(
     show_path=False,
     show_time=False,
     rich_tracebacks=True,
-    tracebacks_show_locals=True,
+    tracebacks_show_locals=False,
     tracebacks_extra_lines=3,
     tracebacks_width=160
 )
@@ -154,7 +158,7 @@ def set_file_logger(name=pyw_name, *, do_cleanup=False):
         show_time=False,
         show_level=False,
         rich_tracebacks=True,
-        tracebacks_show_locals=True,
+        tracebacks_show_locals=False,
         tracebacks_extra_lines=3,
         tracebacks_width=160,
         highlighter=NullHighlighter(),
@@ -212,6 +216,11 @@ class FlutterLogStream(TextIOBase):
 
 
 def set_func_logger(func):
+    # 重复设置回调时移除并关闭旧处理器，避免重复输出
+    for handler in list(logger.handlers):
+        if isinstance(handler, FlutterHandler):
+            logger.removeHandler(handler)
+            handler.close()
     stream = FlutterLogStream(func=func)
     stream_console = Console(
         file=stream,
@@ -227,7 +236,7 @@ def set_func_logger(func):
         show_time=False,
         show_level=True,
         rich_tracebacks=True,
-        tracebacks_show_locals=True,
+        tracebacks_show_locals=False,
         tracebacks_extra_lines=3,
         highlighter=NullHighlighter(),
     )
@@ -271,7 +280,7 @@ def print(*objects: ConsoleRenderable, **kwargs):
                 for renderable in _get_renderables(hdlr.console, *objects, **kwargs):
                     hdlr.console.file._func(str(renderable))
             elif isinstance(hdlr, RichHandler):
-                hdlr.console.print(*objects)
+                hdlr.console.print(*objects, **kwargs)
         except Exception as e:
             # 控制台不可用不能中断任务，只提示一次。
             if not getattr(logger, 'console_error', False):

@@ -236,11 +236,12 @@ class Quantity(BaseCor):
         if '/' in result:
             result_split = result.split('/')
             result = result_split[0]
-        result = cn2an.cn2an(result, 'smart')
+        if not result:
+            return 0
 
         try:
-            result = int(result)
-        except ValueError:
+            result = int(cn2an.cn2an(result, 'smart'))
+        except (ValueError, TypeError, OverflowError):
             logger.warning(f'[{self.name}]: Invalid quantity: {result}')
             result = 0
         return result

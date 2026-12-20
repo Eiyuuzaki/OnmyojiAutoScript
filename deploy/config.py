@@ -54,6 +54,9 @@ class ConfigModel:
     SSHExecutable: Optional[str] = None
 
     # Webui
+    # 默认监听全部接口且无密码（历史行为，远程访问依赖它）；read() 时
+    # 若仍是通配监听+空密码会输出安全警告。改默认值为回环属行为变更，
+    # 需迁移说明，不在此静默更改
     WebuiHost: str = "0.0.0.0"
     WebuiPort: int = 22267
     Language: str = "en-US"
@@ -116,6 +119,11 @@ class DeployConfig(ConfigModel):
             if hasattr(self, key):
                 super().__setattr__(key, value)
 
+        if str(self.config.get("WebuiHost", "")).strip() in ("0.0.0.0", "::", "") \
+                and not self.config.get("Password"):
+            logger.info("WARNING: Webui listens on all interfaces without a password; "
+                        "set Password or bind WebuiHost to 127.0.0.1 if not needed remotely")
+
     def write(self):
         poor_yaml_write(self.config, self.file)
 
@@ -146,7 +154,11 @@ class DeployConfig(ConfigModel):
     def execute(self, command, allow_failure=False, output=True):
         """
         Args:
-            command (str):
+            command (str): Single-line shell command built from trusted
+                deploy-internal parts. Config values interpolated into it
+                (Repository, GitProxy, PypiMirror, ...) are validated for
+                shell metacharacters at their call sites in git.py/pip.py;
+                do not pass unvalidated external input here.
             allow_failure (bool):
             output(bool):
 
@@ -154,6 +166,9 @@ class DeployConfig(ConfigModel):
             bool: If success.
                 Terminate installation if failed to execute and not allow_failure.
         """
+        if '\n' in command or '\r' in command:
+            logger.info(f"[ failure ] multi-line command rejected: {command!r}")
+            raise ExecutionError
         command = command.replace(r"\\", "/").replace("\\", "/").replace('"', '"')
         if not output:
             command = command + ' >nul 2>nul'

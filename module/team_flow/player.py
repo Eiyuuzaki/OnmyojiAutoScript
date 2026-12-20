@@ -12,7 +12,7 @@ from module.team_flow.task import Task
 class Player:
     def __init__(self, username: str):
         self.username = username
-        self.multi_tasks: dict[str: Task] = {}  # 缓存多人任务的列表
+        self.multi_tasks: dict[str, Task] = {}  # 缓存多人任务的列表
 
 
     def publish_data(self) -> dict:

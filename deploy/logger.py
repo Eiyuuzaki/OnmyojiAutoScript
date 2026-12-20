@@ -2,6 +2,9 @@ import logging
 import os
 import sys
 
+# deploy 全链路大量相对路径（./config/deploy.yaml、./toolkit/...）以
+# 仓库根为 cwd 为前提，此处在导入时切到仓库根是既有契约。真正移除
+# 全局 chdir 需联动审计全部相对路径，不属于保守修复范围，故保留并注明
 os.chdir(os.path.join(os.path.dirname(__file__), '../'))
 
 logger = logging.getLogger("deploy")

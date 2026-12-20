@@ -9,6 +9,7 @@ def replace_newline_with_br(input_text):
     return replaced_text
 
 def highlight_text(input_text):
+    input_text = escape(input_text)
     color_mapping = {
         r'\d{2}:\d{2}:\d{2}\.\d{3}': 'cyan',
         r'\bTrue\b': 'lime',

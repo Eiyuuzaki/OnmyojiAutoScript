@@ -454,7 +454,7 @@ class AssetsExtractor:
         获取所有json文件
         :return: json文件（带后缀）列表
         """
-        return [str(x) for x in self.task_path.rglob('*.json') if 'temp' not in str(x)]
+        return sorted(str(x) for x in self.task_path.rglob('*.json') if 'temp' not in str(x))
 
     @classmethod
     def read_file(cls, file: str) -> list:
@@ -471,16 +471,20 @@ class AssetsExtractor:
         return data
 
     @classmethod
+    def _first_item(cls, data):
+        if isinstance(data, list) and data and isinstance(data[0], dict):
+            return data[0]
+        return None
+
+    @classmethod
     def is_image_file(cls, data: list) -> bool:
         """
         判断是不是imagerule 文件
         :param data: 解析后的json数据，是list
         :return:
         """
-        item = data[0]
-        if 'imageName' in item:
-            return True
-        return False
+        item = cls._first_item(data)
+        return item is not None and 'imageName' in item
 
     @classmethod
     def is_click_file(cls, data: list) -> bool:
@@ -489,7 +493,9 @@ class AssetsExtractor:
         :param data: 解析后的json数据，是list
         :return:
         """
-        item = data[0]
+        item = cls._first_item(data)
+        if item is None:
+            return False
         # 按必要字段判断，允许 description / profile 等扩展字段。
         return (
             all(key in item for key in ('itemName', 'roiFront', 'roiBack'))
@@ -501,8 +507,8 @@ class AssetsExtractor:
     @classmethod
     def is_scatter_file(cls, data: list) -> bool:
         """polygon 字段标识 RuleScatter 文件。"""
-        item = data[0]
-        return 'polygon' in item
+        item = cls._first_item(data)
+        return item is not None and 'polygon' in item
 
     @classmethod
     def is_long_click_file(cls, data: list) -> bool:
@@ -511,22 +517,22 @@ class AssetsExtractor:
         :param data: 解析后的json数据，是list
         :return:
         """
-        item = data[0]
-        if 'duration' in item:
-            return True
-        return False
+        item = cls._first_item(data)
+        return item is not None and 'duration' in item
 
     @classmethod
     def is_swipe_file(cls, data: list) -> bool:
         """
-        判断是不是swipe rule 文件
+        判断是不是swipe rule 文件：有 mode 且无 keyword/duration/imageName
+        （OCR 同样有 mode，靠 keyword 区分；不依赖字段总数）
         :param data: 解析后的json数据，是list
         :return:
         """
-        item = data[0]
-        if 'mode' in item and len(item) == 5:
-            return True
-        return False
+        item = cls._first_item(data)
+        if item is None:
+            return False
+        return ('mode' in item
+                and not ({'keyword', 'duration', 'imageName'} & set(item)))
 
     @classmethod
     def is_ocr_file(cls, data: list) -> bool:
@@ -535,10 +541,8 @@ class AssetsExtractor:
         :param data: 解析后的json数据，是list
         :return:
         """
-        item = data[0]
-        if 'keyword' in item:
-            return True
-        return False
+        item = cls._first_item(data)
+        return item is not None and 'keyword' in item
 
     @classmethod
     def is_list_file(cls, data) -> bool:
@@ -566,31 +570,35 @@ class AssetsExtractor:
         :return:
         """
         result = ''
+        parts = []
         for file in self.all_json_file():
             data = self.read_file(file)
             if not data:
                 continue
 
             if self.is_list_file(data):
-                result += ListExtractor(file, data).result
+                parts.append(ListExtractor(file, data).result)
                 continue
             # 任务目录里还有卡片库索引之类的元数据，只把资源数组交给规则提取器。
             if not isinstance(data, list) or not isinstance(data[0], dict):
                 continue
             if 'roiBadge' in data[0] and 'roiRange' in data[0]:
-                result += FrameExtractor(file, data).result
+                parts.append(FrameExtractor(file, data).result)
             elif self.is_image_file(data):
-                result += ImageExtractor(file, data).result
+                parts.append(ImageExtractor(file, data).result)
             elif self.is_scatter_file(data):
-                result += ScatterExtractor(file, data).result
+                parts.append(ScatterExtractor(file, data).result)
             elif self.is_click_file(data):
-                result += ClickExtractor(file, data).result
+                parts.append(ClickExtractor(file, data).result)
             elif self.is_long_click_file(data):
-                result += LongClickExtractor(file, data).result
+                parts.append(LongClickExtractor(file, data).result)
             elif self.is_swipe_file(data):
-                result += SwipeExtractor(file, data).result
+                parts.append(SwipeExtractor(file, data).result)
             elif self.is_ocr_file(data):
-                result += OcrExtractor(file, data).result
+                parts.append(OcrExtractor(file, data).result)
+            else:
+                logger.error(f'{file} 无法识别的规则文件类型，已跳过')
+        result = ''.join(parts)
 
         if result == '':
             logger.error(f'There are no resource files under the {self.task_name} task')

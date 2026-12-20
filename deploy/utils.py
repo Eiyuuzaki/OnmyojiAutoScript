@@ -71,7 +71,7 @@ def poor_yaml_read(file):
     data = {}
     regex = re.compile(r'^(.*?):(.*?)$')
     with open(file, 'r', encoding='utf-8') as f:
-        for line in f.readlines():
+        for line in f:
             line = line.strip('\n\r\t ').replace('\\', '/')
             if line.startswith('#'):
                 continue
@@ -111,8 +111,19 @@ def poor_yaml_write(data, file, template_file=DEPLOY_TEMPLATE):
             value = "false"
         text = re.sub(f'{key}:.*?\n', f'{key}: {value}\n', text)
 
-    with open(file, 'w', encoding='utf-8', newline='') as f:
-        f.write(text)
+    # 同目录临时文件 + 原子替换：中断时不留下截断的 deploy.yaml
+    tmp = f'{file}.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8', newline='') as f:
+            f.write(text)
+        os.replace(tmp, file)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 @dataclass
 class DataProcessInfo:

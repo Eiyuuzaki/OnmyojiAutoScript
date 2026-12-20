@@ -57,25 +57,16 @@ class RuleClick:
         x, y, w, h = self.roi_front
         return x + w // 2, y + h // 2
 
-    def move(self, x: int, y: int) -> None:
+    def move(self, dx: int, dy: int) -> None:
         """
         移动roi_front, 需要限幅x是0-1280, y是0-720
-        :param x:
-        :param y:
+        :param dx: x方向增量
+        :param dy: y方向增量
         :return:
         """
         x, y, w, h = self.roi_front
-        x += x
-        y += y
-        if x <= 0 :
-            x = 0
-        elif x >= 1280:
-            x = 1280
-
-        if y <= 0 :
-            y = 0
-        elif y >= 720:
-            y = 720
+        x = max(0, min(x + dx, getattr(self, 'SCREEN_WIDTH', 1280)))
+        y = max(0, min(y + dy, getattr(self, 'SCREEN_HEIGHT', 720)))
 
         self.roi_front = x, y, w, h
 

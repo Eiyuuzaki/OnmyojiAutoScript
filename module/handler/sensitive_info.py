@@ -33,6 +33,14 @@ def handle_sensitive_text(text):
     """
     text = re.sub('File \"(.*?)AzurLaneAutoScript', 'File \"C:\\\\fakepath\\\\AzurLaneAutoScript', text)
     text = re.sub('\[Adb_binary\] (.*?)AzurLaneAutoScript', '[Adb_binary] C:\\\\fakepath\\\\AzurLaneAutoScript', text)
+    # 补充 OAS 项目路径脱敏，只匹配完整项目目录名
+    text = re.sub(
+        r'(File "|\[Adb_binary\] )(?:[^"\r\n]*[\\/])?'
+        r'(OnmyojiAutoScript|OAS)(?=[\\/"]|$)',
+        lambda match: f'{match[1]}C:\\fakepath\\{match[2]}',
+        text,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
     return text
 
 

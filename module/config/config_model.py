@@ -307,18 +307,24 @@ class ConfigModel(ConfigBase):
             return {}
 
         def extract_groups(sch):
-            # 从schema 中提取未解析的group的数据
-            # properties = properties_groups(sch)
+            # 从 schema 提取引用分组，跳过普通属性及无法解析的引用
             results = {}
-            properties = {}
-            for key, value in sch["properties"].items():
-                if 'items' in value:
-                    properties[key] = re.search(r"/([^/]+)$", value['items']['$ref']).group(1)
-                else:
-                    properties[key] = re.search(r"/([^/]+)$", value['$ref']).group(1)
-
-            for key, value in properties.items():
-                results[key] = sch["$defs"][value]
+            definitions = sch.get("$defs", sch.get("definitions", {}))
+            for key, value in sch.get("properties", {}).items():
+                if not isinstance(value, dict):
+                    continue
+                reference = value.get("items", value)
+                if not isinstance(reference, dict):
+                    continue
+                ref = reference.get("$ref")
+                if not isinstance(ref, str):
+                    continue
+                match = re.search(r"/([^/]+)$", ref)
+                if match is None:
+                    continue
+                definition = definitions.get(match.group(1))
+                if isinstance(definition, dict) and "properties" in definition:
+                    results[key] = definition
             return results
 
         def merge_value(groups, jsons, definitions) -> list[dict]:
@@ -354,12 +360,17 @@ class ConfigModel(ConfigBase):
         groups_value = groups.copy()
 
         result: dict[str, list] = {}
+        definitions = schema.get("$defs", schema.get("definitions", {}))
         for key, value in task.model_dump(context={'hide': True}).items():
             if key not in groups:
                 for group_name in groups.keys():
                     if group_name in key:
                         groups_value[key] = groups[group_name]
-            result[key] = merge_value(groups_value[key], value, schema["$defs"])
+                        break
+            if key not in groups_value:
+                # 无引用的普通属性不作为参数分组处理
+                continue
+            result[key] = merge_value(groups_value[key], value, definitions)
 
         return result
 
@@ -392,19 +403,30 @@ class ConfigModel(ConfigBase):
             value = False
 
         task_object = getattr(self, task, None)
-        group_object = getattr(task_object, group, None)
-        if group_object is None:  # deal list
-            matchs = re.findall(r'\d+', group)
-            index = int(matchs[-1]) - 1 if matchs else None
-            task_object_list = list(dict(task_object))
-            for k, v in dict(task_object).items():
-                if k not in group:
-                    continue
-                group_object = v[index] if group_object is None else None
-        argument_object = getattr(group_object, argument, None)
+        if task_object is None:
+            logger.error(f'Set arg {task}.{group}.{argument}.{value} failed')
+            return False
 
-        if argument_object is None:
-            logger.error(f'Set arg {task}.{group}.{argument} failed')
+        group_object = getattr(task_object, group, None)
+        if group_object is None:
+            # 列表分组使用一基序号，只按完整字段名匹配一次
+            match = re.search(r'([0-9]+)$', group)
+            if match is not None:
+                index = int(match.group(1)) - 1
+                list_name = group[:match.start()].rstrip('_')
+                candidates = getattr(task_object, list_name, None)
+                if (isinstance(candidates, (list, tuple))
+                        and 0 <= index < len(candidates)):
+                    group_object = candidates[index]
+            if group_object is None:
+                logger.error(f'Set arg {task}.{group}.{argument}.{value} failed')
+                return False
+        # 使用独立哨兵，允许已有参数的值为 None
+        missing = object()
+        argument_object = getattr(group_object, argument, missing)
+
+        if argument_object is missing:
+            logger.error(f'Set arg {task}.{group}.{argument}.{value} failed')
             return False
 
         if task == "restart" and group == "tasks_config_reset" and argument == "reset_task_datetime_enable" and value is True:

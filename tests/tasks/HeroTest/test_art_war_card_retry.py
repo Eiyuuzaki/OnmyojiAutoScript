@@ -40,7 +40,8 @@ class ArtWarCardRetryTests(unittest.TestCase):
         self.assertEqual(task.screenshot.call_count, 3)
         self.assertEqual(task.O_ART_WAR_CARD.ocr.call_count, 3)
         self.assertEqual(task.O_ART_WAR_CARD_PLUS.ocr.call_count, 2)
-        self.assertEqual(sleep.call_args_list, [call(1), call(1)])
+        # retry() 默认 backoff=1.5（PR #1 有限退避）：1s -> 1.5s
+        self.assertEqual(sleep.call_args_list, [call(1), call(1.5)])
 
     def test_continuous_misreads_stop_after_three_frames(self):
         task = self.make_task(
@@ -55,7 +56,8 @@ class ArtWarCardRetryTests(unittest.TestCase):
         self.assertEqual(task.screenshot.call_count, 3)
         self.assertEqual(task.O_ART_WAR_CARD.ocr.call_count, 3)
         self.assertEqual(task.O_ART_WAR_CARD_PLUS.ocr.call_count, 3)
-        self.assertEqual(sleep.call_args_list, [call(1), call(1)])
+        # retry() 默认 backoff=1.5（PR #1 有限退避）：1s -> 1.5s
+        self.assertEqual(sleep.call_args_list, [call(1), call(1.5)])
 
 
 if __name__ == '__main__':

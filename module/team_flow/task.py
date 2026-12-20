@@ -62,44 +62,43 @@ class Task:
     # 对于host来进行操作的函数
     def u(self) -> float:
         """
-        效用函数
+        效用函数；效用模型尚未实现，当前使用数值占位。
         :return:
         """
         if self.role == 'leader':
-            return self.r_leader() - self.r_leader()
+            return self.r_leader([self]) - self.c_leader()
         elif self.role == 'member':
             return self.r_member() - self.c_member()
+        return 0.0
 
     def r_leader(self, tasks: list['Task']) -> float:
         """
-        收益函数
+        收益函数；效用模型尚未实现。
         :param tasks: 在小组内的启用的同一任务列表
         :return:
         """
-        result = 0
-        for task in tasks:
-            if task.role == 'leader':
-                pass
-
-        return result
+        return 0.0
 
     def c_leader(self) -> float:
         """
-        成本函数
+        成本函数；效用模型尚未实现。
         :return:
         """
+        return 0.0
 
     def r_member(self) -> float:
         """
-        收益函数
+        收益函数；效用模型尚未实现。
         :return:
         """
+        return 0.0
 
     def c_member(self) -> float:
         """
-        成本函数
+        成本函数；效用模型尚未实现。
         :return:
         """
+        return 0.0
 
 
 def t_diff(before: Task, after: Task) -> timedelta:

@@ -27,9 +27,7 @@ class RuleAnimate(RuleImage):
             roi_back = rule.area
             self._name = rule.name
         else:
-            roi_front = None
-            roi_back = None
-            self._name = 'RuleAnimate'
+            raise TypeError(f'Unsupported rule type for RuleAnimate: {type(rule).__name__}')
 
         super().__init__(
             roi_front=list(roi_front),

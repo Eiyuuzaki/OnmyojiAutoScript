@@ -59,8 +59,8 @@ def read_file(file: str):
         dict, list:
     """
     folder = os.path.dirname(file)
-    if not os.path.exists(folder):
-        os.mkdir(folder)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
 
     if not os.path.exists(file):
         return {}
@@ -94,8 +94,8 @@ def write_file(file: str, data):
         data (dict, list):
     """
     folder = os.path.dirname(file)
-    if not os.path.exists(folder):
-        os.mkdir(folder)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
 
     _, ext = os.path.splitext(file)
     with shared_file_lock(file):
@@ -149,6 +149,26 @@ def server_time_offset() -> timedelta:
     """
     return datetime.now(timezone.utc).astimezone().utcoffset() - server_timezone()
 
+def _parse_daily_trigger(daily_trigger) -> list:
+    """校验并解析 HH:MM 触发时间列表，返回 [(hour, minute), ...]。"""
+    if isinstance(daily_trigger, str):
+        daily_trigger = [t.strip() for t in daily_trigger.split(',') if t.strip()]
+    if not isinstance(daily_trigger, (list, tuple)):
+        raise ValueError("daily_trigger 必须是 HH:MM 字符串或时间列表")
+    parsed = []
+    for t in daily_trigger:
+        if not isinstance(t, str):
+            raise ValueError(f"无效更新时间，应为 HH:MM：{t!r}")
+        parts = t.strip().split(':')
+        if len(parts) != 2 or not all(p.isdigit() for p in parts):
+            raise ValueError(f"无效更新时间，应为 HH:MM：{t!r}")
+        h, m = int(parts[0]), int(parts[1])
+        if not (0 <= h < 24 and 0 <= m < 60):
+            raise ValueError(f"更新时间超出范围：{t!r}")
+        parsed.append((h, m))
+    return parsed
+
+
 def get_server_next_update(daily_trigger):
     """
     Args:
@@ -157,19 +177,19 @@ def get_server_next_update(daily_trigger):
     Returns:
         datetime.datetime
     """
-    if isinstance(daily_trigger, str):
-        daily_trigger = daily_trigger.replace(' ', '').split(',')
+    trigger = _parse_daily_trigger(daily_trigger)
+    if not trigger:
+        raise ValueError("daily_trigger 不能为空")
 
     diff = server_time_offset()
     local_now = datetime.now()
-    trigger = []
-    for t in daily_trigger:
-        h, m = [int(x) for x in t.split(':')]
+    futures = []
+    for h, m in trigger:
         future = local_now.replace(hour=h, minute=m, second=0, microsecond=0) + diff
         s = (future - local_now).total_seconds() % 86400
         future = local_now + timedelta(seconds=s)
-        trigger.append(future)
-    update = sorted(trigger)[0]
+        futures.append(future)
+    update = min(futures)
     return update
 
 
@@ -209,19 +229,19 @@ def get_server_last_update(daily_trigger):
     Returns:
         datetime.datetime
     """
-    if isinstance(daily_trigger, str):
-        daily_trigger = daily_trigger.replace(' ', '').split(',')
+    trigger = _parse_daily_trigger(daily_trigger)
+    if not trigger:
+        raise ValueError("daily_trigger 不能为空")
 
     diff = server_time_offset()
     local_now = datetime.now()
-    trigger = []
-    for t in daily_trigger:
-        h, m = [int(x) for x in t.split(':')]
+    futures = []
+    for h, m in trigger:
         future = local_now.replace(hour=h, minute=m, second=0, microsecond=0) + diff
         s = (future - local_now).total_seconds() % 86400 - 86400
         future = local_now + timedelta(seconds=s)
-        trigger.append(future)
-    update = sorted(trigger)[-1]
+        futures.append(future)
+    update = max(futures)
     return update
 
 
