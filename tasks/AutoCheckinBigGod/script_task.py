@@ -8,6 +8,7 @@ import sys
 import time
 import json
 import random
+import shutil
 
 # 直接运行本脚本时，需要先将项目根目录加入 Python 路径
 if __name__ == '__main__' and 'tasks' not in sys.modules:

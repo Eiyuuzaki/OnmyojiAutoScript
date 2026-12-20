@@ -900,7 +900,7 @@ class Script:
             if failed >= 3:
                 # 断网期间连续失败很正常，别把进程带走
                 if self._hold_for_network(task):
-                    del_cached_property(self, 'config')
+                    self._reload_config()
                     continue
                 logger.critical(f"Task `{task}` failed 3 or more times.")
                 logger.critical("Possible reason #1: You haven't used it correctly. "

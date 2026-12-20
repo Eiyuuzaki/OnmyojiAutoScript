@@ -54,9 +54,8 @@ class ConfigModel:
     SSHExecutable: Optional[str] = None
 
     # Webui
-    # 默认监听全部接口且无密码（历史行为，远程访问依赖它）；read() 时
-    # 若仍是通配监听+空密码会输出安全警告。改默认值为回环属行为变更，
-    # 需迁移说明，不在此静默更改
+    # 默认监听全部接口，鉴权由 OASX 配对令牌（AuthMiddleware）承担；
+    # 不读取 Password 配置，绑定回环或通配不影响鉴权模型。
     WebuiHost: str = "0.0.0.0"
     WebuiPort: int = 22267
     Language: str = "en-US"
@@ -118,11 +117,6 @@ class DeployConfig(ConfigModel):
         for key, value in self.config.items():
             if hasattr(self, key):
                 super().__setattr__(key, value)
-
-        if str(self.config.get("WebuiHost", "")).strip() in ("0.0.0.0", "::", "") \
-                and not self.config.get("Password"):
-            logger.info("WARNING: Webui listens on all interfaces without a password; "
-                        "set Password or bind WebuiHost to 127.0.0.1 if not needed remotely")
 
     def write(self):
         poor_yaml_write(self.config, self.file)

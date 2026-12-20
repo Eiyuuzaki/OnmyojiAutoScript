@@ -498,6 +498,12 @@ def func(config: str, state_queue: multiprocessing.Queue, log_pipe_in) -> None:
             pass
         raise
 
+    if getattr(script, 'scheduler_state', None) == 'error':
+        logger.error(f'Script {config} stopped with error: {getattr(script, "last_error", None)}')
+        state_queue.put({"state": ScriptState.WARNING})
+        time.sleep(0.1)
+        exit(-1)
+
 
 if __name__ == '__main__':
     import asyncio

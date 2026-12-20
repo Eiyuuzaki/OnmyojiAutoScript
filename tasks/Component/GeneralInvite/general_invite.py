@@ -394,7 +394,7 @@ class GeneralInvite(BaseTask, GeneralInviteAssets):
                 if self.click(self.I_FLAG_1_OFF, interval=1):
                     continue
             elif tab_index == 1:
-                if self.I_FLAG_2_ON.match_mean_color(self.device.image, self.I_FLAG_2_ON.mean_color, 10):
+                if self.appear(self.I_FLAG_2_ON):
                     return True
                 if timeout_timer.reached():
                     return False
@@ -578,7 +578,7 @@ class GeneralInvite(BaseTask, GeneralInviteAssets):
                 if timeout_timer.reached():
                     logger.warning('Invite again: check default invite timeout')
                     return False
-                if self.appear_then_click(self.I_UI_UNCHECK, interval=3):
+                if self.appear_then_click(self.I_UI_UNCHECK, interval=1):
                     continue
         else:
             logger.info('Click no default invite')
