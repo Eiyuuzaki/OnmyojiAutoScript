@@ -595,7 +595,7 @@ def _desktop_process_parent_pid(pid):
                 ('InheritedFromUniqueProcessId', ctypes.c_void_p),
             ]
 
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
         kernel32.OpenProcess.restype = wintypes.HANDLE
         kernel32.OpenProcess.argtypes = [
             wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -607,9 +607,8 @@ def _desktop_process_parent_pid(pid):
         ntdll.NtQueryInformationProcess.restype = ctypes.c_long
         handle = kernel32.OpenProcess(0x1000, False, pid_int)
         if not handle:
-            get_last_error = getattr(kernel32, 'GetLastError', None)
             try:
-                error_code = get_last_error() if get_last_error else None
+                error_code = ctypes.get_last_error()
             except Exception:
                 error_code = None
             _desktop_debug_throttled(
@@ -773,9 +772,12 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
     并刷新 observed 记录，深链中间进程被并入后后续轮次上溯距离缩短
     （Job 不可用时此兜底不成立，漏认领只影响强认领、弱候选仍拒绝认领）。
     max_hops=4 为经验估计：onmyoji.exe 启动器 →游戏进程 1-2 跳，中间
-    加壳/更新器至多 3-4 跳。descends 漏判不直接导致误杀，强杀路径另有
-    _desktop_identity_verdict 身份校验与 _desktop_exe_trusted_for_kill
-    程序可信校验（_desktop_terminate_pids 先用目标句柄复核身份）。
+    加壳/更新器至多 3-4 跳。descends 漏判（判 False）不会导致误认领：
+    强认领须 descends 返回 True 才成立，漏判的真后代至多落入弱候选，
+    而弱候选只告警、拒绝认领且不登记待清理（见宽松窗口归属判定），
+    不会被强杀。身份校验（_desktop_identity_verdict）与程序可信校验
+    （_desktop_exe_trusted_for_kill）只证 PID 身份与 exe 可信、不证
+    归属，不作为归属兜底论据。
     """
     def normalize_int(value):
         try:
@@ -868,25 +870,40 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
     for _ in range(hops):
         parent = normalize_int(_desktop_process_parent_pid(current))
         if parent is None:
-            # 父查询失败（None）：先用登记记录桥接——死中间进程
+            # 父查询失败（None）属证据缺口：先用登记记录桥接——死中间进程
             # OpenProcess 失败返回 None，桥接是其唯一上溯通道；桥接父
-            # 仍落入后续 excluded/seen/创建时间校验。无桥接才是证据缺口
+            # 仍落入后续 excluded/seen/创建时间校验。无桥接判 unknown。
             bridge = recorded_map.get(current)
-            parent = bridge.get('parent', 0) if bridge else 0
+            if bridge:
+                # 桥接一致性校验与 parent_created 分支同口径：记录的
+                # created 须与子创建时间落在同一窗口（防 PID 复用后
+                # 旧记录桥接），叶子 exe 白名单三态同样把关
+                if not child_in_descent_window(
+                        child_created,
+                        normalize_int(bridge.get('created')) or 0):
+                    return unknown_result
+                state = leaf_whitelisted()
+                if state == 'no':
+                    return False
+                if state == 'unknown':
+                    return unknown_result
+            parent = (normalize_int(bridge.get('parent')) or 0) if bridge else 0
             if parent <= 0:
                 return unknown_result
         if parent <= 0:
-            # 父查询成功确认无父（0）：先用登记记录桥接父 PID 作双保险
-            # （快照父 PID 与 NtQuery 同为创建者 PID 数据，0 时桥接通常
-            # 也为 0）；无桥接（或桥接父为 0）即父链自然终止——已观察到
-            # 的链路里没有祖先，没命中。死中间进程无记录的证据缺口走
-            # 下方 parent_created<=0 分支。
+            # 父查询成功确认无父（0）属自然终止：先用登记记录桥接父 PID 作
+            # 双保险（快照父 PID 与 NtQuery 同为创建者 PID 数据，0 时桥接
+            # 通常也为 0）；无桥接（或桥接父为 0）判 False。两分支语义
+            # 差异有意：None 是查询失败、证据缺口；0 是查询成功确认无父、
+            # 自然终止。死中间进程无记录的证据缺口走下方
+            # parent_created<=0 分支。
             bridge = recorded_map.get(current)
-            parent = bridge.get('parent', 0) if bridge else 0
+            parent = (normalize_int(bridge.get('parent')) or 0) if bridge else 0
             if parent <= 0:
                 return False
         if parent == 4 and 4 not in normalized:
-            # 父链到达 System 终点且未命中祖先：自然终止，没命中
+            # _desktop_process_parent_pid 对 pid=4 本身已返 0；此处拦父链
+            # 上溯到 System 的情形（含桥接父=4），两层互为双保险。
             return False
         if parent in excluded:
             return False
@@ -919,7 +936,7 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
             bridge = recorded_map.get(parent)
             if bridge is None:
                 return unknown_result
-            intermediate_created = bridge.get('created', 0)
+            intermediate_created = normalize_int(bridge.get('created')) or 0
             if not child_in_descent_window(child_created,
                                            intermediate_created):
                 return unknown_result
@@ -928,7 +945,7 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
                 return False
             if state == 'unknown':
                 return unknown_result
-            next_parent = bridge.get('parent', 0)
+            next_parent = normalize_int(bridge.get('parent')) or 0
             if next_parent <= 0:
                 # 登记的父 PID 为 0：快照观察到的链路在此自然终止，没命中
                 return False
@@ -1846,7 +1863,7 @@ def _desktop_write_state_and_clear_pending(profile, pid, scene, spawned=None,
         _desktop_clear_launch_pending(profile)
     else:
         logger.warning(
-            f'主 PID={pid} 状态落盘失败（{scene}），保留启动登记待下轮合并清理')
+            f'主 PID={pid} 保留启动登记待下轮合并清理（{scene}）')
     return written
 
 

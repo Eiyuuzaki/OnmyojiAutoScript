@@ -14,6 +14,24 @@ from unittest.mock import MagicMock, patch
 T0 = 133_000_000_000_000_000
 
 
+class _ModuleProxy:
+    """模块代理：只替换指定属性，其余委托真实模块。
+
+    patch.object(di.time, 'sleep') 会改全局 time 模块属性、与并行测试
+    串扰；改 patch di 内的引用名为代理后，替换只在 di 内可见。
+    """
+
+    def __init__(self, real, **overrides):
+        object.__setattr__(self, '_real', real)
+        object.__setattr__(self, '_overrides', overrides)
+
+    def __getattr__(self, name):
+        overrides = object.__getattribute__(self, '_overrides')
+        if name in overrides:
+            return overrides[name]
+        return getattr(object.__getattribute__(self, '_real'), name)
+
+
 for _module_name in ('win32api', 'win32process', 'win32gui', 'win32con'):
     sys.modules.setdefault(_module_name, MagicMock())
 
@@ -813,6 +831,87 @@ class DesktopIdentityTestCase(unittest.TestCase):
                 unknown_result=True))
 
     @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_descends_query_failure_without_record_is_unknown(self):
+        # 父查询失败（None）且创建时间可读、无登记记录可桥接 = 证据缺口
+        with patch.object(
+                di, '_desktop_process_parent_pid',
+                side_effect=lambda p: None if p == 100 else 0), \
+             patch.object(
+                 di, '_desktop_process_creation_time',
+                 side_effect=lambda p: {
+                     100: T0 + 10_000_000, 300: T0}.get(p, 0)), \
+             patch.object(
+                 di, '_desktop_process_image',
+                 return_value='C:/game/onmyoji.exe'):
+            self.assertTrue(di._desktop_pid_descends_from(
+                100, {300}, ancestor_created={300: T0},
+                unknown_result=True))
+            self.assertFalse(di._desktop_pid_descends_from(
+                100, {300}, ancestor_created={300: T0}))
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_descends_query_failure_bridge_parent_nonpositive_is_unknown(self):
+        # 有登记记录但桥接父 ≤0：查询失败下无法确认链路终止，判证据缺口
+        with patch.object(
+                di, '_desktop_process_parent_pid',
+                side_effect=lambda p: None if p == 100 else 0), \
+             patch.object(
+                 di, '_desktop_process_creation_time',
+                 side_effect=lambda p: {
+                     100: T0 + 10_000_000, 300: T0}.get(p, 0)), \
+             patch.object(
+                 di, '_desktop_process_image',
+                 return_value='C:/game/onmyoji.exe'):
+            for bridge_parent in (0, -5):
+                self.assertTrue(di._desktop_pid_descends_from(
+                    100, {300}, ancestor_created={300: T0},
+                    recorded={
+                        100: {'created': T0 + 10_000_000,
+                              'parent': bridge_parent},
+                    },
+                    unknown_result=True))
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_descends_bridge_record_type_defense(self):
+        # 桥接记录字段类型防御：字符串父 PID 可桥接，None/非数字不抛
+        # 异常判证据缺口；桥接 created 窗口不一致（PID 复用嫌疑）判缺口
+        created = {100: T0 + 10_000_000, 300: T0}
+        with patch.object(
+                di, '_desktop_process_parent_pid',
+                side_effect=lambda p: None if p == 100 else 0), \
+             patch.object(
+                 di, '_desktop_process_creation_time',
+                 side_effect=lambda p: created.get(p, 0)), \
+             patch.object(
+                 di, '_desktop_process_image',
+                 return_value='C:/game/onmyoji.exe'):
+            self.assertTrue(di._desktop_pid_descends_from(
+                100, {300}, ancestor_created={300: T0},
+                recorded={
+                    100: {'created': T0 + 10_000_000, 'parent': '300'},
+                }))
+            for bad_parent in (None, 'abc'):
+                self.assertTrue(di._desktop_pid_descends_from(
+                    100, {300}, ancestor_created={300: T0},
+                    recorded={
+                        100: {'created': T0 + 10_000_000,
+                              'parent': bad_parent},
+                    },
+                    unknown_result=True))
+                self.assertFalse(di._desktop_pid_descends_from(
+                    100, {300}, ancestor_created={300: T0},
+                    recorded={
+                        100: {'created': T0 + 10_000_000,
+                              'parent': bad_parent},
+                    }))
+            # 子创建时间远超桥接记录窗口：记录属上一代 PID，不桥接
+            created[100] = T0 + 20_000_000_000
+            self.assertTrue(di._desktop_pid_descends_from(
+                100, {300}, ancestor_created={300: T0},
+                recorded={100: {'created': T0, 'parent': 300}},
+                unknown_result=True))
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
     def test_snapshot_success_and_failure(self):
         import ctypes
         from types import SimpleNamespace
@@ -913,7 +1012,8 @@ class DesktopIdentityTestCase(unittest.TestCase):
             path.write_text(original, encoding='utf-8')
             with patch.object(
                     di, 'desktop_read_instance_state', return_value=None), \
-                 patch.object(di.time, 'sleep'):
+                 patch.object(
+                     di, 'time', _ModuleProxy(time, sleep=MagicMock())):
                 result = di.desktop_write_instance_state(
                     profile, 9, spawned=None)
             self.assertFalse(result)
@@ -932,13 +1032,14 @@ class DesktopIdentityTestCase(unittest.TestCase):
                 }],
             }
             # 首次读瞬时失败、重读成功：写入成功且 spawned 记录保留
+            sleep = MagicMock()
             with patch.object(
                     di, 'desktop_read_instance_state',
                     side_effect=[None, state]), \
                  patch.object(
                      di, '_desktop_process_identity',
                      return_value={'exe': '', 'created': 0}), \
-                 patch.object(di.time, 'sleep') as sleep:
+                 patch.object(di, 'time', _ModuleProxy(time, sleep=sleep)):
                 result = di.desktop_write_instance_state(
                     profile, 9, spawned=None)
             self.assertTrue(result)
@@ -948,13 +1049,14 @@ class DesktopIdentityTestCase(unittest.TestCase):
             self.assertEqual(written['spawned'], state['spawned'])
 
             # 重读仍失败：重试后放弃，不覆盖既有文件
+            sleep = MagicMock()
             with patch.object(
                     di, 'desktop_read_instance_state',
                     side_effect=[None, None]), \
                  patch.object(
                      di, '_desktop_process_identity',
                      return_value={'exe': '', 'created': 0}), \
-                 patch.object(di.time, 'sleep') as sleep:
+                 patch.object(di, 'time', _ModuleProxy(time, sleep=sleep)):
                 result = di.desktop_write_instance_state(
                     profile, 9, spawned=None)
             self.assertFalse(result)
@@ -973,8 +1075,10 @@ class DesktopIdentityTestCase(unittest.TestCase):
                     raise PermissionError('sharing violation')
                 return real_replace(src, dst)
 
-            with patch.object(di.os, 'replace', side_effect=flaky_replace), \
-                 patch.object(di.time, 'sleep') as sleep:
+            sleep = MagicMock()
+            with patch.object(
+                    di, 'os', _ModuleProxy(os, replace=flaky_replace)), \
+                 patch.object(di, 'time', _ModuleProxy(time, sleep=sleep)):
                 result = di._desktop_write_pending_cleanup(
                     profile,
                     {8: {'exe': 'x', 'created': 133000000000000000}})
@@ -1009,8 +1113,7 @@ class DesktopIdentityTestCase(unittest.TestCase):
 
         kernel32 = SimpleNamespace(
             OpenProcess=open_process,
-            CloseHandle=close_handle,
-            GetLastError=lambda: 5)
+            CloseHandle=close_handle)
         ntdll = SimpleNamespace(
             NtQueryInformationProcess=query_information_process)
         windll = SimpleNamespace(kernel32=kernel32, ntdll=ntdll)
@@ -1020,7 +1123,14 @@ class DesktopIdentityTestCase(unittest.TestCase):
         self.assertEqual(di._desktop_process_parent_pid(-1), 0)
         self.assertEqual(di._desktop_process_parent_pid(4), 0)
 
-        with patch.object(di.ctypes, 'windll', windll, create=True):
+        with patch.object(
+                di.ctypes, 'WinDLL',
+                lambda name, use_last_error=False: kernel32,
+                create=True), \
+             patch.object(
+                 di.ctypes, 'get_last_error', return_value=5,
+                 create=True), \
+             patch.object(di.ctypes, 'windll', windll, create=True):
             # OpenProcess 失败：查询失败 None
             self.assertIsNone(di._desktop_process_parent_pid(100))
             # NtQuery 失败：None 且句柄被关闭
@@ -1049,11 +1159,13 @@ class DesktopIdentityTestCase(unittest.TestCase):
                 return real_replace(src, dst)
 
             # 写盘首次 PermissionError、重试成功
+            sleep = MagicMock()
             with patch.object(
                     di, '_desktop_process_identity',
                     return_value={'exe': '', 'created': 0}), \
-                 patch.object(di.os, 'replace', side_effect=flaky_replace), \
-                 patch.object(di.time, 'sleep') as sleep:
+                 patch.object(
+                     di, 'os', _ModuleProxy(os, replace=flaky_replace)), \
+                 patch.object(di, 'time', _ModuleProxy(time, sleep=sleep)):
                 self.assertTrue(di.desktop_write_instance_state(
                     profile, 9, spawned=[]))
                 sleep.assert_called_once_with(0.2)
@@ -1067,23 +1179,26 @@ class DesktopIdentityTestCase(unittest.TestCase):
                 replace_calls.append((src, dst))
                 raise PermissionError('persistent')
 
+            sleep = MagicMock()
             with patch.object(
                     di, '_desktop_process_identity',
                     return_value={'exe': '', 'created': 0}), \
-                 patch.object(di.os, 'replace', side_effect=always_fails), \
-                 patch.object(di.time, 'sleep') as sleep:
+                 patch.object(
+                     di, 'os', _ModuleProxy(os, replace=always_fails)), \
+                 patch.object(di, 'time', _ModuleProxy(time, sleep=sleep)):
                 self.assertFalse(di.desktop_write_instance_state(
                     profile, 9, spawned=[]))
                 sleep.assert_called_once_with(0.2)
                 self.assertEqual(len(replace_calls), 2)
 
             # 非 OSError 不重试：不 sleep 直接失败
+            sleep = MagicMock()
             with patch.object(
                     di, '_desktop_process_identity',
                     return_value={'exe': '', 'created': 0}), \
                  patch.object(Path, 'write_text',
                               side_effect=TypeError('boom')), \
-                 patch.object(di.time, 'sleep') as sleep:
+                 patch.object(di, 'time', _ModuleProxy(time, sleep=sleep)):
                 self.assertFalse(di.desktop_write_instance_state(
                     profile, 9, spawned=[]))
                 sleep.assert_not_called()
@@ -1093,16 +1208,26 @@ class DesktopIdentityTestCase(unittest.TestCase):
         profile = object()
         with patch.object(
                 di, '_desktop_write_state_or_log', return_value=True), \
-             patch.object(di, '_desktop_clear_launch_pending') as clear:
+             patch.object(di, '_desktop_clear_launch_pending') as clear, \
+             patch.object(di.logger, 'warning') as warning:
             self.assertTrue(di._desktop_write_state_and_clear_pending(
                 profile, 9, '测试场景'))
             clear.assert_called_once_with(profile)
+            warning.assert_not_called()
         with patch.object(
                 di, '_desktop_write_state_or_log', return_value=False), \
-             patch.object(di, '_desktop_clear_launch_pending') as clear:
+             patch.object(di, '_desktop_clear_launch_pending') as clear, \
+             patch.object(di.logger, 'warning') as warning:
             self.assertFalse(di._desktop_write_state_and_clear_pending(
                 profile, 9, '测试场景'))
             clear.assert_not_called()
+            # 失败本身已由 _desktop_write_state_or_log 的 error 留痕，
+            # 此处只报保留登记的后果，不得重复失败措辞
+            warning.assert_called_once()
+            warning_text = ' '.join(
+                str(arg) for arg in warning.call_args.args)
+            self.assertIn('保留启动登记', warning_text)
+            self.assertNotIn('状态落盘失败', warning_text)
 
     @unittest.skipIf(di is None, 'desktop_impl 导入失败')
     def test_note_read_oserror_throttles_after_three(self):
