@@ -296,7 +296,10 @@ class DesktopIdentityTestCase(unittest.TestCase):
                  patch.object(di, '_desktop_foreign_owned_pids',
                               return_value=set()), \
                  patch.object(di, '_desktop_foreign_pending_launchers',
-                              return_value=set()):
+                              return_value=set()), \
+                 patch.object(
+                     di, '_desktop_foreign_pending_launcher_identities',
+                     return_value={}):
                 result = di.desktop_spawn_client(
                     'C:/game/onmyoji.exe', 'C:/game',
                     profile=profile, timeout=0)
@@ -358,41 +361,127 @@ class DesktopIdentityTestCase(unittest.TestCase):
 
     @unittest.skipIf(di is None, 'desktop_impl 导入失败')
     def test_pid_descends_from_parent_dead_and_reuse(self):
-        # 父（祖先）已死、创建时间读不到：子 exe 白名单才认领
-        with patch.object(
-                di, '_desktop_process_parent_pid', return_value=10), \
-             patch.object(
-                 di, '_desktop_process_creation_time',
-                 side_effect=[0, 100]), \
-             patch.object(
-                 di, '_desktop_process_image',
-                 return_value='C:/game/onmyoji.exe'):
-            self.assertTrue(di._desktop_pid_descends_from(20, {10}))
-        with patch.object(
-                di, '_desktop_process_parent_pid', return_value=10), \
-             patch.object(
-                 di, '_desktop_process_creation_time',
-                 side_effect=[0, 100]), \
-             patch.object(
-                 di, '_desktop_process_image',
-                 return_value='C:/other/notepad.exe'):
-            self.assertFalse(di._desktop_pid_descends_from(20, {10}))
+        def run_descends(pid, ancestors, parents, created, image, **kwargs):
+            with patch.object(
+                    di, '_desktop_process_parent_pid',
+                    side_effect=lambda p: parents.get(p, 0)), \
+                 patch.object(
+                     di, '_desktop_process_creation_time',
+                     side_effect=lambda p: created.get(p, 0)), \
+                 patch.object(
+                     di, '_desktop_process_image', return_value=image):
+                return di._desktop_pid_descends_from(
+                    pid, ancestors, **kwargs)
+
+        onmyoji = 'C:/game/onmyoji.exe'
+        # 父（祖先）已死：登记创建时间窗口内 + 子 exe 白名单才认领
+        self.assertTrue(run_descends(
+            20, {10}, {20: 10}, {10: 0, 20: 100}, onmyoji,
+            ancestor_created={10: 50}))
+        self.assertFalse(run_descends(
+            20, {10}, {20: 10}, {10: 0, 20: 100}, 'C:/other/notepad.exe',
+            ancestor_created={10: 50}))
+        # 父死但 child 早于登记创建时间（超出 1 秒容差）：拒绝
+        self.assertFalse(run_descends(
+            20, {10}, {20: 10}, {10: 0, 20: 100}, onmyoji,
+            ancestor_created={10: 20_000_000}))
+        # child 超 30 分钟窗口：拒绝
+        self.assertFalse(run_descends(
+            20, {10}, {20: 10},
+            {10: 0, 20: 50 + 30 * 60 * 10_000_000 + 1}, onmyoji,
+            ancestor_created={10: 50}))
+        # 父死且无登记创建时间：拒绝
+        self.assertFalse(run_descends(
+            20, {10}, {20: 10}, {10: 0, 20: 100}, onmyoji))
         # 父创建时间晚于子：PID 复用信号，拒绝认领
-        with patch.object(
-                di, '_desktop_process_parent_pid', return_value=10), \
-             patch.object(
-                 di, '_desktop_process_creation_time',
-                 side_effect=[200, 100]):
-            self.assertFalse(di._desktop_pid_descends_from(20, {10}))
+        self.assertFalse(run_descends(
+            20, {10}, {20: 10}, {10: 200, 20: 100}, onmyoji))
         # 正常父子创建时间序：认领
-        with patch.object(
-                di, '_desktop_process_parent_pid', return_value=10), \
-             patch.object(
-                 di, '_desktop_process_creation_time',
-                 side_effect=[100, 200]):
-            self.assertTrue(di._desktop_pid_descends_from(20, {10}))
+        self.assertTrue(run_descends(
+            20, {10}, {20: 10}, {10: 100, 20: 200}, onmyoji))
+        # 父活着但实读创建时间与登记不一致（PID 被兄弟复用）：拒绝
+        self.assertFalse(run_descends(
+            20, {10}, {20: 10}, {10: 999, 20: 1000}, onmyoji,
+            ancestor_created={10: 100}))
+        # exclude 含 pid 本身或父：拒绝
+        self.assertFalse(run_descends(
+            20, {10}, {20: 10}, {10: 100, 20: 200}, onmyoji,
+            exclude={20}))
+        self.assertFalse(run_descends(
+            20, {10}, {20: 10}, {10: 100, 20: 200}, onmyoji,
+            exclude={10}))
 
     @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_pid_descends_from_dead_intermediate_bridge(self):
+        def run_descends(recorded):
+            parents = {30: 20, 20: 0, 10: 0}
+            created = {30: 200, 20: 0, 10: 100}
+            with patch.object(
+                    di, '_desktop_process_parent_pid',
+                    side_effect=lambda p: parents.get(p, 0)), \
+                 patch.object(
+                     di, '_desktop_process_creation_time',
+                     side_effect=lambda p: created.get(p, 0)), \
+                 patch.object(
+                     di, '_desktop_process_image',
+                     return_value='C:/game/onmyoji.exe'):
+                return di._desktop_pid_descends_from(
+                    30, {10}, ancestor_created={10: 100},
+                    recorded=recorded)
+
+        # 中间进程 20 已死（实读父链断裂），凭登记记录桥接到祖先 10
+        self.assertTrue(run_descends({20: {'created': 150, 'parent': 10}}))
+        # 中间已死且不在 recorded：拒绝
+        self.assertFalse(run_descends(None))
+        self.assertFalse(run_descends({}))
+        # recorded 中间记录缺 parent：拒绝
+        self.assertFalse(run_descends({20: {'created': 150, 'parent': 0}}))
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_pending_cleanup_file_vanished_returns_empty(self):
+        # exists 与 read 之间的删除竞态：FileNotFoundError 按无记录处理
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.object(di.tempfile, 'gettempdir', return_value=tmpdir), \
+             patch.object(di.getpass, 'getuser', return_value='tester'):
+            path = Path(tmpdir) / 'oas_pending_cleanup_tester.json'
+            path.write_text('[]', encoding='utf-8')
+            with patch.object(
+                    Path, 'read_text', side_effect=FileNotFoundError):
+                self.assertEqual(di._desktop_pending_cleanup_records(None), {})
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_foreign_pending_file_vanished_skips_sibling(self):
+        # 兄弟启动登记在 exists 与 read 之间被删：跳过该兄弟，不整体 fail
+        with tempfile.TemporaryDirectory() as tmpdir:
+            profile = Path(tmpdir) / 'profile_a'
+            sibling = Path(tmpdir) / 'profile_b'
+            profile.mkdir()
+            sibling.mkdir()
+            (sibling / 'oas_launch_pending.json').write_text(
+                '{}', encoding='utf-8')
+            with patch.object(
+                    Path, 'read_text', side_effect=FileNotFoundError):
+                self.assertEqual(
+                    di._desktop_foreign_pending_launcher_identities(profile),
+                    {})
+                self.assertEqual(
+                    di._desktop_foreign_pending_launchers(profile), set())
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_read_instance_state_oserror_is_unconfirmable(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            profile = Path(tmpdir)
+            (profile / 'oas_instance.json').write_text(
+                '{"pid": 7}', encoding='utf-8')
+            with patch.object(
+                    Path, 'read_text', side_effect=PermissionError):
+                self.assertIsNone(di.desktop_read_instance_state(profile))
+            with patch.object(
+                    Path, 'read_text', side_effect=FileNotFoundError):
+                self.assertEqual(di.desktop_read_instance_state(profile), {})
+            self.assertEqual(
+                di.desktop_read_instance_state(profile), {'pid': 7})
+
     def test_state_identity_matches_legacy_format(self):
         with patch.object(
                 di, '_desktop_process_image',
