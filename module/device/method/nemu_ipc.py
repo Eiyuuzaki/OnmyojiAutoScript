@@ -3,6 +3,9 @@ import ctypes
 import os
 import random
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial, wraps
 from pathlib import Path
 
@@ -55,8 +58,14 @@ class CaptureStd:
         sys.stderr = os.fdopen(self.fderr, 'w')
 
     def __enter__(self):
-        self.fdout = sys.stdout.fileno()
-        self.fderr = sys.stderr.fileno()
+        try:
+            self.fdout = sys.stdout.fileno()
+        except (AttributeError, OSError, ValueError):
+            self.fdout = 1
+        try:
+            self.fderr = sys.stderr.fileno()
+        except (AttributeError, OSError, ValueError):
+            self.fderr = 2
         self.reader_out, self.writer_out = os.pipe()
         self.reader_err, self.writer_err = os.pipe()
         self.old_stdout = os.dup(self.fdout)
@@ -64,36 +73,80 @@ class CaptureStd:
 
         file_out = os.fdopen(self.writer_out, 'w')
         file_err = os.fdopen(self.writer_err, 'w')
-        self._redirect_stdout(to=file_out.fileno())
-        self._redirect_stderr(to=file_err.fileno())
+        try:
+            self._redirect_stdout(to=file_out.fileno())
+            self._redirect_stderr(to=file_err.fileno())
+        except Exception:
+            # Roll back partial redirection
+            try:
+                self._redirect_stdout(to=self.old_stdout)
+            except Exception:
+                pass
+            try:
+                self._redirect_stderr(to=self.old_stderr)
+            except Exception:
+                pass
+            for fd in (self.old_stdout, self.old_stderr, self.reader_out, self.reader_err):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+        finally:
+            # fdout/fderr now hold dup2 copies of the pipe write ends
+            file_out.close()
+            file_err.close()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self._redirect_stdout(to=self.old_stdout)
-        self._redirect_stderr(to=self.old_stderr)
-        os.close(self.old_stdout)
-        os.close(self.old_stderr)
-
-        self.stdout = self.recvall(self.reader_out)
-        self.stderr = self.recvall(self.reader_err)
-        os.close(self.reader_out)
-        os.close(self.reader_err)
+        try:
+            self._redirect_stdout(to=self.old_stdout)
+        finally:
+            try:
+                self._redirect_stderr(to=self.old_stderr)
+            finally:
+                os.close(self.old_stdout)
+                os.close(self.old_stderr)
+                try:
+                    self.stdout = self.recvall(self.reader_out)
+                    self.stderr = self.recvall(self.reader_err)
+                finally:
+                    os.close(self.reader_out)
+                    os.close(self.reader_err)
 
     @staticmethod
-    def recvall(reader, length=1024) -> bytes:
-        fragments = []
-        while 1:
-            chunk = os.read(reader, length)
-            if chunk:
-                fragments.append(chunk)
-            else:
+    def recvall(reader, length=1024, timeout=5., max_bytes=1 << 20) -> bytes:
+        """
+        Read until EOF, with a deadline and a size cap so a leaked pipe
+        write end cannot block forever or exhaust memory.
+        """
+        output = bytearray()
+        try:
+            os.set_blocking(reader, False)
+        except OSError:
+            pass
+        deadline = time.monotonic() + timeout
+        while len(output) < max_bytes:
+            try:
+                chunk = os.read(reader, min(length, max_bytes - len(output)))
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
+                continue
+            except OSError:
                 break
-        output = b''.join(fragments)
-        return output
+            if not chunk:
+                break
+            output.extend(chunk)
+        return bytes(output)
 
 
 class CaptureNemuIpc(CaptureStd):
     instance = None
+    # stdout/stderr redirection is process-global, serialize captures.
+    # RLock so same-thread nesting can be detected under the lock.
+    _capture_lock = threading.RLock()
 
     def is_capturing(self):
         """
@@ -104,10 +157,17 @@ class CaptureNemuIpc(CaptureStd):
         return isinstance(cls.instance, cls) and cls.instance != self
 
     def __enter__(self):
+        CaptureNemuIpc._capture_lock.acquire()
         if self.is_capturing():
+            # Nested capture in the same thread, outer one owns the lock
+            CaptureNemuIpc._capture_lock.release()
             return self
 
-        super().__enter__()
+        try:
+            super().__enter__()
+        except Exception:
+            CaptureNemuIpc._capture_lock.release()
+            raise
         CaptureNemuIpc.instance = self
         return self
 
@@ -116,7 +176,10 @@ class CaptureNemuIpc(CaptureStd):
             return
 
         CaptureNemuIpc.instance = None
-        super().__exit__(exc_type, exc_val, exc_tb)
+        try:
+            super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            CaptureNemuIpc._capture_lock.release()
 
         self.check_stdout()
         self.check_stderr()
@@ -160,6 +223,7 @@ def retry(func):
             self (NemuIpcImpl):
         """
         init = None
+        last_exc = None
         for _ in range(RETRY_TRIES):
             try:
                 if callable(init):
@@ -168,32 +232,38 @@ def retry(func):
                 return func(self, *args, **kwargs)
             # Can't handle
             except RequestHumanTakeover:
-                break
+                raise
+            except (TypeError, AttributeError, NameError, ctypes.ArgumentError):
+                raise
             # Can't handle
             except NemuIpcIncompatible as e:
+                last_exc = e
                 logger.error(e)
                 break
             # Function call timeout
-            except asyncio.TimeoutError:
+            except asyncio.TimeoutError as e:
+                last_exc = e
                 logger.warning(f'Func {func.__name__}() call timeout, retrying: {_}')
 
                 def init():
                     self.reconnect()
             # NemuIpcError
             except NemuIpcError as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     self.reconnect()
             # Unknown, probably a trucked image
             except Exception as e:
+                last_exc = e
                 logger.exception(e)
 
                 def init():
                     pass
 
         logger.critical(f'Retry {func.__name__}() failed')
-        raise RequestHumanTakeover
+        raise RequestHumanTakeover(f'Retry {func.__name__}() failed') from last_exc
 
     return retry_wrapper
 
@@ -246,6 +316,11 @@ class NemuIpcImpl:
         self.connect_id: int = 0
         self.width = 0
         self.height = 0
+        # Serialize event loop driving and native calls: the DLL is not
+        # known to be thread-safe, and a timed-out executor call must not
+        # overlap the next native call.
+        self._ev_lock = threading.Lock()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='nemu-ipc')
 
     def connect(self):
         if self.connect_id > 0:
@@ -267,24 +342,49 @@ class NemuIpcImpl:
         if self.connect_id == 0:
             return
 
-        self.ev_run_sync(
-            self.lib.nemu_disconnect,
-            self.connect_id
-        )
-
-        # logger.info(f'NemuIpc disconnected: {self.connect_id}')
-        self.connect_id = 0
+        try:
+            self.ev_run_sync(
+                self.lib.nemu_disconnect,
+                self.connect_id
+            )
+        except Exception as e:
+            logger.warning(f'nemu_disconnect failed: {e}')
+        finally:
+            # logger.info(f'NemuIpc disconnected: {self.connect_id}')
+            self.connect_id = 0
 
     def reconnect(self):
         self.disconnect()
         self.connect()
+
+    def close(self):
+        """
+        Disconnect and release the event loop and executor.
+        The impl must not be used after close().
+        """
+        try:
+            self.disconnect()
+        finally:
+            if has_cached_property(self, '_ev'):
+                loop = self._ev
+                try:
+                    if not loop.is_closed():
+                        loop.run_until_complete(loop.shutdown_asyncgens())
+                        loop.close()
+                except Exception as e:
+                    logger.warning(f'Failed to close nemu ipc event loop: {e}')
+                del_cached_property(self, '_ev')
+            try:
+                self._executor.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                self._executor.shutdown(wait=False)
 
     def __enter__(self):
         self.connect()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self.disconnect()
+        self.close()
 
     @cached_property
     def _ev(self):
@@ -303,7 +403,7 @@ class NemuIpcImpl:
         func_wrapped = partial(func, *args, **kwargs)
         # Increased timeout for slow PCs
         # Default screenshot interval is 0.2s, so a 0.15s timeout would have a fast retry without extra time costs
-        result = await asyncio.wait_for(self._ev.run_in_executor(None, func_wrapped), timeout=0.15)
+        result = await asyncio.wait_for(self._ev.run_in_executor(self._executor, func_wrapped), timeout=0.15)
         return result
 
     def ev_run_sync(self, func, *args, **kwargs):
@@ -318,20 +418,19 @@ class NemuIpcImpl:
             NemuIpcIncompatible:
             NemuIpcError
         """
-        result = self._ev.run_until_complete(self.ev_run_async(func, *args, **kwargs))
-
-        err = False
-        if func.__name__ == 'nemu_connect':
-            if result == 0:
-                err = True
-        else:
-            if result > 0:
-                err = True
-        # Get to actual error message printed in std
-        if err:
-            logger.warning(f'Failed to call {func.__name__}, result={result}')
+        # Capture from the first call: re-running a failed call only to
+        # collect stderr would execute non-idempotent operations twice.
+        # CaptureNemuIpc.__exit__ raises on known stderr errors.
+        with self._ev_lock:
             with CaptureNemuIpc():
                 result = self._ev.run_until_complete(self.ev_run_async(func, *args, **kwargs))
+
+        if func.__name__ == 'nemu_connect':
+            err = result == 0
+        else:
+            err = result > 0
+        if err:
+            logger.warning(f'Failed to call {func.__name__}, result={result}')
 
         return result
 
@@ -366,6 +465,8 @@ class NemuIpcImpl:
             self.connect()
 
         self.get_resolution()
+        if self.width <= 0 or self.height <= 0:
+            raise NemuIpcError(f'Invalid Nemu IPC resolution: {self.width}x{self.height}')
 
         width_ptr = ctypes.pointer(ctypes.c_int(self.width))
         height_ptr = ctypes.pointer(ctypes.c_int(self.height))
@@ -440,9 +541,14 @@ def serial_to_id(serial: str):
     Returns:
         int: instance_id, or None if failed to predict
     """
+    if not isinstance(serial, str):
+        return None
+    parts = serial.rsplit(':', 1)
+    if len(parts) != 2:
+        return None
     try:
-        port = int(serial.split(':')[1])
-    except (IndexError, ValueError):
+        port = int(parts[1])
+    except ValueError:
         return None
     index, offset = divmod(port - 16384, 32)
     if 0 <= index < 32 and offset in [0, 1, 2]:
@@ -452,6 +558,30 @@ def serial_to_id(serial: str):
 
 
 class NemuIpc():
+    @staticmethod
+    def _create_nemu_ipc(nemu_folder: str, instance_id: int):
+        """
+        Returns:
+            NemuIpcImpl or None if initialization failed with a known error
+        """
+        impl = None
+        try:
+            impl = NemuIpcImpl(
+                nemu_folder=nemu_folder,
+                instance_id=instance_id,
+                display_id=0
+            )
+            return impl.__enter__()
+        except (NemuIpcIncompatible, NemuIpcError) as e:
+            logger.error(e)
+            if impl is not None:
+                impl.close()
+            return None
+        except Exception:
+            if impl is not None:
+                impl.close()
+            raise
+
     @cached_property
     def nemu_ipc(self) -> NemuIpcImpl:
         """
@@ -462,15 +592,10 @@ class NemuIpc():
             folder = str(Path(self.config.script.device.emulatorinfo_path).parent.parent)
             index = serial_to_id(self.serial)
             if index is not None:
-                try:
-                    return NemuIpcImpl(
-                        nemu_folder=folder,
-                        instance_id=index,
-                        display_id=0
-                    ).__enter__()
-                except (NemuIpcIncompatible, NemuIpcError) as e:
-                    logger.error(e)
-                    logger.error('Emulator info incorrect')
+                impl = self._create_nemu_ipc(folder, index)
+                if impl is not None:
+                    return impl
+                logger.error('Emulator info incorrect')
 
         # Search emulator instance
         # with E:\ProgramFiles\MuMuPlayer-12.0\shell\MuMuPlayer.exe
@@ -478,16 +603,17 @@ class NemuIpc():
         if self.emulator_instance is None:
             logger.error('Unable to use NemuIpc because emulator instance not found')
             raise RequestHumanTakeover
-        try:
-            return NemuIpcImpl(
-                nemu_folder=self.emulator_instance.emulator.abspath('../'),
-                instance_id=self.emulator_instance.MuMuPlayer12_id,
-                display_id=0
-            ).__enter__()
-        except (NemuIpcIncompatible, NemuIpcError) as e:
-            logger.error(e)
+        if self.emulator_instance.MuMuPlayer12_id is None:
+            logger.error(f'Unable to use NemuIpc because MuMu instance index not found: {self.emulator_instance}')
+            raise RequestHumanTakeover
+        impl = self._create_nemu_ipc(
+            self.emulator_instance.emulator.abspath('../'),
+            self.emulator_instance.MuMuPlayer12_id,
+        )
+        if impl is None:
             logger.error('Unable to initialize NemuIpc')
             raise RequestHumanTakeover
+        return impl
 
     def nemu_ipc_available(self) -> bool:
         if not self.is_mumu_family:
@@ -498,43 +624,59 @@ class NemuIpc():
             _ = self.nemu_ipc
         except RequestHumanTakeover:
             return False
+        except Exception as e:
+            logger.warning(f'Nemu IPC availability check failed: {e}')
+            return False
         return True
 
     def nemu_ipc_release(self):
         if has_cached_property(self, 'nemu_ipc'):
-            self.nemu_ipc.disconnect()
+            self.nemu_ipc.close()
         del_cached_property(self, 'nemu_ipc')
         logger.info('nemu_ipc released')
 
     def screenshot_nemu_ipc(self):
         image = self.nemu_ipc.screenshot()
+        if image is None or image.size == 0:
+            raise NemuIpcError('Nemu IPC screenshot returned an empty image')
 
         image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
         cv2.flip(image, 0, dst=image)
         return image
 
+    def _nemu_ipc_up_quietly(self):
+        try:
+            self.nemu_ipc.up()
+        except Exception as e:
+            logger.warning(e)
+
     def click_nemu_ipc(self, x, y):
         self.nemu_ipc.down(x, y)
-        self.sleep(ensure_time((0.050, 0.110)))
-        self.nemu_ipc.down(x + random.randint(-2, 2), y + random.randint(-2, 2))
-        self.sleep(ensure_time((0.008, 0.020)))
-        self.nemu_ipc.up()
+        try:
+            self.sleep(ensure_time((0.050, 0.110)))
+            self.nemu_ipc.down(x + random.randint(-2, 2), y + random.randint(-2, 2))
+            self.sleep(ensure_time((0.008, 0.020)))
+        finally:
+            self._nemu_ipc_up_quietly()
         self.sleep(ensure_time((0.020, 0.045)))
 
     def long_click_nemu_ipc(self, x, y, duration=1.0):
         self.nemu_ipc.down(x, y)
-        self.sleep(duration)
-        self.nemu_ipc.up()
+        try:
+            self.sleep(duration)
+        finally:
+            self._nemu_ipc_up_quietly()
         self.sleep(0.050)
 
     def swipe_nemu_ipc(self, p1, p2):
         points = insert_swipe(p0=p1, p3=p2)
 
-        for point in points:
-            self.nemu_ipc.down(*point)
-            self.sleep(ensure_time((0.006, 0.015)))
-
-        self.nemu_ipc.up()
+        try:
+            for point in points:
+                self.nemu_ipc.down(*point)
+                self.sleep(ensure_time((0.006, 0.015)))
+        finally:
+            self._nemu_ipc_up_quietly()
         self.sleep(0.050)
 
     def drag_nemu_ipc(self, p1, p2, point_random=(-10, -10, 10, 10)):
@@ -542,14 +684,15 @@ class NemuIpc():
         p2 = np.array(p2) - random_rectangle_point(point_random)
         points = insert_swipe(p0=p1, p3=p2, speed=20)
 
-        for point in points:
-            self.nemu_ipc.down(*point)
-            self.sleep(0.010)
+        try:
+            for point in points:
+                self.nemu_ipc.down(*point)
+                self.sleep(0.010)
 
-        self.nemu_ipc.down(*p2)
-        self.sleep(0.140)
-        self.nemu_ipc.down(*p2)
-        self.sleep(0.140)
-
-        self.nemu_ipc.up()
+            self.nemu_ipc.down(*p2)
+            self.sleep(0.140)
+            self.nemu_ipc.down(*p2)
+            self.sleep(0.140)
+        finally:
+            self._nemu_ipc_up_quietly()
         self.sleep(0.050)

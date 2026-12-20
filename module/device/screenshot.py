@@ -2,6 +2,7 @@ import os
 import time
 from collections import deque
 from datetime import datetime
+from math import isfinite
 from pathlib import Path
 
 import cv2
@@ -25,8 +26,6 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
     _screen_size_checked = False
     _screen_black_checked = False
     _minicap_uninstalled = False
-    _screenshot_interval = Timer(0.1)
-    _last_save_time = {}
     image: np.ndarray
     # 兼容层：标识"当前这张截图"。fork 走图片服务的 register_frame 拿 frame_id，
     # 基线没有该服务，用单调递增序号达到相同目的——帧标识改变即换图，
@@ -36,6 +35,10 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
     _image_frame_seq: int = 0
 
     def __init__(self, *args, **kwargs):
+        if '_screenshot_interval' not in self.__dict__:
+            self._screenshot_interval = Timer(0.1)
+        if '_last_save_time' not in self.__dict__:
+            self._last_save_time = {}
         super().__init__(*args, **kwargs)
         super(Window, self).__init__(*args, **kwargs)
 
@@ -166,22 +169,22 @@ class Screenshot(Adb, DroidCast, Scrcpy, Window, NemuIpc):
         """
         if interval is None:
             origin = self.config.script.optimization.screenshot_interval
-            interval = limit_in(origin, 0.1, 0.3)
-            if interval != origin:
-                logger.warning(f'Optimization.ScreenshotInterval {origin} is revised to {interval}')
-                self.config.script.optimization.screenshot_interval = interval
-            # Allow nemu_ipc to have a lower default
+            # 按运行环境夹取局部有效值，不写回共享配置。
             if self.config.Emulator_ScreenshotMethod == 'nemu_ipc':
+                # nemu_ipc 截图便宜，允许更小默认
                 interval = limit_in(origin, 0.1, 0.2)
+            else:
+                interval = limit_in(origin, 0.1, 0.3)
+            if interval != origin:
+                logger.warning(f'Optimization.ScreenshotInterval {origin} is clamped to {interval} for this instance only')
         elif interval == 'combat':
             origin = self.config.script.optimization.combat_screenshot_interval
             interval = limit_in(origin, 0.3, 1.0)
             if interval != origin:
-                logger.warning(f'Optimization.CombatScreenshotInterval {origin} is revised to {interval}')
-                self.config.script.optimization.combat_screenshot_interval = interval
+                logger.warning(f'Optimization.CombatScreenshotInterval {origin} is clamped to {interval} for this instance only')
         elif isinstance(interval, (int, float)):
-            # No limitation for manual set in code
-            pass
+            if isinstance(interval, bool) or interval <= 0 or not isfinite(interval):
+                raise ScriptError(f'Screenshot interval must be finite and > 0: {interval}')
         else:
             logger.warning(f'Unknown screenshot interval: {interval}')
             raise ScriptError(f'Unknown screenshot interval: {interval}')

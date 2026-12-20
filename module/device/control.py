@@ -94,6 +94,9 @@ class Control(Minitouch, Adb, Scrcpy, Window):
             self.config.script.device.control_method,
             self.click_adb
         )
+        if method is None:
+            logger.warning('Configured click method is unavailable on this platform; falling back to ADB')
+            method = self.click_adb
         method(x, y)
 
 
@@ -113,7 +116,14 @@ class Control(Minitouch, Adb, Scrcpy, Window):
                 self.sleep(remain)
             click_timer.reset()
 
-            self.click(button, control_check=False)
+            target = getattr(button, 'button', button)
+            if len(target) == 2:
+                x, y = target
+            elif len(target) == 4:
+                x, y = random_rectangle_point(target)
+            else:
+                raise ValueError('button must contain 2 coordinates or a 4-coordinate region')
+            self.click(x, y, control_check=False)
 
     # def long_click(self, button, duration=(1, 1.2)):
     #     """
@@ -163,6 +173,9 @@ class Control(Minitouch, Adb, Scrcpy, Window):
         method = self.long_click_methods.get(
             self.config.script.device.control_method,
             self.long_click_adb)
+        if method is None:
+            logger.warning('Configured long-click method is unavailable on this platform; falling back to ADB')
+            method = self.long_click_adb
         method(x, y, duration)
 
     def swipe(self, p1, p2, duration=(0.1, 0.2), control_name='SWIPE', distance_check=True):
@@ -238,7 +251,7 @@ class Control(Minitouch, Adb, Scrcpy, Window):
             whitelist_area=whitelist_area,
             blacklist_area=blacklist_area
         )
-        self.swipe(p1, p2, duration=duration, name=name, distance_check=distance_check)
+        self.swipe(p1, p2, duration=duration, control_name=name, distance_check=distance_check)
 
     def drag(self, p1, p2, segments=1, shake=(0, 15), point_random=(-10, -10, 10, 10), shake_random=(-5, -5, 5, 5),
              swipe_duration=0.25, shake_duration=0.1, name='DRAG'):
@@ -247,7 +260,7 @@ class Control(Minitouch, Adb, Scrcpy, Window):
         logger.info(
             'Drag %s -> %s' % (point2str(*p1), point2str(*p2))
         )
-        method = self.config.script.emulator.control_method
+        method = self.config.script.device.control_method
         if method == 'minitouch':
             self.drag_minitouch(p1, p2, point_random=point_random)
         elif method == 'uiautomator2':

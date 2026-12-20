@@ -1,5 +1,6 @@
 import os
-from typing import Callable, Generic, TypeVar
+import threading
+from typing import Callable, Generic, TypeVar, overload
 
 T = TypeVar("T")
 
@@ -16,13 +17,26 @@ class cached_property(Generic[T]):
 
     def __init__(self, func: Callable[..., T]):
         self.func = func
+        self._lock = threading.RLock()
+
+    @overload
+    def __get__(self, obj: None, cls) -> 'cached_property[T]': ...
+
+    @overload
+    def __get__(self, obj, cls) -> T: ...
 
     def __get__(self, obj, cls) -> T:
         if obj is None:
             return self
 
-        value = obj.__dict__[self.func.__name__] = self.func(obj)
-        return value
+        name = self.func.__name__
+        if name in obj.__dict__:
+            return obj.__dict__[name]
+        with self._lock:
+            if name in obj.__dict__:
+                return obj.__dict__[name]
+            value = obj.__dict__[name] = self.func(obj)
+            return value
 
 
 def iter_folder(folder, is_dir=False, ext=None):
@@ -36,19 +50,24 @@ def iter_folder(folder, is_dir=False, ext=None):
         str: Absolute path of files
     """
     try:
-        files = os.listdir(folder)
-    except FileNotFoundError:
+        with os.scandir(folder) as it:
+            entries = list(it)
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
         return
 
-    for file in files:
-        sub = os.path.join(folder, file)
+    for entry in entries:
+        try:
+            entry_is_dir = entry.is_dir()
+        except OSError:
+            continue
+        sub = entry.path.replace('\\\\', '/').replace('\\', '/')
         if is_dir:
-            if os.path.isdir(sub):
-                yield sub.replace('\\\\', '/').replace('\\', '/')
+            if entry_is_dir:
+                yield sub
         elif ext is not None:
-            if not os.path.isdir(sub):
-                _, extension = os.path.splitext(file)
+            if not entry_is_dir:
+                _, extension = os.path.splitext(entry.name)
                 if extension == ext:
-                    yield os.path.join(folder, file).replace('\\\\', '/').replace('\\', '/')
+                    yield sub
         else:
-            yield os.path.join(folder, file).replace('\\\\', '/').replace('\\', '/')
+            yield sub

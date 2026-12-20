@@ -54,6 +54,13 @@ def insert_swipe(p0, p3, speed=15, min_distance=10):
         [[400, 400], [406, 406], [416, 415], [429, 428], [444, 442], [462, 459], [481, 478], [504, 500], [527, 522],
         [545, 540], [560, 557], [573, 570], [584, 582], [592, 590], [597, 596], [600, 600]]
     """
+    try:
+        valid_speed = np.isscalar(speed) and np.isfinite(speed) and speed > 0
+    except (TypeError, ValueError):
+        valid_speed = False
+    if not valid_speed:
+        raise ValueError('speed must be a finite positive number')
+
     p0 = np.array(p0)
     p3 = np.array(p3)
 
@@ -336,29 +343,34 @@ def retry(func):
             self (Minitouch):
         """
         init = None
+        last_exc = None
         for _ in range(RETRY_TRIES):
             try:
                 if callable(init):
                     retry_sleep(_)
                     init()
                 return func(self, *args, **kwargs)
-            # Can't handle
             except RequestHumanTakeover:
-                break
+                raise
+            except (TypeError, AttributeError, NameError):
+                raise
             # When adb server was killed
             except ConnectionResetError as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     self.adb_reconnect()
             # Emulator closed
             except ConnectionAbortedError as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     self.adb_reconnect()
             # MinitouchNotInstalledError: Received empty data from minitouch
             except MinitouchNotInstalledError as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
@@ -368,6 +380,7 @@ def retry(func):
                     del_cached_property(self, 'minitouch_builder')
             # MinitouchOccupiedError: Timeout when connecting to minitouch
             except MinitouchOccupiedError as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
@@ -377,25 +390,28 @@ def retry(func):
                     del_cached_property(self, 'minitouch_builder')
             # AdbError
             except AdbError as e:
+                last_exc = e
                 if handle_adb_error(e):
                     def init():
                         self.adb_reconnect()
                 else:
                     break
             except BrokenPipeError as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     del_cached_property(self, 'minitouch_builder')
             # Unknown, probably a trucked image
             except Exception as e:
+                last_exc = e
                 logger.exception(e)
 
                 def init():
                     pass
 
         logger.critical(f'Retry {func.__name__}() failed')
-        raise RequestHumanTakeover
+        raise RequestHumanTakeover(f'Retry {func.__name__}() failed') from last_exc
 
     return retry_wrapper
 
@@ -411,6 +427,7 @@ class Minitouch(Connection):
 
     def _humanized_pressure(self) -> int:
         top = getattr(self, 'max_pressure', 100) or 100
+        top = max(1, top)
         return random.randint(max(1, top // 2), top)
 
     def _humanized_dwell(self) -> int:
@@ -437,56 +454,83 @@ class Minitouch(Connection):
         retry_timeout = Timer(2).start()
         while 1:
             client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            client.settimeout(1)
-            client.connect(('127.0.0.1', self._minitouch_port))
-            self._minitouch_client = client
-
-            # get minitouch server info
-            socket_out = client.makefile()
-
-            # v <version>
-            # protocol version, usually it is 1. needn't use this
+            keep_client = False
+            retry_error = None
             try:
-                out = socket_out.readline().replace("\n", "").replace("\r", "")
-            except socket.timeout:
-                client.close()
-                raise MinitouchOccupiedError(
-                    'Timeout when connecting to minitouch, '
-                    'probably because another connection has been established'
-                )
-            logger.info(out)
+                client.settimeout(1)
+                try:
+                    client.connect(('127.0.0.1', self._minitouch_port))
+                except OSError as e:
+                    retry_error = e
 
-            # ^ <max-contacts> <max-x> <max-y> <max-pressure>
-            out = socket_out.readline().replace("\n", "").replace("\r", "")
-            logger.info(out)
-            try:
-                _, max_contacts, max_x, max_y, max_pressure, *_ = out.split(" ")
+                if retry_error is None:
+                    with client.makefile() as socket_out:
+                        try:
+                            # v <version>
+                            out = socket_out.readline().replace("\n", "").replace("\r", "")
+                            logger.info(out)
+
+                            # ^ <max-contacts> <max-x> <max-y> <max-pressure>
+                            out = socket_out.readline().replace("\n", "").replace("\r", "")
+                            logger.info(out)
+                            try:
+                                _, max_contacts, max_x, max_y, max_pressure, *_ = out.split()
+                                max_x = int(max_x)
+                                max_y = int(max_y)
+                            except ValueError as e:
+                                retry_error = e
+
+                            if retry_error is None:
+                                self.max_x = max_x
+                                self.max_y = max_y
+                                try:
+                                    self.max_pressure = int(max_pressure)
+                                except (ValueError, TypeError):
+                                    logger.warning(
+                                        f'Invalid minitouch max_pressure: {max_pressure!r}; using 100'
+                                    )
+                                    self.max_pressure = 100
+                                if self.max_pressure <= 0:
+                                    logger.warning(
+                                        f'Invalid minitouch max_pressure: {self.max_pressure}; using 100'
+                                    )
+                                    self.max_pressure = 100
+
+                                # $ <pid>
+                                out = socket_out.readline().replace("\n", "").replace("\r", "")
+                                logger.info(out)
+                                try:
+                                    _, pid = out.split()
+                                except ValueError as e:
+                                    raise MinitouchNotInstalledError(
+                                        f'Invalid minitouch PID line: {out!r}'
+                                    ) from e
+                                try:
+                                    self._minitouch_pid = int(pid)
+                                except (ValueError, TypeError):
+                                    logger.warning(f'Invalid minitouch PID: {pid!r}; using 0')
+                                    self._minitouch_pid = 0
+                        except socket.timeout as e:
+                            raise MinitouchOccupiedError(
+                                'Timeout when connecting to minitouch, '
+                                'probably because another connection has been established'
+                            ) from e
+
+                    if retry_error is None:
+                        self._minitouch_client = client
+                        keep_client = True
+            finally:
+                if not keep_client:
+                    client.close()
+
+            if keep_client:
                 break
-            except ValueError:
-                client.close()
-                if retry_timeout.reached():
-                    raise MinitouchNotInstalledError(
-                        'Received empty data from minitouch, '
-                        'probably because minitouch is not installed'
-                    )
-                else:
-                    # Minitouch may not start that fast
-                    self.sleep(1)
-                    continue
-
-        # self.max_contacts = max_contacts
-        self.max_x = int(max_x)
-        self.max_y = int(max_y)
-        try:
-            self.max_pressure = int(max_pressure)
-        except (ValueError, TypeError):
-            self.max_pressure = 100
-
-        # $ <pid>
-        out = socket_out.readline().replace("\n", "").replace("\r", "")
-        logger.info(out)
-        _, pid = out.split(" ")
-        self._minitouch_pid = pid
+            if retry_timeout.reached():
+                raise MinitouchNotInstalledError(
+                    'Unable to connect to minitouch or received invalid capability data, '
+                    'probably because minitouch is not installed'
+                ) from retry_error
+            self.sleep(1)
 
         logger.info(
             "minitouch running on port: {}, pid: {}".format(self._minitouch_port, self._minitouch_pid)
@@ -499,13 +543,20 @@ class Minitouch(Connection):
 
     @Config.when(DEVICE_OVER_HTTP=False)
     def minitouch_send(self):
-        content = self.minitouch_builder.to_minitouch()
-        # logger.info("send operation: {}".format(content.replace("\n", "\\n")))
-        byte_content = content.encode('utf-8')
-        self._minitouch_client.sendall(byte_content)
-        self._minitouch_client.recv(0)
-        time.sleep(self.minitouch_builder.delay / 1000 + self.minitouch_builder.DEFAULT_DELAY)
-        self.minitouch_builder.clear()
+        builder = self.minitouch_builder
+        content = builder.to_minitouch()
+        delay = builder.delay / 1000 + builder.DEFAULT_DELAY
+        try:
+            self._minitouch_client.sendall(content.encode('utf-8'))
+        except Exception:
+            try:
+                self._minitouch_client.sendall(b'r\nc\n')
+            except Exception as reset_exc:
+                logger.warning(f'Failed to reset minitouch: {reset_exc}')
+            raise
+        finally:
+            builder.clear()
+        time.sleep(delay)
 
     @cached_property
     def _minitouch_loop(self):
@@ -539,14 +590,20 @@ class Minitouch(Connection):
         logger.info('Stop minitouch service')
         s = U2Service('minitouch', self.u2)
         s.stop()
+        timeout = Timer(10).start()
         while 1:
+            if timeout.reached():
+                raise MinitouchOccupiedError('Timeout waiting for minitouch service to stop')
             if not s.running():
                 break
             self.sleep(0.05)
 
         logger.info('Start minitouch service')
         s.start()
+        timeout = Timer(10).start()
         while 1:
+            if timeout.reached():
+                raise MinitouchOccupiedError('Timeout waiting for minitouch service to start')
             if s.running():
                 break
             self.sleep(0.05)
@@ -567,16 +624,28 @@ class Minitouch(Connection):
 
     @Config.when(DEVICE_OVER_HTTP=True)
     def minitouch_send(self):
-        content = self.minitouch_builder.to_atx_agent()
+        builder = self.minitouch_builder
+        content = builder.to_atx_agent()
+        delay = builder.delay / 1000 + builder.DEFAULT_DELAY
 
-        async def send():
-            for row in content:
-                # logger.info("send operation: {}".format(row.replace("\n", "\\n")))
+        async def send(rows):
+            for row in rows:
                 await self._minitouch_ws.send(row)
 
-        self._minitouch_loop_run(send())
-        time.sleep(self.minitouch_builder.delay / 1000 + self.minitouch_builder.DEFAULT_DELAY)
-        self.minitouch_builder.clear()
+        try:
+            self._minitouch_loop_run(send(content))
+        except Exception:
+            try:
+                self._minitouch_loop_run(send([
+                    Command('r').to_atx_agent(),
+                    Command('c').to_atx_agent(),
+                ]))
+            except Exception as reset_exc:
+                logger.warning(f'Failed to reset minitouch: {reset_exc}')
+            raise
+        finally:
+            builder.clear()
+        time.sleep(delay)
 
     @retry
     def click_minitouch(self, x, y):

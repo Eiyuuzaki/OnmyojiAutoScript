@@ -4,6 +4,7 @@
 import re
 
 from enum import Enum
+from typing import Optional
 from time import sleep
 from cached_property import cached_property
 from anytree import NodeMixin, RenderTree, PreOrderIter
@@ -13,11 +14,12 @@ from win32process import GetWindowThreadProcessId
 from win32gui import (GetWindowText, EnumWindows, FindWindow, FindWindowEx,
                       IsWindow, GetWindowRect, GetWindowDC, DeleteObject,
                       SetForegroundWindow, IsWindowVisible, GetDC, GetParent,
-                      EnumChildWindows)
-from win32con import (SRCCOPY, DESKTOPHORZRES, DESKTOPVERTRES, WM_LBUTTONUP,
+                      EnumChildWindows, ReleaseDC)
+from win32con import (SRCCOPY, DESKTOPHORZRES, WM_LBUTTONUP,
                       WM_LBUTTONDOWN, WM_ACTIVATE, WA_ACTIVE, MK_LBUTTON,
                       WM_NCHITTEST, WM_SETCURSOR, HTCLIENT, WM_MOUSEMOVE)
 from module.config.config import Config
+from module.exception import EmulatorNotRunningError
 from module.logger import logger
 
 
@@ -30,7 +32,7 @@ def handle_title2num(title: str) -> int:
     return FindWindow(None, title)
 
 
-def handle_num2title(num: int) -> str:
+def handle_num2title(num: int) -> Optional[str]:
     """
     通过句柄号返回窗口的标题，如果传入句柄号不合法则返回None
     :param num:
@@ -57,20 +59,26 @@ def handle_num2pid(num: int) -> int:
     return 0 if num is None or num == 0 or num == '' else GetWindowThreadProcessId(num)[1]
 
 
-def window_scale_rate() -> float:
+def _compute_window_scale_rate() -> float:
     """
-    获取window的系统缩放 一遍是1
+    获取window的系统缩放 一般是1
     :return:
     """
     hDC = GetDC(0)
-    # 物理上（真实的）的 横纵向分辨率
-    wReal = GetDeviceCaps(hDC, DESKTOPHORZRES)
-    hReal = GetDeviceCaps(hDC, DESKTOPVERTRES)
-    # 缩放后的 分辨率
-    wAfter = GetSystemMetrics(0)
-    hAfter = GetSystemMetrics(1)
-    # print(wReal, wAfter)
-    return round(wReal / wAfter, 2)
+    try:
+        wReal = GetDeviceCaps(hDC, DESKTOPHORZRES)
+        wAfter = GetSystemMetrics(0)
+        if wAfter <= 0 or wReal <= 0:
+            logger.warning(
+                f'Invalid screen width: physical={wReal}, logical={wAfter}; using scale 1.0'
+            )
+            return 1.0
+        return round(wReal / wAfter, 2)
+    finally:
+        ReleaseDC(0, hDC)
+
+
+window_scale_rate = _compute_window_scale_rate
 
 
 class WindowNode(NodeMixin):
@@ -181,19 +189,25 @@ class Handle:
             logger.info('Handle is auto. oas will find window emulator')
             window_list = Handle.all_windows()
             self.root_handle_title = self.auto_handle_title(window_list)
+            if not self.root_handle_title:
+                raise EmulatorNotRunningError('Emulator window title not found')
             self.root_handle_num = handle_title2num(self.root_handle_title)
-        if isinstance(self.root_handle, str):
+        elif isinstance(self.root_handle, str):
             try:
                 self.root_handle_num = int(self.root_handle)
                 logger.info('Handle is a number, using it as root handle num')
-                if is_handle_valid(self.root_handle_num):
+                if self.root_handle_num and is_handle_valid(self.root_handle_num):
                     logger.info(f'Handle number {self.root_handle_num} is valid')
-                    self.root_handle_title = handle_num2title(self.root_handle_num)
+                    self.root_handle_title = handle_num2title(self.root_handle_num) or ''
             except ValueError:
                 logger.info('Handle is a string, looking up window by title')
-                if handle_title2num(self.root_handle) != 0:
-                    self.root_handle_num = handle_title2num(self.root_handle)
+                self.root_handle_num = handle_title2num(self.root_handle)
+                if self.root_handle_num != 0:
                     self.root_handle_title = self.root_handle
+        if not self.root_handle_num or not is_handle_valid(self.root_handle_num):
+            raise EmulatorNotRunningError(
+                f'Emulator window not found or invalid: {self.root_handle!r}'
+            )
         logger.info(f'The root handle title is {self.root_handle_title} and num is {self.root_handle_num}')
 
         # 获取句柄树（加重试，等待子窗口渲染就绪）
@@ -213,9 +227,7 @@ class Handle:
 
         logger.info('Emulator handle structure:')
         for pre, fill, node in RenderTree(self.root_node):
-            logger.info("%s%s" % (pre, node.name))
-        for pre, fill, node in RenderTree(self.root_node):
-            logger.info("%s%s" % (pre, node.num))
+            logger.info("%s%s (%s)" % (pre, node.name, node.num))
 
         # 判断是哪一个模拟器 通过句柄树结构
         logger.info(f'Emulator family: {self.emulator_family}')
@@ -232,7 +244,11 @@ class Handle:
         """
 
         def enum_windows_callback(hwnd, windows):
+            if not IsWindowVisible(hwnd):
+                return
             window_text = GetWindowText(hwnd)
+            if not window_text:
+                return
             windows.append(window_text)
 
         windows = []
@@ -248,6 +264,7 @@ class Handle:
         """
         if windows is None:
             logger.error("auto_handle_title: windows list is None")
+            return None
 
         emu_list = []
         for window_title in windows:
@@ -292,15 +309,18 @@ class Handle:
         child_windows = []
         EnumChildWindows(hwnd, lambda hwnd, param: param.append(hwnd), child_windows)
 
-        if not child_windows:
-            return
+        nodes = {hwnd: node}
+        parent_hwnds = {}
         for child_hwnd in child_windows:
-            if GetParent(child_hwnd) == hwnd:
-                child_text = GetWindowText(child_hwnd)
-                child_node = WindowNode(name=child_text, num=child_hwnd, parent=node)
+            parent_hwnds[child_hwnd] = GetParent(child_hwnd)
+            nodes[child_hwnd] = WindowNode(
+                name=GetWindowText(child_hwnd), num=child_hwnd
+            )
 
-                # 递归遍历子窗体的子窗体
-                Handle.handle_tree(child_hwnd, child_node, level + 1)
+        for child_hwnd in child_windows:
+            parent_node = nodes.get(parent_hwnds[child_hwnd])
+            if parent_node is not None:
+                nodes[child_hwnd].parent = parent_node
 
     @cached_property
     def emulator_family(self) -> EmulatorFamily:
@@ -348,6 +368,14 @@ class Handle:
         :return:  出错返回None
         """
         if self.emulator_family == EmulatorFamily.FAMILY_MUMU:
+            if not self.root_node.children:
+                self.root_node = WindowNode(
+                    name=self.root_handle_title, num=self.root_handle_num
+                )
+                Handle.handle_tree(self.root_handle_num, self.root_node)
+                if not self.root_node.children:
+                    logger.error('MuMu screenshot window not found after rebuilding handle tree')
+                    raise EmulatorNotRunningError('MuMu screenshot window not found')
             # 使用正则匹配12 来判定是不是mumu12这并不是一个好的方法
             name = self.root_node.children[0].name
             num = self.root_node.children[0].num
@@ -362,10 +390,19 @@ class Handle:
                 return num
         # 夜神
         elif self.emulator_family == EmulatorFamily.FAMILY_NOX:
-            try:
-                return self.root_node.children[1].children[1].num
-            except:
-                return self.root_node.children[2].children[1].num
+            for index in (1, 2):
+                try:
+                    children = self.root_node.children
+                    if len(children) <= index:
+                        continue
+                    child = children[index]
+                    if len(child.children) <= 1:
+                        continue
+                    return child.children[1].num
+                except (IndexError, AttributeError) as exc:
+                    logger.warning(f'Invalid NOX handle layout at child {index}: {exc}')
+            logger.error('NOX screenshot window not found in either supported layout')
+            raise EmulatorNotRunningError('NOX screenshot window not found')
 
         elif self.emulator_family == EmulatorFamily.FAMILY_LD:
             for node in PreOrderIter(self.root_node):
@@ -373,14 +410,12 @@ class Handle:
                     return node.num
 
         elif self.emulator_family == EmulatorFamily.FAMILY_MEMU:
-            for node in PreOrderIter(self.root_node):
-                if node.name == Handle.emulator_handle['memu_player_family']:
-                    return node.num
+            # 配置仅含 root_handle_title 占位符，截图窗口即根窗口。
+            return self.root_node.num
 
         elif self.emulator_family == EmulatorFamily.FAMILY_BLUESTACKS:
-            for node in PreOrderIter(self.root_node):
-                if node.name == Handle.emulator_handle['bluestacks_family']:
-                    return node.num
+            # 配置仅含 root_handle_title 占位符，截图窗口即根窗口。
+            return self.root_node.num
         return self.root_node.num
 
     @cached_property
@@ -390,7 +425,11 @@ class Handle:
         2023.7.1 在高缩放的设备上应该输出1280X720
         :return:
         """
-        winRect = GetWindowRect(self.screenshot_handle_num)
+        hwnd = self.screenshot_handle_num
+        if not hwnd or not is_handle_valid(hwnd):
+            logger.error(f'Get screenshot size error, invalid window handle: {hwnd}')
+            return None
+        winRect = GetWindowRect(hwnd)
         scale_rate = window_scale_rate()
         width_before: int = winRect[2] - winRect[0]  # 右x-左x
         height_before: int = winRect[3] - winRect[1]  # 下y - 上y 计算高度
@@ -410,15 +449,7 @@ class Handle:
         获取window的系统缩放 一般是1
         :return:
         """
-        hDC = GetDC(0)
-        # 物理上（真实的）的 横纵向分辨率
-        wReal = GetDeviceCaps(hDC, DESKTOPHORZRES)
-        hReal = GetDeviceCaps(hDC, DESKTOPVERTRES)
-        # 缩放后的 分辨率
-        wAfter = GetSystemMetrics(0)
-        hAfter = GetSystemMetrics(1)
-        # print(wReal, wAfter)
-        return round(wReal / wAfter, 2)
+        return _compute_window_scale_rate()
 
 
     @classmethod

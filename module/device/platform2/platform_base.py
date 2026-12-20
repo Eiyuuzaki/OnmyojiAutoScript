@@ -152,7 +152,7 @@ class PlatformBase(EmulatorManagerBase):
             logger.info(instance)
         search_args = dict(serial=serial)
 
-        instance_id = serial_to_id(self.serial)
+        instance_id = serial_to_id(serial)
         if instance_id is not None:
             select = instances.select(MuMuPlayer12_id=instance_id)
             # No logs for if select.count == 1:
@@ -245,9 +245,14 @@ def serial_to_id(serial: str):
     Returns:
         int: instance_id, or None if failed to predict
     """
+    if not isinstance(serial, str):
+        return None
+    parts = serial.rsplit(':', 1)
+    if len(parts) != 2:
+        return None
     try:
-        port = int(serial.split(':')[1])
-    except (IndexError, ValueError):
+        port = int(parts[1])
+    except ValueError:
         return None
     index, offset = divmod(port - 16384 + 16, 32)
     offset -= 16

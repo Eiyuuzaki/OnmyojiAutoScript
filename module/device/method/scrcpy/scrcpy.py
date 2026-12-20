@@ -23,6 +23,7 @@ def retry(func):
             self (Minitouch):
         """
         init = None
+        last_exc = None
         for _ in range(RETRY_TRIES):
             try:
                 if callable(init):
@@ -31,27 +32,33 @@ def retry(func):
                 return func(self, *args, **kwargs)
             # Can't handle
             except RequestHumanTakeover:
-                break
+                raise
+            except (TypeError, AttributeError, NameError):
+                raise
             # When adb server was killed
             except ConnectionResetError as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     self.adb_reconnect()
             # Emulator closed
             except ConnectionAbortedError as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     self.adb_reconnect()
             # ScrcpyError
             except ScrcpyError as e:
+                last_exc = e
                 logger.error(e)
 
                 def init():
                     self.scrcpy_init()
             # AdbError
             except AdbError as e:
+                last_exc = e
                 if handle_adb_error(e):
                     def init():
                         self.adb_reconnect()
@@ -59,13 +66,14 @@ def retry(func):
                     break
             # Unknown, probably a trucked image
             except Exception as e:
+                last_exc = e
                 logger.exception(e)
 
                 def init():
                     pass
 
         logger.critical(f'Retry {func.__name__}() failed')
-        raise RequestHumanTakeover
+        raise RequestHumanTakeover(f'Retry {func.__name__}() failed') from last_exc
 
     return retry_wrapper
 
@@ -81,16 +89,31 @@ class Scrcpy(ScrcpyCore, Uiautomator2):
         self._scrcpy_resolution_check()
         self.scrcpy_ensure_running()
 
-        with self._scrcpy_control_socket_lock:
-            # Wait new frame
-            now = time.time()
-            while 1:
-                time.sleep(0.001)
-                if self._scrcpy_stream_loop_thread is None or not self._scrcpy_stream_loop_thread.is_alive():
-                    raise ScrcpyError('_scrcpy_stream_loop_thread died')
-                if self._scrcpy_last_frame_time > now:
+        # Wait new frame
+        now = time.time()
+        deadline = time.monotonic() + 5
+        restarted = False
+        while 1:
+            time.sleep(0.001)
+            with self._scrcpy_control_socket_lock:
+                thread = self._scrcpy_stream_loop_thread
+                if (not restarted and time.monotonic() < deadline
+                        and (thread is None or not thread.is_alive())):
+                    logger.warning('_scrcpy_stream_loop_thread died, restarting')
+                    self._scrcpy_alive = False
+                    restarted = True
+                elif self._scrcpy_last_frame is not None and self._scrcpy_last_frame_time > now:
                     screenshot = self._scrcpy_last_frame.copy()
                     return screenshot
+                elif time.monotonic() >= deadline:
+                    # Static screen may produce no new frame, fall back to the last one
+                    if self._scrcpy_last_frame is not None:
+                        return self._scrcpy_last_frame.copy()
+                    raise ScrcpyError('No scrcpy frame received')
+                else:
+                    continue
+            # scrcpy_ensure_running acquires the control socket lock itself.
+            self.scrcpy_ensure_running()
 
     @retry
     def click_scrcpy(self, x, y):
@@ -98,10 +121,16 @@ class Scrcpy(ScrcpyCore, Uiautomator2):
 
         with self._scrcpy_control_socket_lock:
             self._scrcpy_control.touch(x, y, const.ACTION_DOWN)
-            self.sleep(random.uniform(0.045, 0.13))
-            mx, my = x + random.randint(-2, 2), y + random.randint(-2, 2)
-            self._scrcpy_control.touch(mx, my, const.ACTION_MOVE)
-            self._scrcpy_control.touch(mx, my, const.ACTION_UP)
+            mx, my = x, y
+            try:
+                self.sleep(random.uniform(0.045, 0.13))
+                mx, my = x + random.randint(-2, 2), y + random.randint(-2, 2)
+                self._scrcpy_control.touch(mx, my, const.ACTION_MOVE)
+            finally:
+                try:
+                    self._scrcpy_control.touch(mx, my, const.ACTION_UP)
+                except Exception as e:
+                    logger.warning(e)
             self.sleep(0.05)
 
     @retry
@@ -110,8 +139,13 @@ class Scrcpy(ScrcpyCore, Uiautomator2):
 
         with self._scrcpy_control_socket_lock:
             self._scrcpy_control.touch(x, y, const.ACTION_DOWN)
-            self.sleep(duration)
-            self._scrcpy_control.touch(x, y, const.ACTION_UP)
+            try:
+                self.sleep(duration)
+            finally:
+                try:
+                    self._scrcpy_control.touch(x, y, const.ACTION_UP)
+                except Exception as e:
+                    logger.warning(e)
             self.sleep(0.05)
 
     @retry
@@ -124,12 +158,17 @@ class Scrcpy(ScrcpyCore, Uiautomator2):
             points = insert_swipe(p0=p1, p3=p2, speed=4, min_distance=2)
             self._scrcpy_control.touch(*p1, const.ACTION_DOWN)
 
-            for point in points[1:-1]:
-                self._scrcpy_control.touch(*point, const.ACTION_MOVE)
-                self.sleep(random.uniform(0.001, 0.004))
+            try:
+                for point in points[1:-1]:
+                    self._scrcpy_control.touch(*point, const.ACTION_MOVE)
+                    self.sleep(random.uniform(0.001, 0.004))
 
-            self._scrcpy_control.touch(*p2, const.ACTION_MOVE)
-            self._scrcpy_control.touch(*p2, const.ACTION_UP)
+                self._scrcpy_control.touch(*p2, const.ACTION_MOVE)
+            finally:
+                try:
+                    self._scrcpy_control.touch(*p2, const.ACTION_UP)
+                except Exception as e:
+                    logger.warning(e)
             self.sleep(0.05)
 
     @retry
@@ -143,14 +182,18 @@ class Scrcpy(ScrcpyCore, Uiautomator2):
 
             self._scrcpy_control.touch(*p1, const.ACTION_DOWN)
 
-            for point in points[1:-1]:
-                self._scrcpy_control.touch(*point, const.ACTION_MOVE)
-                self.sleep(0.002)
+            try:
+                for point in points[1:-1]:
+                    self._scrcpy_control.touch(*point, const.ACTION_MOVE)
+                    self.sleep(0.002)
 
-            # Hold 280ms
-            for _ in range(int(0.14 // 0.002) * 2):
-                self._scrcpy_control.touch(*p2, const.ACTION_MOVE)
-                self.sleep(0.002)
-
-            self._scrcpy_control.touch(*p2, const.ACTION_UP)
+                # Hold 280ms
+                for _ in range(int(0.14 // 0.002) * 2):
+                    self._scrcpy_control.touch(*p2, const.ACTION_MOVE)
+                    self.sleep(0.002)
+            finally:
+                try:
+                    self._scrcpy_control.touch(*p2, const.ACTION_UP)
+                except Exception as e:
+                    logger.warning(e)
             self.sleep(0.05)
