@@ -1,5 +1,7 @@
 from pydantic import Field, BaseModel
 
+from module.logger import logger
+
 from tasks.Component.config_base import DateTime
 
 
@@ -54,19 +56,56 @@ class AccountInfo(BaseModel):
         if ocr_text == candidate:
             return True
         if '@' not in candidate:
-            # 裸账号配置（无域名）：OCR 文本的本地部分与 candidate 全等即匹配。
-            # 本地部分取 '@' 前段；无 '@' 时取首个非字母数字分隔符前段
-            #（分隔符误读容错，与邮箱分支同口径）。全等判定，player1 不匹配 player12。
+            # 裸账号配置（无域名）：本地部分全等之外，分隔符后的剩余段须
+            # 符合邮箱域名形态（OCR 把 '@' 误读为分隔符的情形），否则
+            # player 会误匹配 player_2/player-x/player.b。裸账号不携带
+            # 域名信息，不同域名同本地部分在此不可区分，歧义消解依赖
+            # 调用方的 distinct 检查（login_account 已有）。
+            def _looks_like_email_domain(domain):
+                if not isinstance(domain, str):
+                    return False
+                labels = domain.split('.')
+                return (
+                    len(labels) >= 2
+                    and all(
+                        label
+                        and all(
+                            char.isascii()
+                            and (char.isalnum() or char in '.-')
+                            for char in label
+                        )
+                        for label in labels
+                    )
+                    and labels[-1].isalpha()
+                    and len(labels[-1]) >= 2
+                )
+
             if '@' in ocr_text:
-                local_part = ocr_text.split('@', 1)[0]
-            else:
-                local_chars = []
-                for char in ocr_text:
-                    if not char.isalnum():
-                        break
-                    local_chars.append(char)
-                local_part = ''.join(local_chars)
-            return bool(local_part) and local_part == candidate
+                local_part, domain = ocr_text.split('@', 1)
+                if local_part != candidate:
+                    return False
+                if not _looks_like_email_domain(domain):
+                    logger.warning(
+                        f'Ambiguous bare account OCR match: '
+                        f'{candidate!r} vs {ocr_text!r}')
+                    return False
+                return True
+            local_chars = []
+            for char in ocr_text:
+                if not char.isalnum():
+                    break
+                local_chars.append(char)
+            local_part = ''.join(local_chars)
+            if not local_part or local_part != candidate:
+                return False
+            rest = ocr_text[len(candidate):]
+            if (not rest or rest[0].isalnum()
+                    or not _looks_like_email_domain(rest[1:])):
+                logger.warning(
+                    f'Ambiguous bare account OCR match: '
+                    f'{candidate!r} vs {ocr_text!r}')
+                return False
+            return True
         account_local = AccountInfo.preprocessAccount(candidate)
         if not account_local:
             return False

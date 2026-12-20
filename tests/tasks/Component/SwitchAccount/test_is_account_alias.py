@@ -33,7 +33,7 @@ def test_alias_exact_and_boundary():
 
 
 def test_bare_account_matches_local_part():
-    # 裸账号配置（无域名）：OCR 本地部分全等即匹配，域名不参与判定
+    # 裸账号配置（无域名）：OCR 本地部分全等且域名形态合法时匹配
     info = _info(account="player1")
     assert info.is_account_alias("player1@163.com") is True
     assert info.is_account_alias("player12@163.com") is False
@@ -42,6 +42,23 @@ def test_bare_account_matches_local_part():
     assert info.is_account_alias("player12") is False
     assert info.is_account_alias("player1@qq.com") is True
     assert info.is_account_alias("") is False
+
+
+@pytest.mark.parametrize("ocr", [
+    "player_2",
+    "player-x",
+    "player.b",
+])
+def test_bare_account_rejects_non_domain_suffix(ocr):
+    # 分隔符后剩余段不像邮箱域名：歧义拒绝，不得误命中
+    info = _info(account="player")
+    assert info.is_account_alias(ocr) is False
+
+
+def test_bare_account_requires_domain_shape():
+    info = _info(account="player1")
+    assert info.is_account_alias("player1@163") is False
+    assert info.is_account_alias("player1#163.com") is True
 
 
 def test_empty_account_never_matches():

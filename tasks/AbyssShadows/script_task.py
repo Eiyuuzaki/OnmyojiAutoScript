@@ -340,7 +340,9 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                 return True
             # 切换区域界面
             if self.appear(self.I_ABYSS_DRAGON):
-                self.select_boss(area_name)
+                if not self.select_boss(area_name):
+                    logger.warning(
+                        f"Select boss for {area_name.name} failed while switching area")
                 logger.info(f"Switch to {area_name.name}")
                 continue
             # 点击更换领域按钮

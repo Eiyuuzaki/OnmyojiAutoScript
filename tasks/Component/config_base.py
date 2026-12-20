@@ -193,10 +193,16 @@ class ConfigBase(BaseModel):
 
             def _default_value(field):
                 # default_factory 字段的 default 是 PydanticUndefined，
-                # get_default 统一取默认/工厂默认；pydantic 2.10 起
-                # call_default_factory=True 必须传 validated_data
-                default = field.get_default(
-                    call_default_factory=True, validated_data={})
+                # get_default 统一取默认/工厂默认。validated_data 参数需
+                # pydantic>=2.10（仓库钉 2.10.0），低版本回退旧签名
+                try:
+                    default = field.get_default(
+                        call_default_factory=True, validated_data={})
+                except TypeError:
+                    try:
+                        default = field.get_default(call_default_factory=True)
+                    except TypeError:
+                        default = field.default
                 if default is PydanticUndefined:
                     raise exc
                 return default

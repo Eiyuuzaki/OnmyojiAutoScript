@@ -1936,13 +1936,11 @@ class BattleWait(BaseTask, GeneralBattleAssets):
         thumb = image[::16, ::16].astype(np.int16)
         if previous_thumb is None:
             self._battle_ref_thumb = thumb
-            self._battle_ref_since = time.monotonic()
             return thumb, False
         changed, new_ref = _frame_progress_decision(
             getattr(self, '_battle_ref_thumb', None), thumb)
         if new_ref is not getattr(self, '_battle_ref_thumb', None):
             self._battle_ref_thumb = new_ref
-            self._battle_ref_since = time.monotonic()
         return thumb, changed
 
     @classmethod

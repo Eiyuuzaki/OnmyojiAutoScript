@@ -16,7 +16,7 @@ from tasks.Component.GeneralBattle.config_general_battle import GreenMarkType, G
 from tasks.Component.GeneralBattle.assets import GeneralBattleAssets
 from tasks.Component.GeneralBuff.config_buff import BuffClass
 from tasks.Component.GeneralBuff.general_buff import GeneralBuff
-from tasks.Component.GeneralBattle.battle_wait import BattleWait, _frame_progress_decision
+from tasks.Component.GeneralBattle.battle_wait import BattleWait
 
 from module.logger import logger
 
@@ -292,29 +292,6 @@ class GeneralBattle(BattleWait, GeneralBuff):
                 break
 
         return win
-
-    def _battle_frame_progress(self, previous_thumb):
-        """参考帧进展检测：返回 (当前缩略图, 是否较参考帧有明显变化)。
-
-        previous_thumb 为 None（新战斗首帧）时重置参考帧；
-        只有与参考帧的平均绝对差 > 8.0 才算进展并更新参考帧，
-        帧间小抖动/结算粒子不重置无进展计时。image 为空时不算进展。
-        astype 产生拷贝，避免缩略图与 device.image 缓冲别名导致帧差恒为 0。
-        """
-        image = self.device.image
-        if image is None:
-            return previous_thumb, False
-        thumb = image[::16, ::16].astype(np.int16)
-        if previous_thumb is None:
-            self._battle_ref_thumb = thumb
-            self._battle_ref_since = time.monotonic()
-            return thumb, False
-        changed, new_ref = _frame_progress_decision(
-            getattr(self, '_battle_ref_thumb', None), thumb)
-        if new_ref is not getattr(self, '_battle_ref_thumb', None):
-            self._battle_ref_thumb = new_ref
-            self._battle_ref_since = time.monotonic()
-        return thumb, changed
 
     def battle_wait_v2(self, random_click_swipt_enable: bool) -> bool:
         """
