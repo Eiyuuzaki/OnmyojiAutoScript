@@ -694,6 +694,19 @@ class PROCESSENTRY32W(ctypes.Structure):
     ]
 
 
+def _ensure_api(func, restype, argtypes) -> None:
+    """仅在导出声明不匹配时设置类型。
+
+    ctypes 读回的 argtypes 可能是 tuple；将两侧规范化为 tuple，
+    避免 tuple 与 list 比较恒为 False，导致守卫无法短路。
+    """
+    if (func.restype is restype
+            and tuple(func.argtypes or ()) == tuple(argtypes)):
+        return
+    func.restype = restype
+    func.argtypes = argtypes
+
+
 def _desktop_toolhelp_api_ready() -> None:
     """给 kernel32 的 Toolhelp32 导出声明指针尺寸的 argtypes/restype。
 
@@ -701,16 +714,21 @@ def _desktop_toolhelp_api_ready() -> None:
     （与 _desktop_job_api_ready 同理）。
     """
     kernel32 = _win_kernel32()
-    snapshot_argtypes = [wintypes.DWORD, wintypes.DWORD]
-    if (kernel32.CreateToolhelp32Snapshot.restype is wintypes.HANDLE
-            and kernel32.CreateToolhelp32Snapshot.argtypes == snapshot_argtypes):
-        return
-    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    kernel32.CreateToolhelp32Snapshot.argtypes = snapshot_argtypes
-    kernel32.Process32FirstW.restype = wintypes.BOOL
-    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
-    kernel32.Process32NextW.restype = wintypes.BOOL
-    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    _ensure_api(
+        kernel32.CreateToolhelp32Snapshot,
+        wintypes.HANDLE,
+        [wintypes.DWORD, wintypes.DWORD],
+    )
+    _ensure_api(
+        kernel32.Process32FirstW,
+        wintypes.BOOL,
+        [wintypes.HANDLE, ctypes.c_void_p],
+    )
+    _ensure_api(
+        kernel32.Process32NextW,
+        wintypes.BOOL,
+        [wintypes.HANDLE, ctypes.c_void_p],
+    )
 
 
 def _desktop_process_table_snapshot() -> dict:
@@ -880,6 +898,8 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
     def child_in_descent_window(child_created, registered):
         # created 或 registered 为 0 时返回 False=窗口校验不通过
         # （证据不足）≠否定后代关系；调用方映射为 unknown_result 由业务极性决定。
+        # 窗口越界（差值超 _DESKTOP_DESCENT_WINDOW 或 child 早于
+        # registered 减 10_000_000）同样返回 False。
         return (registered > 0 and child_created > 0
                 and child_created >= registered - 10_000_000
                 and child_created - registered <= _DESKTOP_DESCENT_WINDOW)
@@ -2139,17 +2159,27 @@ def _desktop_job_api_ready() -> None:
     本模块的多开归属判定里使用，声明不影响文件内其他 kernel32 调用。
     """
     kernel32 = _win_kernel32()
-    create_argtypes = [wintypes.LPVOID, wintypes.LPWSTR]
-    if (kernel32.CreateJobObjectW.restype is wintypes.HANDLE
-            and kernel32.CreateJobObjectW.argtypes == create_argtypes):
-        return
-    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel32.CreateJobObjectW.argtypes = create_argtypes
-    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    kernel32.QueryInformationJobObject.restype = wintypes.BOOL
-    kernel32.QueryInformationJobObject.argtypes = [
-        wintypes.HANDLE, wintypes.INT, wintypes.LPVOID, wintypes.DWORD, wintypes.PDWORD]
+    _ensure_api(
+        kernel32.CreateJobObjectW,
+        wintypes.HANDLE,
+        [wintypes.LPVOID, wintypes.LPWSTR],
+    )
+    _ensure_api(
+        kernel32.AssignProcessToJobObject,
+        wintypes.BOOL,
+        [wintypes.HANDLE, wintypes.HANDLE],
+    )
+    _ensure_api(
+        kernel32.QueryInformationJobObject,
+        wintypes.BOOL,
+        [
+            wintypes.HANDLE,
+            wintypes.INT,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.PDWORD,
+        ],
+    )
 
 
 def _desktop_job_member_pids(job):
