@@ -130,6 +130,7 @@ async def chinese_translate(data: dict = Body(...)):
         I18n.save_zh_cn(data)
     except Exception as e:
         logger.error(e)
+        return False
     return True
 
 

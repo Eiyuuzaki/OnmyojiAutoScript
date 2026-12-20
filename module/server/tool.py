@@ -93,6 +93,8 @@ class EmulatorCaptureSession:
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._frame_lock = threading.Lock()
+        # 启停串行化：stop→is_alive 检查→建线程非原子，无锁会泄漏旧采集线程
+        self._lifecycle_lock = threading.Lock()
         self._latest_frame = None
         self._latest_jpeg: bytes | None = None
         self._updated_at = 0.0
@@ -116,8 +118,17 @@ class EmulatorCaptureSession:
             }
 
     def start(self, config_name: str, frame_rate: int) -> int:
-        self.stop(clear_error=True)
+        with self._lifecycle_lock:
+            return self._start_locked(config_name, frame_rate)
+
+    def _start_locked(self, config_name: str, frame_rate: int) -> int:
+        # 旧线程未退出时不允许启动下一代，避免双线程共同读写状态
+        self._stop_locked(clear_error=True)
+        if self._thread is not None and self._thread.is_alive():
+            raise AnnotatorError("emulator_stop_timeout", "采集线程尚未退出，请稍后重试", 409)
+        stop_event = threading.Event()
         with self._frame_lock:
+            self._stop_event = stop_event
             self.config_name = config_name
             self.frame_rate = max(1, min(int(frame_rate), 10))
             self.state = "starting"
@@ -128,16 +139,41 @@ class EmulatorCaptureSession:
             self._last_error_at = 0.0
             self._latest_frame = None
             self._latest_jpeg = None
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True, name=f"annotator_capture_{self.session_id}")
-        self._thread.start()
+        thread = threading.Thread(
+            target=self._run,
+            args=(stop_event,),
+            daemon=True,
+            name=f"annotator_capture_{self.session_id}",
+        )
+        self._thread = thread
+        try:
+            thread.start()
+        except Exception as e:
+            stop_event.set()
+            self._thread = None
+            with self._frame_lock:
+                self.state = "error"
+                self.error = self._format_error_message(e)
+                self._last_error_at = time.time()
+            raise AnnotatorError("emulator_start_failed", "模拟器采集线程启动失败", 500) from e
         return self.frame_rate
 
     def stop(self, clear_error: bool = False) -> None:
+        with self._lifecycle_lock:
+            self._stop_locked(clear_error)
+
+    def _stop_locked(self, clear_error: bool = False) -> None:
         self._stop_event.set()
         thread = self._thread
         if thread and thread.is_alive():
+            if thread is threading.current_thread():
+                logger.warning("[annotator] capture thread cannot join itself")
+                return
             thread.join(timeout=2.5)
+            if thread.is_alive():
+                # 保留线程引用，start() 会据此拒绝启动下一代
+                logger.warning("[annotator] capture thread still stopping")
+                return
         self._thread = None
         with self._frame_lock:
             self.state = "stopped"
@@ -163,7 +199,7 @@ class EmulatorCaptureSession:
         try:
             device.release_during_wait()
         except Exception:
-            pass
+            logger.exception("[annotator] emulator device release failed")
 
     @staticmethod
     def _format_error_message(error: Exception) -> str:
@@ -172,14 +208,19 @@ class EmulatorCaptureSession:
             return text
         return error.__class__.__name__
 
-    def _mark_capture_failure(self, stage: str, error: Exception) -> tuple[bool, int, str]:
+    def _mark_capture_failure(self, stage: str, error: Exception,
+                              stop_event: threading.Event | None = None) -> tuple[bool, int, str]:
         message = self._format_error_message(error)
+        event = stop_event if stop_event is not None else self._stop_event
         with self._frame_lock:
+            # 旧代线程的失败不得覆盖新代状态
+            if self._stop_event is not event:
+                return False, self._retry_count, message
             self.error = message
             self._last_error_at = time.time()
             self._retry_count += 1
             attempt = self._retry_count
-            should_retry = attempt <= self._max_retries and not self._stop_event.is_set()
+            should_retry = attempt <= self._max_retries and not event.is_set()
             self.state = "starting" if should_retry else "error"
         if should_retry:
             logger.warning(
@@ -193,22 +234,23 @@ class EmulatorCaptureSession:
             )
         return should_retry, attempt, message
 
-    def _run(self) -> None:
+    def _run(self, stop_event: threading.Event) -> None:
         device: Device | None = None
         interval = max(0.1, 1.0 / float(self.frame_rate))
         try:
             config = Config(config_name=self.config_name)
-            while not self._stop_event.is_set():
+            while not stop_event.is_set():
                 if device is None:
                     try:
                         device = self._build_device(config, interval)
                         with self._frame_lock:
-                            self.state = "running"
+                            if self._stop_event is stop_event:
+                                self.state = "running"
                     except Exception as e:
-                        should_retry, attempt, _ = self._mark_capture_failure("connect", e)
+                        should_retry, attempt, _ = self._mark_capture_failure("connect", e, stop_event)
                         if not should_retry:
                             break
-                        if self._stop_event.wait(EMULATOR_CAPTURE_RETRY_BACKOFF_SECONDS * attempt):
+                        if stop_event.wait(EMULATOR_CAPTURE_RETRY_BACKOFF_SECONDS * attempt):
                             break
                         continue
 
@@ -217,17 +259,28 @@ class EmulatorCaptureSession:
                 except Exception as e:
                     self._release_device(device)
                     device = None
-                    should_retry, attempt, _ = self._mark_capture_failure("capture", e)
+                    should_retry, attempt, _ = self._mark_capture_failure("capture", e, stop_event)
                     if not should_retry:
                         break
-                    if self._stop_event.wait(EMULATOR_CAPTURE_RETRY_BACKOFF_SECONDS * attempt):
+                    if stop_event.wait(EMULATOR_CAPTURE_RETRY_BACKOFF_SECONDS * attempt):
                         break
                     continue
 
-                frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-                ok, buf = cv2.imencode(".jpg", frame_bgr)
-                if ok:
-                    with self._frame_lock:
+                try:
+                    frame_bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                    ok, buf = cv2.imencode(".jpg", frame_bgr)
+                    if not ok or buf is None or buf.size == 0:
+                        raise AnnotatorError("emulator_encode_failed", "模拟器画面编码失败", 500)
+                except Exception as e:
+                    should_retry, attempt, _ = self._mark_capture_failure("encode", e, stop_event)
+                    if not should_retry:
+                        break
+                    if stop_event.wait(EMULATOR_CAPTURE_RETRY_BACKOFF_SECONDS * attempt):
+                        break
+                    continue
+
+                with self._frame_lock:
+                    if self._stop_event is stop_event:
                         self._latest_frame = frame_bgr.copy()
                         self._latest_jpeg = buf.tobytes()
                         self._updated_at = time.time()
@@ -236,19 +289,22 @@ class EmulatorCaptureSession:
                         self.error = ""
                         self.state = "running"
 
-                if self._stop_event.wait(interval):
+                if stop_event.wait(interval):
                     break
-        except Exception:
+        except Exception as e:
             with self._frame_lock:
-                self.state = "error"
-                self._last_error_at = time.time()
-                if not self.error:
-                    self.error = "模拟器采集线程异常退出"
-            logger.error(f"[annotator] emulator capture loop crashed, session={self.session_id}, config={self.config_name}")
+                if self._stop_event is stop_event:
+                    self.state = "error"
+                    self._last_error_at = time.time()
+                    self.error = f"模拟器采集线程异常退出: {self._format_error_message(e)}"
+            logger.exception(
+                f"[annotator] emulator capture loop crashed, session={self.session_id}, config={self.config_name}"
+            )
         finally:
             self._release_device(device)
-            if self.state != "error":
-                with self._frame_lock:
+            with self._frame_lock:
+                # 停止事件同时作为代次标识，旧线程不得覆盖新代状态
+                if self._stop_event is stop_event and self.state != "error":
                     self.state = "stopped"
 
     def latest_jpeg(self) -> bytes | None:
@@ -336,27 +392,32 @@ class AnnotatorSession:
         return image
 
     def remove_image(self, image_id: str) -> bool:
-        with self.lock:
-            image = self.images.pop(image_id, None)
-            if image is None:
-                return False
-            self.image_order = [x for x in self.image_order if x != image_id]
-            if self.current_image_id == image_id:
-                self.current_image_id = self.image_order[-1] if self.image_order else None
-            self.last_active_at = time.time()
-        try:
-            if image.path.exists():
-                image.path.unlink()
-        except Exception:
-            logger.warning(f"[annotator] remove image file failed: {image.path}")
-        return True
+        return self.remove_images([image_id]) == 1
 
     def remove_images(self, image_ids: list[str]) -> int:
-        removed = 0
-        for image_id in image_ids:
-            if self.remove_image(image_id):
-                removed += 1
-        return removed
+        # 批量删除只持锁一次；文件删除成功后才移除记录，失败保留供重试
+        with self.lock:
+            removed_ids: set[str] = set()
+            for image_id in image_ids:
+                if image_id in removed_ids:
+                    continue
+                image = self.images.get(image_id)
+                if image is None:
+                    continue
+                try:
+                    image.path.unlink(missing_ok=True)
+                except Exception:
+                    logger.exception(f"[annotator] remove image file failed: {image.path}")
+                    continue
+                self.images.pop(image_id)
+                removed_ids.add(image_id)
+
+            if removed_ids:
+                self.image_order = [x for x in self.image_order if x not in removed_ids]
+                if self.current_image_id in removed_ids:
+                    self.current_image_id = self.image_order[-1] if self.image_order else None
+                self.last_active_at = time.time()
+            return len(removed_ids)
 
     def clear_images(self) -> int:
         with self.lock:
@@ -430,7 +491,9 @@ class AnnotatorManager:
                         expired.append(session_id)
 
         for session_id in expired:
-            self.close_session(session_id, reason="timeout")
+            # 关闭前复查活跃时间，避免误删收集后被重新访问的会话
+            self.close_session(session_id, reason="timeout",
+                               only_if_idle_timeout=self._session_idle_timeout)
 
     @staticmethod
     def index_file() -> Path:
@@ -503,8 +566,19 @@ class AnnotatorManager:
                 )
         return len(replaced_sessions)
 
-    def close_session(self, session_id: str, reason: str = "manual", raise_if_missing: bool = False) -> dict[str, Any]:
+    def close_session(self, session_id: str, reason: str = "manual", raise_if_missing: bool = False,
+                      only_if_idle_timeout: float | None = None) -> dict[str, Any]:
         with self._lock:
+            session = self._sessions.get(session_id)
+            if session is not None and only_if_idle_timeout is not None:
+                # 与移除在同一锁内复查，收集后被 touch 的会话不关闭
+                if time.time() - session.get_last_active_at() < only_if_idle_timeout:
+                    return {
+                        "session_id": session_id,
+                        "closed": False,
+                        "reason": reason,
+                        "dir_removed": False,
+                    }
             session = self._sessions.pop(session_id, None)
 
         if session is None:
@@ -571,9 +645,27 @@ class AnnotatorManager:
         return stem or "image"
 
     def save_uploaded_images_base64(self, session_id: str, images_payload: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if len(images_payload) > 20:
+            raise AnnotatorError("too_many_images", "单次最多上传 20 张图片", 413)
         session = self._get_session(session_id)
         if len(images_payload) > MAX_UPLOAD_IMAGES_PER_REQUEST:
             raise AnnotatorError("too_many_images", f"单次最多上传 {MAX_UPLOAD_IMAGES_PER_REQUEST} 张图片", 400)
+        results: list[dict[str, Any]] = []
+        added_image_ids: list[str] = []
+        try:
+            results = self._save_uploaded_images_base64(session, session_id, images_payload, added_image_ids)
+        except Exception as e:
+            # 批量部分成功回滚：已入会话的图片与文件一并撤销，不留半截状态
+            removed = session.remove_images(added_image_ids) if added_image_ids else 0
+            if isinstance(e, AnnotatorError):
+                raise AnnotatorError(e.code, f"{e.message}；已回滚会话图片 {removed} 张", e.status_code) from e
+            raise AnnotatorError("upload_failed", f"图片上传失败；已回滚会话图片 {removed} 张", 400) from e
+        if not results:
+            raise AnnotatorError("empty_upload", "未上传有效图片", 400)
+        logger.info(f"[annotator] upload images, session={session_id}, count={len(results)}")
+        return results
+
+    def _save_uploaded_images_base64(self, session, session_id: str, images_payload: list[dict[str, Any]], added_image_ids: list[str]) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for payload in images_payload:
             filename = str(payload.get("name", "")).strip()
@@ -600,12 +692,25 @@ class AnnotatorManager:
                 raise AnnotatorError("invalid_image_data", f"图片编码解析失败: {filename}", 400) from e
             if len(content) > MAX_UPLOAD_IMAGE_BYTES:
                 raise AnnotatorError("image_too_large", f"图片超过大小上限: {filename}", 413)
-            target.write_bytes(content)
+            if not content:
+                raise AnnotatorError("invalid_image_data", f"图片内容为空: {filename}", 400)
+            decoded = cv2.imdecode(np.frombuffer(content, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if decoded is None or decoded.size == 0:
+                raise AnnotatorError("invalid_image_data", f"图片内容无效: {filename}", 400)
+            # 压缩图解码后内存放大显著：落盘前按总像素封顶
+            if decoded.shape[0] * decoded.shape[1] > 40_000_000:
+                raise AnnotatorError("image_too_large", f"图片像素不能超过 4000 万: {filename}", 413)
+            try:
+                target.write_bytes(content)
+            except Exception as e:
+                try:
+                    target.unlink(missing_ok=True)
+                except Exception:
+                    logger.exception(f"[annotator] cleanup upload failed: {target}")
+                raise AnnotatorError("upload_failed", f"图片保存失败: {filename}", 400) from e
             image = session.add_image(target, "upload", filename)
+            added_image_ids.append(image.image_id)
             results.append(image.to_dict(session_id))
-        if not results:
-            raise AnnotatorError("empty_upload", "未上传有效图片", 400)
-        logger.info(f"[annotator] upload images, session={session_id}, count={len(results)}")
         return results
 
     def list_images(self, session_id: str) -> list[dict[str, Any]]:
@@ -617,6 +722,8 @@ class AnnotatorManager:
         image = session.get_image(image_id)
         if image is None:
             raise AnnotatorError("image_not_found", f"图片不存在: {image_id}", 404)
+        if not image.path.is_file():
+            raise AnnotatorError("image_not_found", "源图片文件不存在", 404)
         return image.path
 
     def delete_image(self, session_id: str, image_id: str) -> dict[str, Any]:
@@ -689,7 +796,7 @@ class AnnotatorManager:
 
     def capture_from_emulator(self, session_id: str) -> dict[str, Any]:
         session = self._get_session(session_id)
-        target = session.capture_dir / f"capture_{int(time.time() * 1000)}.png"
+        target = session.capture_dir / f"capture_{uuid.uuid4().hex}.png"
         session.capture_session.capture_latest_frame(target)
         image = session.add_image(target, "capture", target.name)
         logger.info(f"[annotator] capture frame, session={session_id}, target={target}")
@@ -740,6 +847,16 @@ class AnnotatorManager:
     def _sanitize_description(value: Any) -> str:
         text = str(value or "").replace("\r", " ").replace("\n", " ").replace("\u2028", " ").replace("\u2029", " ")
         return text.strip()
+
+    @staticmethod
+    def _parse_threshold(value: Any, label: str = "threshold") -> float:
+        try:
+            threshold = float(value)
+        except (TypeError, ValueError, OverflowError) as e:
+            raise AnnotatorError("invalid_rule", f"{label} 非法", 400) from e
+        if not bool(np.isfinite(threshold)) or not 0 <= threshold <= 1:
+            raise AnnotatorError("invalid_rule", f"{label} 必须是 0-1 范围内的有限数字", 400)
+        return threshold
 
     def _normalize_image_rules(self, rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
         normalized: list[dict[str, Any]] = []
@@ -913,7 +1030,7 @@ class AnnotatorManager:
     @staticmethod
     def _resolve_json_path(task_name: str, json_relpath: str) -> tuple[Path, Path]:
         task_root = AnnotatorManager._resolve_task_root(task_name)
-        rel = Path(json_relpath)
+        rel = Path(str(json_relpath).replace("\\", "/"))
         if rel.is_absolute():
             raise AnnotatorError("invalid_path", "json_relpath 必须是相对路径", 400)
         target_json = (task_root / rel).resolve()
@@ -994,11 +1111,15 @@ class AnnotatorManager:
             name = f"{name}.json"
         target = (base / name).resolve()
         AnnotatorManager._ensure_within_root(target, TASKS_ROOT)
-        if target.exists():
-            raise AnnotatorError("file_exists", f"文件已存在: {name}", 409)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with atomic_write(target, overwrite=True, encoding="utf-8") as f:
-            json.dump([], f, ensure_ascii=False, indent=2)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # 独占创建，避免检查后被其他请求创建并覆盖
+            with target.open("x", encoding="utf-8") as f:
+                json.dump([], f, ensure_ascii=False, indent=2)
+        except FileExistsError as e:
+            raise AnnotatorError("file_exists", f"文件已存在: {name}", 409) from e
+        except OSError as e:
+            raise AnnotatorError("create_json_failed", f"创建 JSON 文件失败: {name}", 500) from e
         return {"file": str(target.relative_to(TASKS_ROOT).as_posix())}
 
     @staticmethod
@@ -1143,7 +1264,7 @@ class AnnotatorManager:
 
     @staticmethod
     def _resolve_rule_image_path(task_root: Path, target_json: Path, image_name: str) -> tuple[Path, str]:
-        image_rel = str(image_name or "").strip()
+        image_rel = str(image_name or "").strip().replace("\\", "/")
         if not image_rel:
             raise AnnotatorError("invalid_path", "image_name 不能为空", 400)
         rel = Path(image_rel)
@@ -1211,12 +1332,13 @@ class AnnotatorManager:
         image = session.get_image(image_id)
         if image is None:
             raise AnnotatorError("image_not_found", f"图片不存在: {image_id}", 404)
-        if not image.path.exists():
+        image_path = image.path
+        if not image_path.exists():
             raise AnnotatorError("image_not_found", "源图片文件不存在", 404)
-        raw = cv2.imread(str(image.path), cv2.IMREAD_COLOR)
+        raw = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
         if raw is None:
             raise AnnotatorError("invalid_image_data", "源图片读取失败", 400)
-        return raw, image.path
+        return raw, image_path
 
     def test_rule(
         self,
@@ -1228,6 +1350,10 @@ class AnnotatorManager:
         rule: dict[str, Any],
         list_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if not isinstance(rule, dict):
+            raise AnnotatorError("invalid_rule", "rule 必须是对象", 400)
+        if list_meta is not None and not isinstance(list_meta, dict):
+            raise AnnotatorError("invalid_rule", "list_meta 必须是对象", 400)
         session = self._get_session(session_id)
         _, source_path = self._load_session_bgr_image(session, image_id)
 
@@ -1237,13 +1363,12 @@ class AnnotatorManager:
             if not image_name:
                 raise AnnotatorError("invalid_rule", "image 规则缺少 imageName", 400)
             method = str(rule.get("method", field_default("image", "method", "Template matching"))).strip() or field_default("image", "method", "Template matching")
-            try:
-                threshold = float(rule.get("threshold", 0.8))
-            except (TypeError, ValueError) as e:
-                raise AnnotatorError("invalid_rule", "threshold 非法", 400) from e
+            threshold = self._parse_threshold(rule.get("threshold", 0.8))
             roi_back = self._parse_roi_tuple(str(rule.get("roiBack", "")))
             task_root, target_json = self._resolve_json_path(task_name, json_relpath)
-            template = self.get_rule_image_file(task_name, json_relpath, image_name)
+            template, _ = self._resolve_rule_image_path(task_root, target_json, image_name)
+            if not template.exists() or not template.is_file():
+                raise AnnotatorError("image_not_found", f"图片不存在: {image_name}", 404)
             from module.atom.image import RuleImage
 
             target = RuleImage(
@@ -1269,6 +1394,8 @@ class AnnotatorManager:
 
         if rule_type == "ocr":
             item_name = str(rule.get("itemName", "")).strip() or "unnamed"
+            # 复用保存入口的校验（含 mode 枚举）；测试仍允许省略 itemName
+            self._normalize_ocr_rules([{**rule, "itemName": item_name}])
             mode = str(rule.get("mode", field_default("ocr", "mode", "Single"))).strip() or field_default("ocr", "mode", "Single")
             method = str(rule.get("method", "Default")).strip() or "Default"
             keyword = str(rule.get("keyword", "")).strip()
@@ -1309,13 +1436,17 @@ class AnnotatorManager:
             if list_type not in ALLOWED_LIST_MODE:
                 raise AnnotatorError("invalid_rule", f"list_meta.type 不支持: {list_type}", 400)
             list_roi_back = self._parse_roi_tuple(str(list_meta.get("roiBack", "")))
+            # 每项使用自身的 roiFront，缺失时回退到列表 roiBack
+            list_roi_front = self._parse_roi_tuple(
+                str(rule.get("roiFront", list_meta.get("roiBack", "")))
+            )
 
             if list_type == "image":
                 template = self.get_list_item_image_file(task_name, json_relpath, item_name)
                 from module.atom.image import RuleImage
 
                 target = RuleImage(
-                    roi_front=list_roi_back,
+                    roi_front=list_roi_front,
                     roi_back=list_roi_back,
                     method="Template matching",
                     threshold=0.8,
@@ -1329,7 +1460,7 @@ class AnnotatorManager:
                     "image_name": self._list_item_image_name(item_name),
                     "matched": bool(detail.get("matched", False)),
                     "similarity": float(detail.get("similarity", 0.0)),
-                    "roiFront": self._parse_roi(str(detail.get("roiFront", self._parse_roi(str(list_meta.get("roiBack", "0,0,100,100")))))),
+                    "roiFront": self._parse_roi(str(detail.get("roiFront", rule.get("roiFront", list_meta.get("roiBack", "0,0,100,100"))))),
                     "roiBack": self._parse_roi(str(detail.get("roiBack", self._parse_roi(str(list_meta.get("roiBack", "0,0,100,100")))))),
                     "threshold": 0.8,
                     "message": str(detail.get("message", "not_match")),
@@ -1341,8 +1472,8 @@ class AnnotatorManager:
                 name=item_name,
                 mode="Full",
                 method="Default",
-                roi=list_roi_back,
-                area=(0, 0, 10, 10),
+                roi=list_roi_front,
+                area=list_roi_back,
                 keyword=item_name,
             )
             detail = detect_ocr_detail(str(source_path), target)
@@ -1354,7 +1485,7 @@ class AnnotatorManager:
                 "similarity": float(detail.get("similarity", 0.0)),
                 "text": str(detail.get("text", "")),
                 "keyword": item_name,
-                "roiFront": self._parse_roi(str(detail.get("roiFront", self._parse_roi(str(list_meta.get("roiBack", "0,0,100,100")))))),
+                "roiFront": self._parse_roi(str(detail.get("roiFront", rule.get("roiFront", list_meta.get("roiBack", "0,0,100,100"))))),
                 "roiBack": self._parse_roi(str(detail.get("roiBack", self._parse_roi(str(list_meta.get("roiBack", "0,0,100,100")))))),
                 "message": str(detail.get("message", "not_match")),
             }
@@ -1373,6 +1504,11 @@ class AnnotatorManager:
         _ = self._get_session(session_id)
         if not isinstance(rules, list):
             raise AnnotatorError("invalid_rule", "rules 必须是数组", 400)
+        for index, rule in enumerate(rules):
+            if not isinstance(rule, dict):
+                raise AnnotatorError("invalid_rule", f"第 {index + 1} 条规则必须是对象", 400)
+        if list_meta is not None and not isinstance(list_meta, dict):
+            raise AnnotatorError("invalid_rule", "list_meta 必须是对象", 400)
 
         task_root, target_json = self._resolve_json_path(task_name, json_relpath)
 
@@ -1393,10 +1529,15 @@ class AnnotatorManager:
 
         target_json.parent.mkdir(parents=True, exist_ok=True)
 
-        lock = FileLock(f"{target_json}.lock")
-        with lock:
-            with atomic_write(target_json, overwrite=True, encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
+        from filelock import Timeout as FileLockTimeout
+
+        lock = FileLock(f"{target_json}.lock", timeout=10)
+        try:
+            with lock:
+                with atomic_write(target_json, overwrite=True, encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+        except FileLockTimeout as e:
+            raise AnnotatorError("rule_save_timeout", "规则文件正在使用中，请稍后重试", 409) from e
 
         save_status = "success"
         generate_status = "success"
@@ -1445,12 +1586,13 @@ class AnnotatorManager:
         image = session.get_image(image_id)
         if image is None:
             raise AnnotatorError("image_not_found", f"图片不存在: {image_id}", 404)
+        image_path = image.path
 
-        if not image.path.exists():
+        if not image_path.exists():
             raise AnnotatorError("image_not_found", "源图片文件不存在", 404)
 
         task_root, target_json = self._resolve_json_path(task_name, json_relpath)
-        image_rel = Path(image_name)
+        image_rel = Path(str(image_name).replace("\\", "/"))
         if image_rel.is_absolute():
             raise AnnotatorError("invalid_path", "image_name 必须是相对路径", 400)
 
@@ -1459,7 +1601,7 @@ class AnnotatorManager:
         if target_image.suffix.lower() not in ALLOWED_IMAGE_EXT:
             raise AnnotatorError("invalid_image_ext", "目标图片后缀不受支持", 400)
 
-        raw = cv2.imread(str(image.path), cv2.IMREAD_COLOR)
+        raw = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
         if raw is None:
             raise AnnotatorError("invalid_image_data", "源图片读取失败", 400)
 

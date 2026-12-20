@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from module.logger import logger
 from module.server.tool import AnnotatorError, annotator_manager
@@ -20,7 +20,7 @@ tool_app = APIRouter(
 class EmulatorStartBody(BaseModel):
     session_id: str
     config_name: str
-    frame_rate: int = 2
+    frame_rate: int = Field(default=2, gt=0, le=10)
 
 
 class SessionBody(BaseModel):
@@ -399,11 +399,11 @@ async def annotator_frame_ws(websocket: WebSocket, session_id: str):
         try:
             await websocket.send_json({"event": "error", "code": e.code, "message": e.message})
         except Exception:
-            pass
+            logger.exception(f"[annotator] ws send error response failed, session={session_id}")
         try:
             await websocket.close(code=1008)
         except Exception:
-            pass
+            logger.exception(f"[annotator] ws close failed, session={session_id}, code=1008")
     except Exception as e:
         message = str(e).strip().lower()
         if e.__class__.__name__ == "ClientDisconnected" or "disconnected" in message:
@@ -413,5 +413,5 @@ async def annotator_frame_ws(websocket: WebSocket, session_id: str):
         try:
             await websocket.close(code=1011)
         except Exception:
-            pass
+            logger.exception(f"[annotator] ws close failed, session={session_id}, code=1011")
 

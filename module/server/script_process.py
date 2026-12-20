@@ -3,6 +3,7 @@
 # 脚本进程
 # github https://github.com/runhey
 import sys, os
+import asyncio
 import signal
 import time
 import asyncio
@@ -404,6 +405,7 @@ class ScriptProcess(ScriptWSManager):
                     continue
                 except Exception as e:
                     logger.error(f'Error: {e}')
+                    await sleep(1)
                     continue
         except CancelledError as e:
             logger.warning(f'{self.config_name} state coroutine is cancelled')
@@ -431,6 +433,7 @@ class ScriptProcess(ScriptWSManager):
                     continue
                 except Exception as e:
                     logger.error(f'Log Error: {e}')
+                    await sleep(1)
                     continue
         except CancelledError as e:
             logger.warning(f'{self.config_name} log coroutine is cancelled')
@@ -497,9 +500,16 @@ def func(config: str, state_queue: multiprocessing.Queue, log_pipe_in) -> None:
 
 
 if __name__ == '__main__':
-    p = ScriptProcess('oas1')
-    p.start()
-    from time import sleep
-    sleep(10)
-    logger.info(p._process.exitcode)
+    import asyncio
+
+    async def main():
+        p = ScriptProcess('oas1')
+        await p.start()
+        try:
+            await sleep(10)
+            logger.info(p._process.exitcode)
+        finally:
+            await p.stop()
+
+    asyncio.run(main())
 

@@ -87,8 +87,17 @@ def fun(ev: threading.Event):
     )
     args, _ = parser.parse_known_args()
 
-    host = args.host or State.deploy_config.WebuiHost or "0.0.0.0"
-    port = args.port or int(State.deploy_config.WebuiPort) or 22270
+    host = args.host or State.deploy_config.WebuiHost or "127.0.0.1"
+    try:
+        port = args.port or int(State.deploy_config.WebuiPort) or 22270
+    except (TypeError, ValueError):
+        logger.warning(f"WebuiPort 配置无效：{State.deploy_config.WebuiPort!r}，回退到 22270")
+        port = 22270
+    # 未设口令时仅允许本机绑定，避免局域网未授权控制
+    password = args.key or getattr(State.deploy_config, "Password", None)
+    if not password and host not in ("127.0.0.1", "localhost", "::1"):
+        logger.warning(f"未设置 WebUI 口令，拒绝监听 {host}，已改回 127.0.0.1；如需局域网访问请先设置口令")
+        host = "127.0.0.1"
 
     logger.hr("Launcher config")
     logger.attr("Host", host)

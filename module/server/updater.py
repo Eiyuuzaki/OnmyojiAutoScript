@@ -3,17 +3,14 @@ import datetime
 import os
 import signal
 import subprocess
-import threading
 import time
-import requests
-from typing import Generator, List, Tuple
+from typing import Tuple
 
 from deploy.config import ExecutionError
 from deploy.git import GitManager
 from deploy.pip import PipManager
 from deploy.utils import DEPLOY_CONFIG
 from module.logger import logger
-from module.base.retry import retry
 from module.server.config import DeployConfig
 
 
@@ -29,11 +26,12 @@ class Updater(DeployConfig, GitManager, PipManager):
     def __init__(self, file=DEPLOY_CONFIG):
         super().__init__(file=file)
         self.state = 0
+        self._last_output_failed = False
 
     @property
     def delay(self):
         self.read()
-        return int(self.CheckUpdateInterval) * 60
+        return max(60, int(self.CheckUpdateInterval) * 60)
 
     @property
     def schedule_time(self):
@@ -82,7 +80,8 @@ class Updater(DeployConfig, GitManager, PipManager):
         text = output.strip()
         if not text:
             return None, None, None, None
-        logs = [tuple(line.split('---')) for line in text.splitlines()]
+        # 只切前三处分隔符，提交信息中的 --- 留在 message 字段内
+        logs = [tuple((line.split('---', 3) + [None] * 4)[:4]) for line in text.splitlines()]
         return logs[0] if n == 1 else logs
 
     async def _check_update(self, deadline: float) -> bool:

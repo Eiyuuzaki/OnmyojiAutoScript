@@ -1,4 +1,5 @@
 import re
+from pathlib import Path
 
 from module.base.path_safety import config_files, safe_config_file_path
 from module.config.atomicwrites import atomic_write
@@ -18,6 +19,25 @@ class ConfigManager:
     def all_json_file() -> list[str]:
         return sorted((path.stem for path in config_files()),
                       key=lambda name: (name.casefold() != 'template', name))
+
+    @staticmethod
+    def _config_file_path(name: str) -> Path:
+        # 配置名只能是单个文件名，同时拒绝跨平台路径分隔符和盘符
+        if (
+            not isinstance(name, str)
+            or not name
+            or name in {'.', '..'}
+            or any(char in name for char in ('/', '\\', ':', '\x00'))
+            or Path(name).name != name
+        ):
+            raise ValueError('配置名必须为不带路径的文件名')
+
+        config_path = (Path.cwd() / 'config').resolve()
+        file_path = (config_path / f'{name}.json').resolve()
+        # resolve 同时防止现有符号链接指向配置目录外
+        if file_path.parent != config_path:
+            raise ValueError('配置文件必须位于 config 目录内')
+        return file_path
 
     @staticmethod
     def copy(file: str, template: str = 'template') -> None:

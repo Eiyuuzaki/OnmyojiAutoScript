@@ -46,13 +46,31 @@ def _scrub(text: str) -> str:
     return text
 
 
+# 白名单：optimization / anti_ban 只导出已知无凭据字段，用户自加的未知键不带出
+_OPTIMIZATION_FIELDS = [
+    'screenshot_interval', 'combat_screenshot_interval', 'task_hoarding_duration',
+    'when_task_queue_empty', 'close_game_wait_duration', 'close_emulator_wait_duration',
+    'emulator_startup_lead_time', 'schedule_rule', 'queue_mode', 'queue_idle_threshold',
+]
+_ANTI_BAN_FIELDS = [
+    'enable', 'sleep_start', 'sleep_end', 'daily_active_limit', 'long_rest_duration',
+]
+
+
+def _whitelist(section, fields: list) -> dict:
+    if not isinstance(section, dict):
+        return {}
+    return {k: section[k] for k in fields if k in section}
+
+
 def _config_summary(name: str) -> dict:
     data = read_file(safe_config_file_path(name, root=PROJECT_ROOT / 'config', allow_template=False))
     if not isinstance(data, dict):
         return {'instance': name, 'error': 'config unreadable'}
     device = {k: deep_get(data, f'script.device.{k}') for k in _DEVICE_FIELDS}
-    optimization = data.get('script', {}).get('optimization', {})
-    anti_ban = data.get('script', {}).get('anti_ban', {})
+    script = data.get('script', {}) if isinstance(data.get('script', {}), dict) else {}
+    optimization = _whitelist(script.get('optimization', {}), _OPTIMIZATION_FIELDS)
+    anti_ban = _whitelist(script.get('anti_ban', {}), _ANTI_BAN_FIELDS)
     enabled = []
     for task, cfg in data.items():
         if isinstance(cfg, dict) and deep_get(cfg, 'scheduler.enable') is True:
@@ -79,6 +97,16 @@ def _recent_files(pattern: str, limit: int) -> list:
             continue
     recent.sort(key=lambda item: item[0], reverse=True)
     return [p for _, p in recent[:limit]]
+
+
+def _read_log_tail(path: Path, max_bytes: int = 1024 * 1024) -> str:
+    # 按字节读取尾部，避免先将整个日志载入内存
+    with path.open('rb') as stream:
+        stream.seek(0, 2)
+        size = stream.tell()
+        stream.seek(max(0, size - max_bytes))
+        content = stream.read(max_bytes)
+    return content.decode('utf-8', errors='replace')
 
 
 def build_diagnostic_zip(config_name: str = '') -> Path:
@@ -125,13 +153,13 @@ def build_diagnostic_zip(config_name: str = '') -> Path:
         zf.writestr('summary.json', json.dumps(summary, ensure_ascii=False, indent=2))
         for f in dict.fromkeys(log_files):
             try:
-                zf.writestr(f'log/{f.name}', _scrub(f.read_text(encoding='utf-8', errors='replace')))
+                zf.writestr(f'log/{f.name}', _scrub(_read_log_tail(f)))
             except OSError as e:
                 logger.warning(f'diagnostic: skip {f}: {e}')
         for f in error_logs:
             try:
                 zf.writestr(f'error/{f.parent.name}/log.txt',
-                            _scrub(f.read_text(encoding='utf-8', errors='replace')))
+                            _scrub(_read_log_tail(f)))
             except OSError as e:
                 logger.warning(f'diagnostic: skip {f}: {e}')
 

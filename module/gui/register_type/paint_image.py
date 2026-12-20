@@ -1,13 +1,9 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-import cv2
-
-from numpy import float32, int32, uint8, fromfile
-from PySide6.QtCore import QUrl, Property
+from PySide6.QtCore import QUrl, Property, Slot
 from PySide6.QtGui import QImage, QPainter
 from PySide6.QtQuick import QQuickPaintedItem
-from PySide6.QtCore import QObject, Slot, Signal
 
 from module.logger import logger
 
@@ -36,18 +32,21 @@ class PaintImage(QQuickPaintedItem):
 
     @Slot(str)
     def set_local(self, image_name: str):
-        if not image_name.startswith("file:///"):
-            logger.error("image path must start with file:///")
-            return None
-        image_name = image_name.lstrip("file:///")
-
+        url = QUrl(image_name)
+        if not url.isLocalFile():
+            logger.error("image path must be a local file URL")
+            return
+        image_name = url.toLocalFile()
+        if not image_name:
+            logger.error("image path must not be empty")
+            return
 
         if self._image.load(image_name):
             logger.info("load image success")
             self.update()
         else:
             logger.error("load image failed")
-            return None
+            return
 
     image = Property(QImage, fget=image, fset=set_image, notify=logger.info)
 
@@ -59,16 +58,39 @@ class PaintImage(QQuickPaintedItem):
         :param roi: 截图的范围 文本如"0,0,100,100"
         :return:
         """
-        if not roi:
-            return
         if not isinstance(roi, str):
             logger.error("roi must be str")
-        if not file:
+            return
+        if not roi:
             return
         if not isinstance(file, str):
             logger.error("file must be str")
             return
-        x, y, width, height = map(int, roi.split(','))
+        if not file:
+            return
+
+        parts = roi.split(',')
+        if len(parts) != 4:
+            logger.error("roi must contain four integers")
+            return
+        try:
+            x, y, width, height = map(int, parts)
+        except ValueError:
+            logger.error("roi must contain four integers")
+            return
+        if self._image.isNull():
+            logger.error("image is null")
+            return
+        if (
+            x < 0 or y < 0 or width <= 0 or height <= 0
+            or x + width > self._image.width()
+            or y + height > self._image.height()
+        ):
+            logger.error("roi is outside image bounds")
+            return
+
         roi_image = self._image.copy(x, y, width, height)
-        roi_image.save(file)
-        logger.info(f"save target image {file}success")
+        if roi_image.isNull() or not roi_image.save(file):
+            logger.error(f"save target image {file} failed")
+            return
+        logger.info(f"save target image {file} success")
