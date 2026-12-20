@@ -78,10 +78,12 @@ def _select_boss_should_click(
     click_times, first_click_at, last_click_at, now,
     max_clicks=6, min_click_interval=5.0
 ):
-    """select_boss 点击节流：30 秒容忍窗内最多点 6 次、间隔至少 5 秒。
+    """select_boss 点击节流：30 秒容忍窗内节流上限 6 次、间隔至少 5 秒。
 
-    放弃条件（≥3 次且跨度 ≥30 秒）达成前不再多点，避免同坐标高频
-    点击误触界面元素；界面真无响应时 30 秒到点由放弃条件收口。
+    放弃条件（≥3 次且跨度 ≥30 秒）在点击后评估：点满 6 次后节流等待，
+    30 秒跨度达成时门控放行下一次点击并随即由放弃条件收口，实际点击
+    6-7 次（单次点击耗时越短越接近 7 次）。避免同坐标高频点击误触
+    界面元素；界面真无响应时 30 秒到点放弃。
     """
     if (click_times >= max_clicks
             and first_click_at is not None
@@ -449,6 +451,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                     # 节流等待中：不点击，但仍继续检测导航是否已出现
                     self.device.sleep(1)
                 else:
+                    is_click = False
                     match area_name:
                         case AreaType.DRAGON: is_click = self.click(self.C_ABYSS_DRAGON,interval=2)
                         case AreaType.PEACOCK: is_click = self.click(self.C_ABYSS_PEACOCK,interval=2)
