@@ -32,6 +32,40 @@ class _ModuleProxy:
         return getattr(object.__getattribute__(self, '_real'), name)
 
 
+class _FakeWinFunc:
+    """假 Win32 导出函数：计数 restype/argtypes 赋值，argtypes 读回 tuple。
+
+    ctypes 读回 argtypes 可能为 tuple；getter 恒返回 tuple 模拟该行为，
+    验证守卫的 tuple 规范化下短路成立。
+    """
+
+    def __init__(self):
+        self._restype = None
+        self._argtypes = None
+        self.restype_assignments = 0
+        self.argtypes_assignments = 0
+
+    @property
+    def restype(self):
+        return self._restype
+
+    @restype.setter
+    def restype(self, value):
+        self.restype_assignments += 1
+        self._restype = value
+
+    @property
+    def argtypes(self):
+        if self._argtypes is None:
+            return None
+        return tuple(self._argtypes)
+
+    @argtypes.setter
+    def argtypes(self, value):
+        self.argtypes_assignments += 1
+        self._argtypes = value
+
+
 for _module_name in ('win32api', 'win32process', 'win32gui', 'win32con'):
     sys.modules.setdefault(_module_name, MagicMock())
 
@@ -1368,6 +1402,81 @@ class DesktopIdentityTestCase(unittest.TestCase):
                  di, 'find_desktop_window_by_pid',
                  return_value=0):
             self.assertTrue(di._desktop_state_identity_matches({'pid': 7}))
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_job_api_ready_guard_short_circuits(self):
+        from types import SimpleNamespace
+
+        create_job = _FakeWinFunc()
+        assign_process = _FakeWinFunc()
+        query_job = _FakeWinFunc()
+        fake_kernel32 = SimpleNamespace(
+            CreateJobObjectW=create_job,
+            AssignProcessToJobObject=assign_process,
+            QueryInformationJobObject=query_job,
+        )
+        functions = (
+            (create_job, di.wintypes.HANDLE,
+             [di.wintypes.LPVOID, di.wintypes.LPWSTR]),
+            (assign_process, di.wintypes.BOOL,
+             [di.wintypes.HANDLE, di.wintypes.HANDLE]),
+            (query_job, di.wintypes.BOOL,
+             [di.wintypes.HANDLE, di.wintypes.INT, di.wintypes.LPVOID,
+              di.wintypes.DWORD, di.wintypes.PDWORD]),
+        )
+        with patch.object(di, '_win_kernel32', return_value=fake_kernel32):
+            di._desktop_job_api_ready()
+            for func, expected_restype, expected_argtypes in functions:
+                self.assertEqual(func.restype_assignments, 1)
+                self.assertEqual(func.argtypes_assignments, 1)
+                self.assertIs(func.restype, expected_restype)
+                self.assertEqual(
+                    tuple(func.argtypes), tuple(expected_argtypes))
+            di._desktop_job_api_ready()
+            for func, expected_restype, expected_argtypes in functions:
+                # 二次调用短路：赋值计数不变（argtypes 读回 tuple 亦然）
+                self.assertEqual(func.restype_assignments, 1)
+                self.assertEqual(func.argtypes_assignments, 1)
+                self.assertIs(func.restype, expected_restype)
+                self.assertEqual(
+                    tuple(func.argtypes), tuple(expected_argtypes))
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_toolhelp_api_ready_guard_short_circuits(self):
+        from types import SimpleNamespace
+
+        create_snapshot = _FakeWinFunc()
+        process_first = _FakeWinFunc()
+        process_next = _FakeWinFunc()
+        fake_kernel32 = SimpleNamespace(
+            CreateToolhelp32Snapshot=create_snapshot,
+            Process32FirstW=process_first,
+            Process32NextW=process_next,
+        )
+        functions = (
+            (create_snapshot, di.wintypes.HANDLE,
+             [di.wintypes.DWORD, di.wintypes.DWORD]),
+            (process_first, di.wintypes.BOOL,
+             [di.wintypes.HANDLE, di.ctypes.c_void_p]),
+            (process_next, di.wintypes.BOOL,
+             [di.wintypes.HANDLE, di.ctypes.c_void_p]),
+        )
+        with patch.object(di, '_win_kernel32', return_value=fake_kernel32):
+            di._desktop_toolhelp_api_ready()
+            for func, expected_restype, expected_argtypes in functions:
+                self.assertEqual(func.restype_assignments, 1)
+                self.assertEqual(func.argtypes_assignments, 1)
+                self.assertIs(func.restype, expected_restype)
+                self.assertEqual(
+                    tuple(func.argtypes), tuple(expected_argtypes))
+            di._desktop_toolhelp_api_ready()
+            for func, expected_restype, expected_argtypes in functions:
+                # 二次调用短路：赋值计数不变（argtypes 读回 tuple 亦然）
+                self.assertEqual(func.restype_assignments, 1)
+                self.assertEqual(func.argtypes_assignments, 1)
+                self.assertIs(func.restype, expected_restype)
+                self.assertEqual(
+                    tuple(func.argtypes), tuple(expected_argtypes))
 
 
 if __name__ == '__main__':
