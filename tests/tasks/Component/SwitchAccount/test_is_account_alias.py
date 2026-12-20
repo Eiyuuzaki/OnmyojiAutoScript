@@ -63,3 +63,29 @@ def test_bare_account_requires_domain_shape():
 
 def test_empty_account_never_matches():
     assert _info(account="").is_account_alias("player1@163.com") is False
+
+
+def test_bare_account_domain_label_boundaries_and_truncation():
+    info = _info(account="player")
+    assert info.is_account_alias("player-x.com") is False
+    assert info.is_account_alias("player@x.com") is False
+    assert info.is_account_alias("player@qq.com") is True
+
+    bare_info = _info(account="player1")
+    assert bare_info.is_account_alias("player1@163.c") is True
+    assert bare_info.is_account_alias("player1@163.co") is True
+    assert bare_info.is_account_alias("player12@163.com") is False
+    assert bare_info.is_account_alias("player1@163.c0") is False
+
+
+def test_email_account_domain_truncation_boundaries():
+    info = _info()
+    assert info.is_account_alias("player1@163.c") is True
+    assert info.is_account_alias("player1@163.co") is True
+    assert info.is_account_alias("player1@163x.com") is False
+    assert info.is_account_alias("player1@163.com.cn") is False
+    assert info.is_account_alias("player12@163.c") is False
+
+
+def test_email_account_separator_domain_truncation():
+    assert _info().is_account_alias("player1©163.c") is True

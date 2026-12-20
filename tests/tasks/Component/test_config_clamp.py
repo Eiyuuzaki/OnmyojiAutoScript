@@ -176,3 +176,17 @@ def test_nested_other_fields_preserved():
         child={"interval": "bogus", "guarded": 7}).child
     assert child.interval == timedelta(hours=2)
     assert child.guarded == 7
+
+
+def _raise_factory_type_error():
+    raise TypeError("factory boom")
+
+
+class _FactoryTypeErrorConfig(ConfigBase):
+    interval: TimeDelta = Field(default_factory=_raise_factory_type_error)
+
+
+def test_default_factory_type_error_is_reraised():
+    # S-10：default_factory 自身的 TypeError 不得被签名回退吞掉改默认值
+    with pytest.raises(TypeError, match="factory boom"):
+        _FactoryTypeErrorConfig(interval="bogus")

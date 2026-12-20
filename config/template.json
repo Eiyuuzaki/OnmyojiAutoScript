@@ -914,7 +914,8 @@
     },
     "kitty_shop_config": {
       "kitty_attempts": 1,
-      "kitty_quit_when_finished": false
+      "kitty_quit_when_finished": false,
+      "farming_hard_cap_seconds": 7200
     }
   },
   "dye_trials": {

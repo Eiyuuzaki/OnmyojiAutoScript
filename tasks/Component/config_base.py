@@ -194,14 +194,28 @@ class ConfigBase(BaseModel):
             def _default_value(field):
                 # default_factory 字段的 default 是 PydanticUndefined，
                 # get_default 统一取默认/工厂默认。validated_data 参数需
-                # pydantic>=2.10（仓库钉 2.10.0），低版本回退旧签名
+                # pydantic>=2.10（仓库钉 2.10.0），低版本回退旧签名；
+                # 回退仅为低版本环境兜底：只吞签名不匹配的 TypeError，
+                # default_factory 自身抛的 TypeError 必须上抛。
+                def _is_signature_mismatch(error):
+                    message = str(error)
+                    return (
+                        'validated_data' in message
+                        or 'unexpected keyword' in message
+                        or 'got an unexpected' in message
+                    )
+
                 try:
                     default = field.get_default(
                         call_default_factory=True, validated_data={})
-                except TypeError:
+                except TypeError as type_error:
+                    if not _is_signature_mismatch(type_error):
+                        raise
                     try:
                         default = field.get_default(call_default_factory=True)
-                    except TypeError:
+                    except TypeError as fallback_error:
+                        if not _is_signature_mismatch(fallback_error):
+                            raise
                         default = field.default
                 if default is PydanticUndefined:
                     raise exc

@@ -328,6 +328,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         :return
         '''
         timer = Timer(120).start()
+        select_boss_failures = 0
         while not timer.reached():
             # 确保切换区域前不在战报页面
             if self.appear_then_click(self.I_ABYSS_MAP_EXIT, interval=1):
@@ -340,10 +341,17 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                 return True
             # 切换区域界面
             if self.appear(self.I_ABYSS_DRAGON):
-                if not self.select_boss(area_name):
+                if self.select_boss(area_name):
+                    select_boss_failures = 0
+                    logger.info(f"Switch to {area_name.name}")
+                else:
+                    select_boss_failures += 1
                     logger.warning(
-                        f"Select boss for {area_name.name} failed while switching area")
-                logger.info(f"Switch to {area_name.name}")
+                        f"Select boss for {area_name.name} failed while switching area "
+                        f"({select_boss_failures}/3)"
+                    )
+                    if select_boss_failures >= 3:
+                        return False
                 continue
             # 点击更换领域按钮
             if self.appear_then_click(self.I_CHANGE_AREA,interval=4):
