@@ -24,6 +24,11 @@ except Exception:
 
 
 class DesktopIdentityTestCase(unittest.TestCase):
+    def test_desktop_impl_imported(self):
+        # 守卫：导入失败必须让测试红，不能靠 skipIf 静默跳过整文件
+        self.assertIsNotNone(di)
+        self.assertTrue(hasattr(di, 'PROCESSENTRY32W'))
+
     @unittest.skipIf(di is None, 'desktop_impl 导入失败')
     def test_record_valid(self):
         self.assertFalse(di._desktop_identity_record_valid({}))
@@ -606,7 +611,9 @@ class DesktopIdentityTestCase(unittest.TestCase):
 
     @unittest.skipIf(di is None, 'desktop_impl 导入失败')
     def test_descends_whitelist_leaf_only(self):
-        parents = {100: 200, 200: 0, 300: 0}
+        # 死中间进程的父查询返回 None（OpenProcess 失败），登记记录是
+        # 其唯一桥接通道；mock 用真实语义而非 0
+        parents = {100: 200, 200: None, 300: 0}
         created = {
             100: T0 + 20_000_000,
             200: 0,
@@ -707,27 +714,103 @@ class DesktopIdentityTestCase(unittest.TestCase):
             unknown_result=True))
         self.assertFalse(run(
             {100: 0}, {100: T0 + 10_000_000}, {300}))
-        # 死中间进程无登记记录：证据缺口
+        # 死中间进程无登记记录：证据缺口（父查询 mock 用真实死进程
+        # 语义 None；此处 parent_created<=0 分支先行判缺口）
         self.assertTrue(run(
-            {100: 200, 200: 0},
+            {100: 200, 200: None},
             {100: T0 + 10_000_000, 200: 0}, {300},
             unknown_result=True))
+        self.assertFalse(run(
+            {100: 200, 200: None},
+            {100: T0 + 10_000_000, 200: 0}, {300}))
         # 父活着但子创建时间读不到：证据缺口
         self.assertTrue(run(
             {100: 200}, {100: 0, 200: T0}, {300},
             unknown_result=True))
+        self.assertFalse(run(
+            {100: 200}, {100: 0, 200: T0}, {300}))
         # 父链成环：两进程创建时间相等使每跳时间序均不触发复用 False，
         # 第三跳 parent=200 命中 seen 触发证据缺口
         self.assertTrue(run(
             {100: 200, 200: 100},
             {100: T0 + 10_000_000, 200: T0 + 10_000_000}, {300},
             unknown_result=True))
+        self.assertFalse(run(
+            {100: 200, 200: 100},
+            {100: T0 + 10_000_000, 200: T0 + 10_000_000}, {300}))
         # ancestors=None 归「空」：没命中，两种极性均 False
         self.assertFalse(run(
             {100: 200}, {100: T0 + 10_000_000, 200: T0}, None,
             unknown_result=True))
         self.assertFalse(run(
             {100: 200}, {100: T0 + 10_000_000, 200: T0}, None))
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_descends_dead_intermediate_bridge(self):
+        # 死中间进程父查询返回 None，凭登记记录桥接继续上溯：
+        # 桥接父命中祖先 True；桥接父为非祖先且其父链终止 False
+        def run(bridge_parent, unknown_result=False):
+            parents = {100: 200, 200: None, 300: 0, 400: 0}
+            created = {
+                100: T0 + 20_000_000, 200: 0,
+                300: T0, 400: T0 + 5_000_000,
+            }
+            recorded = {
+                200: {'created': T0 + 10_000_000, 'parent': bridge_parent},
+            }
+            with patch.object(
+                    di, '_desktop_process_parent_pid',
+                    side_effect=lambda p: parents.get(p, 0)), \
+                 patch.object(
+                     di, '_desktop_process_creation_time',
+                     side_effect=lambda p: created.get(p, 0)), \
+                 patch.object(
+                     di, '_desktop_process_image',
+                     return_value='C:/game/onmyoji.exe'):
+                return di._desktop_pid_descends_from(
+                    100, {300}, ancestor_created={300: T0},
+                    recorded=recorded, unknown_result=unknown_result)
+
+        self.assertTrue(run(300))
+        self.assertFalse(run(400))
+        self.assertFalse(run(400, unknown_result=True))
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_descends_parent_query_failure_bridges_recorded(self):
+        # 高权限/受保护进程父查询返回 None，快照登记记录可桥接补证
+        with patch.object(
+                di, '_desktop_process_parent_pid',
+                side_effect=lambda p: None if p == 100 else 0), \
+             patch.object(
+                 di, '_desktop_process_creation_time',
+                 side_effect=lambda p: {
+                     100: T0 + 10_000_000, 300: T0}.get(p, 0)), \
+             patch.object(
+                 di, '_desktop_process_image',
+                 return_value='C:/game/onmyoji.exe'):
+            self.assertTrue(di._desktop_pid_descends_from(
+                100, {300}, ancestor_created={300: T0},
+                recorded={
+                    100: {'created': T0 + 10_000_000, 'parent': 300},
+                }))
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_descends_system_pid4_is_endpoint(self):
+        # 父链到达 System（pid 4）即自然终止，两种极性均 False，
+        # 不因 pid 4 父查询失败（None）误判证据缺口
+        parents = {100: 200, 200: 4, 4: None}
+        created = {100: T0 + 20_000_000, 200: T0 + 10_000_000, 4: 0}
+        with patch.object(
+                di, '_desktop_process_parent_pid',
+                side_effect=lambda p: parents.get(p, 0)), \
+             patch.object(
+                 di, '_desktop_process_creation_time',
+                 side_effect=lambda p: created.get(p, 0)):
+            self.assertFalse(di._desktop_pid_descends_from(
+                100, {300}, ancestor_created={300: T0}))
+            self.assertFalse(di._desktop_pid_descends_from(
+                100, {300}, ancestor_created={300: T0},
+                unknown_result=True))
 
     @unittest.skipIf(di is None, 'desktop_impl 导入失败')
     def test_snapshot_success_and_failure(self):
@@ -899,6 +982,127 @@ class DesktopIdentityTestCase(unittest.TestCase):
             sleep.assert_called_once_with(0.2)
             records = di._desktop_pending_cleanup_records(profile)
             self.assertIn(8, records)
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_process_parent_pid_windll_paths(self):
+        from types import SimpleNamespace
+
+        close_calls = []
+        open_result = [0]
+        query_result = [0xC0000008]
+        parent_value = [0]
+
+        def open_process(*args):
+            return open_result[0]
+
+        def close_handle(handle):
+            close_calls.append(handle)
+            return 1
+
+        def query_information_process(
+                handle, info_class, info, length, return_length):
+            slots = di.ctypes.cast(
+                info, di.ctypes.POINTER(di.ctypes.c_void_p))
+            # InheritedFromUniqueProcessId 为第 6 个指针槽
+            slots[5] = parent_value[0]
+            return query_result[0]
+
+        kernel32 = SimpleNamespace(
+            OpenProcess=open_process,
+            CloseHandle=close_handle,
+            GetLastError=lambda: 5)
+        ntdll = SimpleNamespace(
+            NtQueryInformationProcess=query_information_process)
+        windll = SimpleNamespace(kernel32=kernel32, ntdll=ntdll)
+
+        # pid<=0 与 pid 4（System 终点）不依赖 windll
+        self.assertEqual(di._desktop_process_parent_pid(0), 0)
+        self.assertEqual(di._desktop_process_parent_pid(-1), 0)
+        self.assertEqual(di._desktop_process_parent_pid(4), 0)
+
+        with patch.object(di.ctypes, 'windll', windll, create=True):
+            # OpenProcess 失败：查询失败 None
+            self.assertIsNone(di._desktop_process_parent_pid(100))
+            # NtQuery 失败：None 且句柄被关闭
+            open_result[0] = 12345
+            self.assertIsNone(di._desktop_process_parent_pid(100))
+            self.assertEqual(close_calls, [12345])
+            # 查询成功且无父：0；成功且有父：父 PID
+            query_result[0] = 0
+            parent_value[0] = 0
+            self.assertEqual(di._desktop_process_parent_pid(100), 0)
+            parent_value[0] = 123
+            self.assertEqual(di._desktop_process_parent_pid(100), 123)
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_write_instance_state_retries_transient_write(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            profile = Path(tmpdir)
+            path = profile / 'oas_instance.json'
+            real_replace = os.replace
+            replace_calls = []
+
+            def flaky_replace(src, dst):
+                replace_calls.append((src, dst))
+                if len(replace_calls) == 1:
+                    raise PermissionError('sharing violation')
+                return real_replace(src, dst)
+
+            # 写盘首次 PermissionError、重试成功
+            with patch.object(
+                    di, '_desktop_process_identity',
+                    return_value={'exe': '', 'created': 0}), \
+                 patch.object(di.os, 'replace', side_effect=flaky_replace), \
+                 patch.object(di.time, 'sleep') as sleep:
+                self.assertTrue(di.desktop_write_instance_state(
+                    profile, 9, spawned=[]))
+                sleep.assert_called_once_with(0.2)
+            self.assertEqual(
+                json.loads(path.read_text(encoding='utf-8'))['pid'], 9)
+
+            # 两次 PermissionError：重试后放弃
+            replace_calls.clear()
+
+            def always_fails(src, dst):
+                replace_calls.append((src, dst))
+                raise PermissionError('persistent')
+
+            with patch.object(
+                    di, '_desktop_process_identity',
+                    return_value={'exe': '', 'created': 0}), \
+                 patch.object(di.os, 'replace', side_effect=always_fails), \
+                 patch.object(di.time, 'sleep') as sleep:
+                self.assertFalse(di.desktop_write_instance_state(
+                    profile, 9, spawned=[]))
+                sleep.assert_called_once_with(0.2)
+                self.assertEqual(len(replace_calls), 2)
+
+            # 非 OSError 不重试：不 sleep 直接失败
+            with patch.object(
+                    di, '_desktop_process_identity',
+                    return_value={'exe': '', 'created': 0}), \
+                 patch.object(Path, 'write_text',
+                              side_effect=TypeError('boom')), \
+                 patch.object(di.time, 'sleep') as sleep:
+                self.assertFalse(di.desktop_write_instance_state(
+                    profile, 9, spawned=[]))
+                sleep.assert_not_called()
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_write_state_and_clear_pending_gates_clear(self):
+        profile = object()
+        with patch.object(
+                di, '_desktop_write_state_or_log', return_value=True), \
+             patch.object(di, '_desktop_clear_launch_pending') as clear:
+            self.assertTrue(di._desktop_write_state_and_clear_pending(
+                profile, 9, '测试场景'))
+            clear.assert_called_once_with(profile)
+        with patch.object(
+                di, '_desktop_write_state_or_log', return_value=False), \
+             patch.object(di, '_desktop_clear_launch_pending') as clear:
+            self.assertFalse(di._desktop_write_state_and_clear_pending(
+                profile, 9, '测试场景'))
+            clear.assert_not_called()
 
     @unittest.skipIf(di is None, 'desktop_impl 导入失败')
     def test_note_read_oserror_throttles_after_three(self):
