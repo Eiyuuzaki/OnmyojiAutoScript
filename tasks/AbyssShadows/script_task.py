@@ -78,16 +78,14 @@ def _select_boss_should_click(
     click_times, first_click_at, last_click_at, now,
     max_clicks=6, min_click_interval=5.0
 ):
-    """select_boss 点击节流：30 秒容忍窗内节流上限 6 次、间隔至少 5 秒。
+    """select_boss 点击节流：30 秒容忍窗内最多点击 6 次、间隔至少 5 秒。
 
-    放弃条件（≥3 次且跨度 ≥30 秒）在点击后评估：点满 6 次后节流等待，
-    30 秒跨度达成时门控放行下一次点击并随即由放弃条件收口，实际点击
-    6-7 次（单次点击耗时越短越接近 7 次）。避免同坐标高频点击误触
-    界面元素；界面真无响应时 30 秒到点放弃。
+    放弃判定在循环内点击前评估（前置），满 30 秒不再补点第 7 次；
+    零耗时时序下恰 6 次，真实点击带耗时时可能在第 6 次前因跨度达标
+    放弃（5-6 次）。避免同坐标高频点击误触界面元素；界面真无响应时
+    30 秒到点放弃。
     """
-    if (click_times >= max_clicks
-            and first_click_at is not None
-            and now - first_click_at < 30.0):
+    if click_times >= max_clicks:
         return False
     if (last_click_at is not None
             and now - last_click_at < min_click_interval):
@@ -441,10 +439,19 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         timer = Timer(120).start()
         while not timer.reached():
             self.screenshot()
+            # 导航已出现直接成功，不再多点区域图
+            if self.appear(self.I_ABYSS_NAVIGATION):
+                return True
             # 区域图片与入口图片不一致，使用点击进去
 
             if self.appear(self.I_ABYSS_DRAGON):
                 now = time.monotonic()
+                # 放弃判定前置：跨度达标先放弃，不再补点下一次
+                if _select_boss_should_give_up(
+                    click_times, first_click_at, now
+                ):
+                    logger.info(f"select boss: {area_name.name} failed")
+                    return False
                 if not _select_boss_should_click(
                     click_times, first_click_at, last_click_at, now
                 ):
@@ -471,8 +478,6 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                             return False
                     if click_times >= 3:
                         self.device.sleep(1)
-            if self.appear(self.I_ABYSS_NAVIGATION):
-                return True
         logger.warning(f"select boss: {area_name.name} timeout")
         return False
 
