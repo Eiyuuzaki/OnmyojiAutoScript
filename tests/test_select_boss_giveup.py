@@ -9,20 +9,24 @@ import time as _time
 
 
 class _TimeProxy:
-    """time 模块代理：只覆盖 monotonic，其余成员委托真实模块。
+    """time 模块代理：覆盖 monotonic 与 sleep，其余成员委托真实模块。
 
-    SimpleNamespace(monotonic=...) 替换整个 time 引用名后，路径若
-    用到 time.sleep 等其他成员会 AttributeError；代理模式保留真实
-    模块全部属性、只覆盖 monotonic（select_boss 路径实际只用
-    monotonic，代理为防御性写法）。
+    select_boss 路径当前实际只用 monotonic（script_task.py:448、:469）
+    与 device.sleep（:459、:480，测试中为推进假时钟的 fake）。sleep(3)
+    （:630）在 click_enemy_area，不在该路径内。覆盖 sleep 是防御性写法：
+    路径将来改用 time.sleep 时仍推进假时钟、不真实等待。代理保留真实模块
+    其余成员，避免 SimpleNamespace 替换整个引用名后其他成员 AttributeError。
     """
 
-    def __init__(self, monotonic):
+    def __init__(self, monotonic, sleep):
         self._monotonic = monotonic
+        self._sleep = sleep
 
     def __getattr__(self, name):
         if name == 'monotonic':
             return self._monotonic
+        if name == 'sleep':
+            return self._sleep
         return getattr(_time, name)
 
 
@@ -89,7 +93,10 @@ def test_select_boss_loop_gives_up_after_six_clicks():
     with patch.object(st, 'Timer', FakeTimer), \
             patch.object(
                 st, 'time',
-                _TimeProxy(monotonic=lambda: clock['now'])):
+                _TimeProxy(
+                    monotonic=lambda: clock['now'],
+                    sleep=lambda s: clock.__setitem__(
+                        'now', clock['now'] + s))):
         assert obj.select_boss(st.AreaType.DRAGON) is False
     assert clicks['n'] == 6
 
@@ -102,6 +109,9 @@ def test_select_boss_loop_returns_true_when_navigation_appears():
     with patch.object(st, 'Timer', FakeTimer), \
             patch.object(
                 st, 'time',
-                _TimeProxy(monotonic=lambda: clock['now'])):
+                _TimeProxy(
+                    monotonic=lambda: clock['now'],
+                    sleep=lambda s: clock.__setitem__(
+                        'now', clock['now'] + s))):
         assert obj.select_boss(st.AreaType.DRAGON) is True
     assert clicks['n'] == 2
