@@ -656,7 +656,8 @@ def _win_kernel32():
     _desktop_job_api_ready 的做法。
 
     缓存初始化幂等：重复调用只返回同一对象、不重建；各 *_api_ready 的
-    重复声明以 restype 守卫短路，重复设置同值无副作用。
+    重复声明以 argtypes+restype 双守卫短路。两守卫函数声明的导出互不
+    重叠，同一导出不得在别处另设不同签名。
     """
     global _WIN_KERNEL32
     if _WIN_KERNEL32 is None:
@@ -700,10 +701,12 @@ def _desktop_toolhelp_api_ready() -> None:
     （与 _desktop_job_api_ready 同理）。
     """
     kernel32 = _win_kernel32()
-    if kernel32.CreateToolhelp32Snapshot.restype is wintypes.HANDLE:
+    snapshot_argtypes = [wintypes.DWORD, wintypes.DWORD]
+    if (kernel32.CreateToolhelp32Snapshot.restype is wintypes.HANDLE
+            and kernel32.CreateToolhelp32Snapshot.argtypes == snapshot_argtypes):
         return
     kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.argtypes = snapshot_argtypes
     kernel32.Process32FirstW.restype = wintypes.BOOL
     kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
     kernel32.Process32NextW.restype = wintypes.BOOL
@@ -875,11 +878,8 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
         return False
 
     def child_in_descent_window(child_created, registered):
-        # 本函数返回 False（窗口校验不通过），调用方据此判
-        # unknown_result（证据不足不硬否定）：函数层返回 False、
-        # 调用方层判 unknown_result。硬否定会让排除型调用点漏排除
-        # 真后代、认领型调用点误杀；保守方向是判 unknown 交调用方
-        # 极性（unknown_result）决定。
+        # created 或 registered 为 0 时返回 False=窗口校验不通过
+        # （证据不足）≠否定后代关系；调用方映射为 unknown_result 由业务极性决定。
         return (registered > 0 and child_created > 0
                 and child_created >= registered - 10_000_000
                 and child_created - registered <= _DESKTOP_DESCENT_WINDOW)
@@ -2139,10 +2139,12 @@ def _desktop_job_api_ready() -> None:
     本模块的多开归属判定里使用，声明不影响文件内其他 kernel32 调用。
     """
     kernel32 = _win_kernel32()
-    if kernel32.CreateJobObjectW.restype is wintypes.HANDLE:
+    create_argtypes = [wintypes.LPVOID, wintypes.LPWSTR]
+    if (kernel32.CreateJobObjectW.restype is wintypes.HANDLE
+            and kernel32.CreateJobObjectW.argtypes == create_argtypes):
         return
     kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPWSTR]
+    kernel32.CreateJobObjectW.argtypes = create_argtypes
     kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
     kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     kernel32.QueryInformationJobObject.restype = wintypes.BOOL
