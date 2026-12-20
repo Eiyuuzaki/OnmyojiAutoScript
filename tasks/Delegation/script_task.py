@@ -1,15 +1,14 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-from time import sleep
-from datetime import time, datetime, timedelta
+import copy
 
 from module.logger import logger
 from module.exception import TaskEnd
 from module.base.timer import Timer
 
 from tasks.GameUi.game_ui import GameUi
-from tasks.GameUi.page import page_main, page_delegation
+from tasks.GameUi.page import page_delegation
 from tasks.Delegation.config import DelegationConfig
 from tasks.Delegation.assets import DelegationAssets
 
@@ -51,9 +50,11 @@ class ScriptTask(GameUi, DelegationAssets):
                 if self.click(click, interval=1.5):
                     continue
         logger.hr('Delegation one', 2)
-        self.O_D_NAME.keyword = name
+        # 用副本设置 keyword，避免改写共享的 O_D_NAME 资产
+        name_rule = copy.copy(self.O_D_NAME)
+        name_rule.keyword = name
         self.screenshot()
-        if not self.ocr_appear(self.O_D_NAME):
+        if not self.ocr_appear(name_rule):
             logger.warning(f'Delegation: {name} not found')
             return False
         enter_timer = Timer(15).start()
@@ -93,7 +94,7 @@ class ScriptTask(GameUi, DelegationAssets):
             if self.appear_then_click(self.I_D_CONFIRM, interval=0.8):
                 continue
             # 点击委派任务名：防抖由 1s 提升至 3s，杜绝跨页面过渡时误触右上角"完成(30勾玉)"
-            if self.ocr_appear_click(self.O_D_NAME, interval=3):
+            if self.ocr_appear_click(name_rule, interval=3):
                 continue
         # 进入委派  fefe e  fe
         logger.info(f'Enter Delegation: {name}')

@@ -74,6 +74,10 @@ class RuleImage(RuleImageMallResourceMixin):
         """
         return Path(self.file).stem.upper()
 
+    @cached_property
+    def mean_color(self) -> tuple:
+        return tuple(cv2.mean(self.image)[:3])
+
     def __str__(self):
         return self.name
 
@@ -246,7 +250,7 @@ class RuleImage(RuleImageMallResourceMixin):
         self._match_init = False
         self.last_score = -1.0
         self.last_scale = None
-        for cached_name in ('name', 'kp', 'des'):
+        for cached_name in ('name', 'kp', 'des', 'mean_color'):
             del_cached_property(self, cached_name)
 
 

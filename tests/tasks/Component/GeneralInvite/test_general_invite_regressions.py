@@ -108,7 +108,10 @@ class FriendTabTests(unittest.TestCase):
             self.assertTrue(GeneralInvite.invite_friend(task, 'friend', FindMode.AUTO_FIND))
 
         self.assertEqual(mean_color.call_count, 2)
-        mean_color.assert_called_with(task.device.image, (227, 193, 153), 10)
+        # PR 起第一页改用模板自身平均色（与历史常量 227/193/153 在 bias 10 内等价）
+        mean_color.assert_called_with(task.device.image, task.I_FLAG_1_ON.mean_color, 10)
+        for actual, legacy in zip(task.I_FLAG_1_ON.mean_color, (227, 193, 153)):
+            self.assertLessEqual(abs(actual - legacy), 10)
         task.click.assert_called_once_with(task.I_FLAG_1_OFF, interval=1)
 
 

@@ -4,7 +4,7 @@
 import time
 from time import sleep
 
-from module.exception import TaskEnd
+from module.exception import GameStuckError, TaskEnd
 from module.logger import logger
 from module.base.timer import Timer
 
@@ -48,16 +48,24 @@ class ScriptTask(GameUi, WeeklyTriflesAssets):
         """
         # 点击分享
         # self.ui_click(wechat, self.I_WT_QR_CODE)
+        qr_timeout = Timer(60).start()
         while 1:
+            if qr_timeout.reached():
+                logger.warning('Timed out waiting for share QR code')
+                return False
             self.screenshot()
             if self.appear(self.I_WT_QR_CODE):
                 break
             if self.appear_then_click(wechat, interval=2.5):
                 continue
         logger.info('Click share')
+        reward_total_timeout = Timer(60).start()
         get_timer = Timer(7)
         get_timer.start()
         while 1:
+            if reward_total_timeout.reached():
+                logger.warning('Share reward total timeout')
+                return False
             self.screenshot()
             if self.ui_reward_appear_click():
                 logger.info('Get reward')
@@ -78,7 +86,10 @@ class ScriptTask(GameUi, WeeklyTriflesAssets):
         logger.hr('Touch fish start')
         self.goto_page(page_guild)
         # 防止入口被折叠
+        fold_timeout = Timer(60).start()
         while 1:
+            if fold_timeout.reached():
+                raise GameStuckError('Timed out opening touch-fish entrance')
             # 等个折叠窗口展开动画
             sleep(1)
             self.screenshot()
@@ -95,9 +106,12 @@ class ScriptTask(GameUi, WeeklyTriflesAssets):
             cost_tickts = self.O_WT_SAVE_COST.ocr(self.device.image)
             logger.info(f"全部存储需要花费的福运御守数量：{cost_tickts}")
             not_save_flag = True
+            save_total_timeout = Timer(60).start()
             get_timer = Timer(7)
             get_timer.start()
             while 1:
+                if save_total_timeout.reached():
+                    raise GameStuckError('Touch-fish save total timeout')
                 sleep(0.5)
                 self.screenshot()
                 if self.appear(self.I_WT_LAST_SAVE):
@@ -135,7 +149,10 @@ class ScriptTask(GameUi, WeeklyTriflesAssets):
         logger.hr('Share collect')
         self.goto_page(page_collection)
         # 一路进去
+        collect_enter_timeout = Timer(60).start()
         while 1:
+            if collect_enter_timeout.reached():
+                raise GameStuckError('Timed out entering collection share')
             self.screenshot()
             if self.appear(self.I_WT_LOGO):
                 break
@@ -144,16 +161,22 @@ class ScriptTask(GameUi, WeeklyTriflesAssets):
             if self.appear_then_click(self.I_WT_SHARE, interval=1):
                 continue
         # 点击分享
+        collect_qr_timeout = Timer(60).start()
         while 1:
+            if collect_qr_timeout.reached():
+                raise GameStuckError('Timed out opening collection share QR code')
             self.screenshot()
             if self.appear(self.I_WT_QR_CODE):
                 break
             if self.appear_then_click(self.I_WT_COLLECT_WECHAT, interval=4):
                 continue
         logger.info('Click share')
+        collect_reward_timeout = Timer(60).start()
         get_timer = Timer(3)
         get_timer.start()
         while 1:
+            if collect_reward_timeout.reached():
+                raise GameStuckError('Collection share reward total timeout')
             self.screenshot()
 
             if self.ui_reward_appear_click():
@@ -168,7 +191,10 @@ class ScriptTask(GameUi, WeeklyTriflesAssets):
                 logger.warning('Share timeout. The reward may have been obtained')
                 break
         # 返回
+        collect_return_timeout = Timer(60).start()
         while 1:
+            if collect_return_timeout.reached():
+                raise GameStuckError('Timed out returning from collection share')
             self.screenshot()
             if self.appear(self.I_WT_SHIKIAGMI):
                 break
@@ -184,7 +210,10 @@ class ScriptTask(GameUi, WeeklyTriflesAssets):
         """
 
         def back_boss():
+            back_boss_timeout = Timer(60).start()
             while 1:
+                if back_boss_timeout.reached():
+                    raise GameStuckError('Timed out returning from area-boss share')
                 self.screenshot()
                 if self.appear(self.I_WT_DAY_BATTLE) or self.appear(
                     self.I_CHECK_EXPLORATION
@@ -203,7 +232,10 @@ class ScriptTask(GameUi, WeeklyTriflesAssets):
 
         # 一路进去
         obtained = False
+        area_enter_timeout = Timer(60).start()
         while 1:
+            if area_enter_timeout.reached():
+                raise GameStuckError('Timed out entering area-boss share')
             self.screenshot()
             if self.appear(self.I_WT_AB_WECHAT):
                 break
@@ -238,7 +270,10 @@ class ScriptTask(GameUi, WeeklyTriflesAssets):
         self.goto_page(page_secret_zones)
         # 一路进去
         valid = False
+        secret_enter_timeout = Timer(60).start()
         while 1:
+            if secret_enter_timeout.reached():
+                raise GameStuckError('Timed out entering secret-zone share')
             self.screenshot()
             if self.appear(self.I_WT_SE_WECHAT):
                 self.wait_until_stable(self.I_WT_SE_WECHAT, skip_first_screenshot=True)
@@ -280,7 +315,11 @@ class ScriptTask(GameUi, WeeklyTriflesAssets):
 
         def exit_amulet():
             self.wait_until_appear(self.I_BM_CONFIRM, wait_time=3)
+            exit_timeout = Timer(60).start()
             while 1:
+                if exit_timeout.reached():
+                    logger.warning('Timed out exiting broken amulet; giving up')
+                    break
                 self.screenshot()
                 if not self.appear(self.I_BM_CONFIRM):
                     break
@@ -299,7 +338,11 @@ class ScriptTask(GameUi, WeeklyTriflesAssets):
         count = 0
         self.wait_until_appear(self.I_BM_ENTER)
         logger.info('Enter broken amulet')
+        # dest_num 可配置得很大，用无进展超时：每完成一次召唤计数后重置
+        amulet_progress_timeout = Timer(300).start()
         while count < dest_num:
+            if amulet_progress_timeout.reached():
+                raise GameStuckError('Broken-amulet flow progress timeout')
             self.screenshot()
             real_num = self.O_BA_AMOUNT_1.ocr(self.device.image)
             if real_num <= 0:
@@ -327,15 +370,29 @@ class ScriptTask(GameUi, WeeklyTriflesAssets):
                 # 既没有出现召唤破碎符咒也没有出现再次召唤, 则退出(一般不会出现这种情况, 只是为了异常处理)
                 exit_amulet()
                 return
-            x_10, _, _, _ = self.O_BA_TIMES.ocr(self.device.image, '10次')
-            x_50, _, _, _ = self.O_BA_TIMES.ocr(self.device.image, '50次')
-            self.I_BMT_CHECK.match(self.device.image)
+            # OCR 无结果返回 (0,0,0,0)、match 失败时 roi_front 是旧坐标，
+            # 两者都不可信：重拍重试一次，仍失败就退出，避免误点切换按钮
+            for attempt in range(2):
+                if attempt:
+                    self.screenshot()
+                times_10 = self.O_BA_TIMES.ocr(self.device.image, '10次')
+                times_50 = self.O_BA_TIMES.ocr(self.device.image, '50次')
+                matched = self.I_BMT_CHECK.match(self.device.image)
+                if matched and times_10 != (0, 0, 0, 0) and times_50 != (0, 0, 0, 0):
+                    break
+            else:
+                logger.warning('Cannot identify broken-amulet selection')
+                exit_amulet()
+                return
+            x_10, _, _, _ = times_10
+            x_50, _, _, _ = times_50
             x_check, y_check, width_check, height_check = self.I_BMT_CHECK.roi_front
             selected_10 = min(abs(x_10 - x_check), abs(x_50 - x_check)) == abs(
                 x_10 - x_check
             )
             logger.info(f'Current selected {"10" if selected_10 else "50"} amulet')
             count += 10 if selected_10 else 50
+            amulet_progress_timeout.reset()
             logger.info(f'Broken amulet:Count[{count}], Remain[{real_num}]')
             # 一次50票不超过限制且当前选择的是10票则切换50票
             if count + 50 < dest_num and selected_10:

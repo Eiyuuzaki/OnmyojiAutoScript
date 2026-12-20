@@ -2,17 +2,15 @@
 # @author runhey
 # github https://github.com/runhey
 from time import sleep
-from datetime import timedelta, datetime, time
-from cached_property import cached_property
+from datetime import datetime, time
 
 from module.exception import TaskEnd
 from module.logger import logger
 from module.base.timer import Timer
 
 from tasks.GameUi.game_ui import GameUi
-from tasks.GameUi.page import page_main, page_hunt, page_hunt_kirin, page_shikigami_records
+from tasks.GameUi.page import page_hunt, page_hunt_kirin, page_shikigami_records
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
-from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig
 from tasks.Component.GeneralInvite.general_invite import GeneralInvite
 from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
 from tasks.Hunt.assets import HuntAssets
@@ -28,15 +26,12 @@ class ScriptTask(GameUi, GeneralBattle, GeneralInvite, SwitchSoul, HuntAssets):
             # 设置下次运行时间 为今天的晚上七点钟
             raise TaskEnd('Hunt')
         con = self.config.hunt.hunt_config
-        if con.kirin_group_team != '-1,-1' or con.netherworld_group_team != '-1,-1':
+        # 只按当天活动实际使用的配置决定是否切换御魂，避免无效页面切换
+        group_team = con.kirin_group_team if self.kirin_day else con.netherworld_group_team
+        if group_team != '-1,-1':
             self.goto_page(page_shikigami_records)
-
-            if self.kirin_day:
-                if con.kirin_group_team != '-1,-1':
-                    self.run_switch_soul(con.kirin_group_team)
-            else:
-                if con.netherworld_group_team != '-1,-1':
-                    self.run_switch_soul(con.netherworld_group_team)
+            self.run_switch_soul(group_team)
+        self._rescheduled = False
         if self.kirin_day:
             self.goto_page(page_hunt_kirin)
             self.kirin()
@@ -45,13 +40,17 @@ class ScriptTask(GameUi, GeneralBattle, GeneralInvite, SwitchSoul, HuntAssets):
             self.netherworld()
         sleep(1)
 
-        self.plan_tomorrow_hunt()
+        if not self._rescheduled:
+            self.plan_tomorrow_hunt()
         raise TaskEnd('Hunt')
 
     def check_datetime(self) -> bool:
         """
         检查日期和时间, 会设置是麒麟还是阴界之门
-        :return: 符合麒麟19:00-21:00、阴界19:00-23:00的时间返回True, 否则返回False
+        游戏内挑战窗口为麒麟19:00-21:00、阴界19:00-23:00，调度默认在19:00拉起；
+        这里的 6:00/17:00 只是“过早不执行”的下限守卫，窗口未开时由 kirin()/netherworld()
+        的入口超时兜底改期，避免挑战按钮未出现时无限等待。
+        :return: 达到可执行下限且未超过23:00返回True, 否则改期并抛出TaskEnd
         """
         now = datetime.now()
         day_of_week = now.weekday()
@@ -102,10 +101,20 @@ class ScriptTask(GameUi, GeneralBattle, GeneralInvite, SwitchSoul, HuntAssets):
 
     def kirin(self):
         logger.hr('kirin', 2)
+        enter_timer = Timer(180).start()
         while 1:
             self.screenshot()
             if self.appear(self.I_PREPARE_HIGHLIGHT):
                 break
+            if enter_timer.reached():
+                # 挑战窗口未开或入口识别失败：改期到今天的自定义时间（已过则明天），不再无限等待
+                logger.warning('Kirin challenge entry not found in 180s, reschedule')
+                if datetime.now().time() < self.con_time.kirin_time:
+                    self.custom_next_run(task='Hunt', custom_time=self.con_time.kirin_time, time_delta=0)
+                else:
+                    self.plan_tomorrow_hunt()
+                self._rescheduled = True
+                return
             if self.appear_then_click(self.I_UI_CONFIRM, interval=0.9)\
                     or self.appear_then_click(self.I_UI_CONFIRM_SAMLL, interval=0.9):
                 continue
@@ -123,8 +132,17 @@ class ScriptTask(GameUi, GeneralBattle, GeneralInvite, SwitchSoul, HuntAssets):
 
     def netherworld(self):
         logger.hr('netherworld', 2)
+        enter_timer = Timer(180).start()
         while 1:
             self.screenshot()
+            if enter_timer.reached():
+                logger.warning('Netherworld entry not found in 180s, reschedule')
+                if datetime.now().time() < self.con_time.netherworld_time:
+                    self.custom_next_run(task='Hunt', custom_time=self.con_time.netherworld_time, time_delta=0)
+                else:
+                    self.plan_tomorrow_hunt()
+                self._rescheduled = True
+                return
             if self.is_in_room(False):
                 self.screenshot()
                 if not self.appear(self.I_FIRE):

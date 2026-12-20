@@ -6,13 +6,11 @@ import numpy as np
 
 from enum import Enum
 from cached_property import cached_property
-from datetime import timedelta, time
 
 from module.base.timer import Timer
 from tasks.base_task import BaseTask
 from tasks.Component.GeneralInvite.assets import GeneralInviteAssets
 from tasks.Component.GeneralInvite.config_invite import InviteConfig, InviteNumber, FindMode
-from tasks.Component.GeneralBattle.assets import GeneralBattleAssets
 from tasks.BondlingFairyland.assets import BondlingFairylandAssets
 
 from module.logger import logger
@@ -62,7 +60,7 @@ class GeneralInvite(BaseTask, BondlingFairylandAssets, GeneralInviteAssets):
         else:
             self.timer_invite = Timer(30)
             self.timer_invite.start()
-        wait_second = config.wait_time.second + config.wait_time.minute * 60
+        wait_second = config.wait_time.hour * 3600 + config.wait_time.minute * 60 + config.wait_time.second
         self.timer_wait = Timer(wait_second)
         self.timer_wait.start()
         while 1:
@@ -79,7 +77,7 @@ class GeneralInvite(BaseTask, BondlingFairylandAssets, GeneralInviteAssets):
                 self.close_invite_page()
                 continue
 
-            if not self.is_in_room():
+            if not self.is_in_room(False):
                 continue
 
             fire = False  # 是否开启挑战
@@ -173,7 +171,7 @@ class GeneralInvite(BaseTask, BondlingFairylandAssets, GeneralInviteAssets):
         logger.info('Exit room')
         while 1:
             self.screenshot()
-            if not self.is_in_room() and \
+            if not self.is_in_room(False) and \
                     not self.appear_then_click(self.I_UI_CONFIRM, interval=0.8) and \
                     not self.appear(self.I_BACK_YELLOW):
                 break
@@ -341,25 +339,13 @@ class GeneralInvite(BaseTask, BondlingFairylandAssets, GeneralInviteAssets):
                 continue
 
         friend_class = []
-        class_ocr = [self.O_F_LIST_1, self.O_F_LIST_2, self.O_F_LIST_3, self.O_F_LIST_4]
-        class_index = 0
-        list_1 = self.O_FRIEND.ocr(self.device.image)
-        list_2 = self.O_KUAQU.ocr(self.device.image)
-        list_1 = list_1.replace(' ', '').replace('、', '')
-        list_2 = list_2.replace(' ', '').replace('、', '')
-        if list_1 is not None and list_1 != '' and list_1 in self.friend_class:
-            friend_class.append(list_1)
-        if list_2 is not None and list_2 != '' and list_2 in self.friend_class:
-            friend_class.append(list_2)
-        for i in range(len(friend_class)):
-            if friend_class[i] == '蔡友':
-                friend_class[i] = '寮友'
-            elif friend_class[i] == '路区':
-                friend_class[i] = '跨区'
-            elif friend_class[i] == '察友':
-                friend_class[i] = '寮友'
-            elif friend_class[i] == '区':
-                friend_class[i] = '跨区'
+        # Single-mode OCR returns '' (never None) on no result, but stay
+        # defensive so a future mode change cannot crash on .replace().
+        ocr_corrections = {'蔡友': '寮友', '察友': '寮友', '路区': '跨区', '区': '跨区'}
+        for ocr_asset in (self.O_FRIEND, self.O_KUAQU):
+            text = (ocr_asset.ocr(self.device.image) or '').replace(' ', '').replace('、', '')
+            if text and text in self.friend_class:
+                friend_class.append(ocr_corrections.get(text, text))
         logger.info(f'Friend class: {friend_class}')
 
         is_select: bool = False  # 是否选中了好友
@@ -371,6 +357,13 @@ class GeneralInvite(BaseTask, BondlingFairylandAssets, GeneralInviteAssets):
                 find_mode = FindMode.AUTO_FIND
             else:
                 recent_index = friend_class.index('最近')
+                # 不要假设打开面板时第一个分类已被选中：两个位置都显式切换确认
+                while recent_index == 0:
+                    self.screenshot()
+                    if self.appear(self.I_SELECT_FRIEND_ON):
+                        break
+                    if self.appear_then_click(self.I_SELECT_FRIEND_OFF, interval=1):
+                        continue
                 while recent_index == 1:
                     self.screenshot()
                     if self.appear(self.I_FLAG_2_ON):
@@ -389,12 +382,12 @@ class GeneralInvite(BaseTask, BondlingFairylandAssets, GeneralInviteAssets):
                         is_select = True
 
         for index in range(len(friend_class)):
-            # 如果不是自动寻找，就跳过
+            # 如果不是自动寻找，整段遍历都没有意义
             if find_mode != FindMode.AUTO_FIND:
-                continue
-            # 如果已经选中了好友，就不需要再选中了
+                break
+            # 如果已经选中了好友，就不需要再继续遍历
             if is_select:
-                continue
+                break
             # 首先切换到不同的好友列表
             while index == 0:
                 self.screenshot()
@@ -488,7 +481,6 @@ class GeneralInvite(BaseTask, BondlingFairylandAssets, GeneralInviteAssets):
 if __name__ == '__main__':
     from module.config.config import Config
     from module.device.device import Device
-    import cv2
 
     c = Config('du')
     d = Device(c)

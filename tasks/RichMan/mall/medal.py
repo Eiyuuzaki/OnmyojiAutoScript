@@ -4,16 +4,18 @@
 import time
 
 from module.logger import logger
+from module.atom.image import RuleImage
 
-from tasks.GameUi.page import page_main, page_guild
-from tasks.GameUi.game_ui import GameUi
-from tasks.Component.Buy.buy import Buy
-from tasks.RichMan.assets import RichManAssets
 from tasks.RichMan.config import MedalRoom
 from tasks.RichMan.mall.friendship_points import FriendshipPoints
 
 
 class Medal(FriendshipPoints):
+
+    def _special_check_remain(self, target: RuleImage):
+        # buy_mall_more 对剩余数量直接做大小比较，不接受 None；OCR 失败时按 0 保守跳过
+        remain = super()._special_check_remain(target)
+        return 0 if remain is None else remain
 
     def execute_medal(self, con: MedalRoom = None):
         if not con:

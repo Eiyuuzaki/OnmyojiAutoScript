@@ -7,11 +7,7 @@ from module.atom.gif import RuleGif
 from module.logger import logger
 from module.server.i18n import I18n
 
-from tasks.Component.Costume.config import (
-    MainType, CostumeConfig, RealmType,
-    ThemeType, ShikigamiType, SignType,
-    BattleType, BattleSceneType, CarpBannerType
-)
+from tasks.Component.Costume.config import MainType, CostumeConfig, RealmType, ThemeType, ShikigamiType, BattleType, BattleSceneType, CarpBannerType
 from tasks.Component.Costume.assets import CostumeAssets
 from tasks.Component.CostumeBattle.assets import CostumeBattleAssets
 from tasks.Component.CostumeShikigami.assets import CostumeShikigamiAssets
@@ -109,6 +105,7 @@ class CostumeBase:
         current_task = self.get_task_name()
         logger.info(f'Current task: {current_task}')
         self.check_costume_main(config.costume_main_type)
+        self.check_costume_realm(config.costume_realm_type)
         self.check_costume_carpbanner(config.costume_carpbanner_type)
         self.check_costume_battle(config.costume_battle_type)
         self.check_costume_battle_scene(config.costume_battle_scene_type)
@@ -137,11 +134,29 @@ class CostumeBase:
             if isinstance(value, list):
                 if not hasattr(self, key):
                     continue
-                rules: list[RuleImage] = [getattr(costume_assets, item) for item in value]
-                RuleGif.attach_to(getattr(self, key), rules)
+                rules: list[RuleImage] = []
+                for item in value:
+                    if not hasattr(costume_assets, item):
+                        logger.warning(f'Main costume asset {item} not found, skip')
+                        continue
+                    rules.append(getattr(costume_assets, item))
+                if rules:
+                    RuleGif.attach_to(getattr(self, key), rules)
             else:
+                if not hasattr(costume_assets, value):
+                    logger.warning(f'Main costume asset {value} not found, skip')
+                    continue
                 assert_value: RuleImage = getattr(costume_assets, value)
                 self.replace_img(key, assert_value)
+
+    def check_costume_realm(self, realm_type: RealmType):
+        if realm_type == RealmType.COSTUME_REALM_DEFAULT:
+            return
+        # RealmType currently defines no non-default member and
+        # CostumeRealmAssets is empty, so there is nothing to apply yet.
+        # Warn loudly instead of silently ignoring the setting once a
+        # non-default realm skin is added without a model/assets here.
+        logger.warning(f'Realm costume {realm_type} has no asset model yet, skip')
 
     def check_costume_carpbanner(self, carpbanner_type: CarpBannerType):
         if carpbanner_type == CarpBannerType.COSTUME_CARPBANNER_DEFAULT:

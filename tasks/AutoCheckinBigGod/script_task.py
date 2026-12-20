@@ -69,13 +69,13 @@ class ScriptTask(BaseTask):
         if not self._check_adb_connection():
             logger.error('未检测到ADB设备，请确保模拟器已启动并已连接ADB')
             self.set_next_run('AutoCheckinBigGod', success=False, finish=True)
-            raise TaskEnd('AutoCheckinBigGod')
+            raise TaskEnd('AutoCheckinBigGod', success=False)
         logger.info('ADB已连接')
 
         if not self._ensure_frida_server_running():
             logger.error('Frida Server启动失败，请检查模拟器环境')
             self.set_next_run('AutoCheckinBigGod', success=False, finish=True)
-            raise TaskEnd('AutoCheckinBigGod')
+            raise TaskEnd('AutoCheckinBigGod', success=False)
         logger.info('Frida Server运行中')
 
         # [2/5] 启动大神APP
@@ -84,7 +84,7 @@ class ScriptTask(BaseTask):
         if not pid:
             logger.error('无法启动大神APP，请确保模拟器中已安装大神APP')
             self.set_next_run('AutoCheckinBigGod', success=False, finish=True)
-            raise TaskEnd('AutoCheckinBigGod')
+            raise TaskEnd('AutoCheckinBigGod', success=False)
         self.frida_pid = pid
         logger.info(f'大神APP已运行 (PID: {pid})')
 
@@ -108,9 +108,9 @@ class ScriptTask(BaseTask):
         if not token_data:
             logger.error('无法获取Token，请确保已登录大神APP并绑定阴阳师角色')
             self.set_next_run('AutoCheckinBigGod', success=False, finish=True)
-            raise TaskEnd('AutoCheckinBigGod')
+            raise TaskEnd('AutoCheckinBigGod', success=False)
 
-        self.gl_uid = token_data.get('GL_UID', '')
+        self.gl_uid = token_data.get('GL_UID') or self.gl_uid
         self.gl_token = token_data.get('GL_TOKEN', '')
         self.gl_deviceid = token_data.get('GL_DEVICEID', '')
         self.gl_source = token_data.get('GL_SOURCE', 'URS')
@@ -128,12 +128,18 @@ class ScriptTask(BaseTask):
         # 通过API获取角色信息
         logger.info('通过API获取角色信息...')
         role_info = self._get_role_info()
+        if not role_info and self._relogin():
+            role_info = self._get_role_info()
         if role_info:
             self.role_id = role_info.get('roleId', '')
             self.server = role_info.get('server', '')
             logger.info(f'角色信息: {self.role_id} @ {self.server}')
         else:
-            logger.warning('未能获取角色信息，请确保已在大神APP中绑定阴阳师角色')
+            # 礼包与角色绑定：没有角色信息时继续请求只会误报“无可领取礼包”
+            logger.error('未能获取角色信息，请确保已在大神APP中绑定阴阳师角色')
+            self._cleanup(restore_game=True)
+            self.set_next_run('AutoCheckinBigGod', success=False, finish=True)
+            raise TaskEnd('AutoCheckinBigGod', success=False)
 
         # [4/5] 获取礼包列表
         logger.info('[4/5] 获取礼包列表...')
@@ -199,6 +205,49 @@ class ScriptTask(BaseTask):
 
     def _adb_shell(self, cmd, timeout=15):
         return self._adb_cmd(['shell'] + cmd, timeout=timeout)
+
+    def _is_shell_already_root(self) -> bool:
+        cached = getattr(self, '_shell_root_cached', None)
+        if cached is not None:
+            return cached
+        try:
+            result = 'uid=0' in self._adb_shell(['id'], timeout=5)
+        except Exception:
+            result = False
+        self._shell_root_cached = result
+        return result
+
+    def _has_su(self) -> bool:
+        cached = getattr(self, '_has_su_cached', None)
+        if cached is not None:
+            return cached
+        try:
+            result = bool(self._adb_shell(['command -v su']).strip())
+        except Exception:
+            result = False
+        self._has_su_cached = result
+        return result
+
+    def _shell_as_root(self, cmd, timeout=15):
+        """以 root 身份执行 shell 命令。
+        若 adb shell 本身已是 uid=0（如 Mac 版 MuMu 或已执行 adb root），直接执行；
+        否则优先尝试 su -c，兼容 AOSP su 0 sh -c。
+        """
+        if self._is_shell_already_root():
+            return self._adb_shell([cmd], timeout=timeout)
+        if self._has_su():
+            if 'uid=0' in self._adb_shell(['su -c id'], timeout=5):
+                return self._adb_shell([f'su -c "{cmd}"'], timeout=timeout)
+            return self._adb_shell([f'su 0 sh -c "{cmd}"'], timeout=timeout)
+        return self._adb_shell([cmd], timeout=timeout)
+
+    def _root_prefix(self) -> str:
+        """拼在 shell 命令前的 root 前缀。
+        若 adb shell 本身已是 uid=0 则返回空串；否则有 su 的环境返回 `su 0 `。
+        """
+        if self._is_shell_already_root():
+            return ''
+        return 'su 0 ' if self._has_su() else ''
 
     def _get_app_pid(self):
         try:
@@ -342,7 +391,7 @@ class ScriptTask(BaseTask):
         try:
             with lzma.open(FRIDA_SERVER_XZ, 'rb') as f_in:
                 with open(FRIDA_SERVER_LOCAL, 'wb') as f_out:
-                    f_out.write(f_in.read())
+                    shutil.copyfileobj(f_in, f_out, length=1024 * 1024)
             logger.info('Frida Server解压完成')
             return True
         except Exception as e:
@@ -773,7 +822,7 @@ Java.perform(function() {{
         """通过 ADB 直接从 auth 数据库读取 URS 凭据（不需要 Frida）"""
         try:
             # 直接通过 ADB + su + sqlite3 读取 auth 数据库
-            sql = 'SELECT uid, token, account, ursAuthedToken, ursAuhtedId, authType FROM userauths LIMIT 1'
+            sql = 'SELECT uid, token, account, ursAuthedToken, ursAuhtedId, authType FROM userauths'
             db_path = f'/data/data/{GL_PACKAGE}/databases/auth'
             # 用单条字符串传给 adb shell，避免参数拆分导致 SQL 断裂
             shell_cmd = f'su 0 sqlite3 {db_path} "{sql}"'
@@ -782,15 +831,27 @@ Java.perform(function() {{
                 ['shell', shell_cmd],
                 capture_output=True, text=True, timeout=10, creationflags=_NO_WINDOW
             )
-            row = result.stdout.strip()
-            if not row or '|' not in row:
-                logger.warning('auth数据库为空或不可读')
+            rows = [line.strip() for line in result.stdout.strip().splitlines() if '|' in line]
+            if not rows:
+                # stdout 为空分三种情况：没 su、没 root（permission denied）、SQL/DB 错，
+                # 只有把 stderr 带出来才能区分，否则日志里长得一模一样
+                err = result.stderr.strip()
+                logger.warning(f'auth数据库为空或不可读, stderr: {err[:200] if err else "(空)"}')
                 return None
 
-            fields = row.split('|')
-            if len(fields) < 6:
-                logger.warning(f'auth数据库字段不足: {len(fields)}')
+            parsed_rows = []
+            for row in rows:
+                fields = row.split('|')
+                if len(fields) >= 6:
+                    parsed_rows.append(fields)
+            if not parsed_rows:
+                logger.warning('auth数据库字段不足')
                 return None
+            if len(parsed_rows) > 1:
+                logger.warning(f'auth数据库存在 {len(parsed_rows)} 个账号记录，优先使用带URS凭据的一条')
+            # 无 ORDER BY 的 LIMIT 1 可能取到过期账号：优先 ursAuthedToken 非空的行
+            parsed_rows.sort(key=lambda f: 0 if f[3].strip() else 1)
+            fields = parsed_rows[0]
 
             data = {
                 'AUTH_UID': fields[0],
@@ -964,13 +1025,17 @@ Java.perform(function() {
                 return None
 
             roles = data.get('result', [])
-            for role in roles:
-                if role.get('appKey') == self.app_key:
-                    role_id = role.get('roleId', '')
-                    server = role.get('server', '')
-                    if role_id:
-                        logger.info(f'API获取角色成功: {role_id} @ {server}')
-                        return {'roleId': role_id, 'server': server}
+            matched = [role for role in roles
+                       if role.get('appKey') == self.app_key and role.get('roleId')]
+            if matched:
+                if len(matched) > 1:
+                    logger.warning(
+                        f'绑定了 {len(matched)} 个阴阳师角色，默认使用第一个: '
+                        + ', '.join(f"{r.get('roleId')}@{r.get('server')}" for r in matched))
+                role_id = matched[0].get('roleId', '')
+                server = matched[0].get('server', '')
+                logger.info(f'API获取角色成功: {role_id} @ {server}')
+                return {'roleId': role_id, 'server': server}
 
             if roles:
                 logger.warning(f'找到 {len(roles)} 个绑定角色，但无 appKey={self.app_key} 的角色')
@@ -1002,7 +1067,7 @@ Java.perform(function() {
             return False
         self.gl_uid = token_data.get('GL_UID', '')
         self.gl_token = token_data.get('GL_TOKEN', '')
-        self.gl_deviceid = token_data.get('GL_DEVICEID', self.gl_deviceid)
+        self.gl_deviceid = token_data.get('GL_DEVICEID') or self.gl_deviceid
         self.gl_source = token_data.get('GL_SOURCE', 'URS')
         logger.info(f'重新登录成功! 新Token: {self.gl_token[:16]}...')
         return True
@@ -1120,8 +1185,14 @@ Java.perform(function() {
                 if self._relogin():
                     logger.info(f'  重试领取: {title}...')
                     nonce = self._generate_nonce()
-                    sign_headers["GL-Token"] = self.gl_token
-                    sign_headers["GL-Nonce"] = nonce
+                    # 重登录后 UID/DeviceId 也可能变化，签名头必须与实际请求头一致
+                    sign_headers = {
+                        "GL-ClientType": GL_CLIENTTYPE,
+                        "GL-DeviceId": self.gl_deviceid,
+                        "GL-Nonce": nonce,
+                        "GL-Token": self.gl_token,
+                        "GL-Uid": self.gl_uid,
+                    }
                     signed_url = self._frida_sign(base_url, json.dumps(payload), sign_headers)
                     if signed_url:
                         resp2 = self.session.post(signed_url, json=payload,

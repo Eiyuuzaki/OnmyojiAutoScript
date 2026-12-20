@@ -25,7 +25,7 @@ class ScriptTask(Benchmark, HyakkiyakouAssets):
 
     def run_simple(self, hero_name: str='test'):
         self.screenshot_benchmark()
-        ScriptTask.hero_name = hero_name
+        self.hero_name = Path(hero_name).name  # 实例属性 + 防路径穿越
         self.add_one_video(hero_name, index=0)
 
     def run(self, hero_name: str = 'test'):
@@ -33,7 +33,7 @@ class ScriptTask(Benchmark, HyakkiyakouAssets):
         :param hero_name: 你式神的名字
         :return:
         """
-        ScriptTask.hero_name = hero_name
+        self.hero_name = Path(hero_name).name
         self.screenshot_benchmark()
         self.record_one(self.I_TPAGE_1, self.I_TCHECK_1, hero_name, index=1)
         self.record_one(self.I_TPAGE_2, self.I_TCHECK_2, hero_name, index=2)
@@ -49,9 +49,8 @@ class ScriptTask(Benchmark, HyakkiyakouAssets):
         # self.config.model.script.device.control_method = ControlMethod.WINDOW_MESSAGE
         self.benchmark([ScreenshotMethod.WINDOW_BACKGROUND])
 
-    @classmethod
-    def video(cls, name: str = 'test'):
-        path = f'./log/tmp/{ScriptTask.hero_name}'
+    def video(self, name: str = 'test'):
+        path = f'./log/tmp/{Path(self.hero_name).name}'
         Path(path).mkdir(parents=True, exist_ok=True)
         return cv2.VideoWriter(f'{path}/{name}@{int(time() * 1000)}.avi',
                                cv2.VideoWriter_fourcc(*'XVID'),
@@ -69,7 +68,7 @@ class ScriptTask(Benchmark, HyakkiyakouAssets):
         sleep(0.05)
 
     def add_one_video(self, name: str, index: int = 0):
-        video = ScriptTask.video(name=f'{name}@{index}')
+        video = self.video(name=f'{name}@{index}')
         for _ in range(20):
             self.add_one_frame(video)
         video.release()

@@ -18,7 +18,10 @@ class AreaBossScriptTaskTest(unittest.TestCase):
                     reward_floor=AreaBossFloor.DEFAULT,
                     use_collect=False,
                 ),
-                general_battle=SimpleNamespace(lock_team_enable=True),
+                general_battle=SimpleNamespace(
+                    lock_team_enable=True,
+                    model_copy=Mock(return_value=SimpleNamespace(lock_team_enable=False)),
+                ),
                 switch_soul=SimpleNamespace(enable=False, enable_switch_by_name=False),
             )
         )

@@ -7,6 +7,8 @@ import random
 
 from tasks.Component.Summon.assets import SummonAssets
 from tasks.base_task import BaseTask
+from module.base.timer import Timer
+from module.exception import GameStuckError
 from module.logger import logger
 import re
 
@@ -83,55 +85,77 @@ class Summon(BaseTask, SummonAssets):
         :return:
         """
         logger.info('Summon one')
-        self.wait_until_appear(self.I_BLUE_TICKET)
-        while True:
-            ticket_info = self.O_ONE_TICKET.ocr(self.device.image)
-            # 处理 None 和空字符串
-            if ticket_info is None or ticket_info == '':
-                ticket_info = 0
-            else:
-                # 使用正则表达式提取字符串中的数字
-                match = re.search(r'\d+', ticket_info)
-                if match:
-                    ticket_info = int(match.group())
+        if not self.wait_until_appear(self.I_BLUE_TICKET, wait_time=60):
+            logger.warning('Timed out waiting for blue ticket')
+            raise GameStuckError('Summon: blue ticket did not appear')
+        swipes = (
+            self.S_RANDOM_SWIPE_1,
+            self.S_RANDOM_SWIPE_2,
+            self.S_RANDOM_SWIPE_3,
+            self.S_RANDOM_SWIPE_4,
+        )
+        original_names = tuple(swipe.name for swipe in swipes)
+        # 票数不定，用无进展超时：每成功召唤一次后重置
+        progress_timeout = Timer(300).start()
+        try:
+            while True:
+                if progress_timeout.reached():
+                    raise GameStuckError('Summon: no summon progress for 300 seconds')
+                ticket_info = self.O_ONE_TICKET.ocr(self.device.image)
+                # 处理 None 和空字符串
+                if ticket_info is None or ticket_info == '':
+                    ticket_info = 0
                 else:
-                    logger.warning(f'Invalid ticket_info value: {ticket_info}, expected a numeric string')
-                    ticket_info = 0  # 将无效值设置为默认值 0
-            if ticket_info <= 0:
-                logger.warning('There is no any one blue ticket')
-                return
-            # 某些情况下滑动异常
-            self.S_RANDOM_SWIPE_1.name = 'S_RANDOM_SWIPE'
-            self.S_RANDOM_SWIPE_2.name = 'S_RANDOM_SWIPE'
-            self.S_RANDOM_SWIPE_3.name = 'S_RANDOM_SWIPE'
-            self.S_RANDOM_SWIPE_4.name = 'S_RANDOM_SWIPE'
-            while 1:
-                self.screenshot()
-                if self.appear(self.I_ONE_TICKET):
-                    break
-                if self.appear_then_click(self.I_BLUE_TICKET, interval=1):
-                    continue
-
-            # 画一张票
-            time.sleep(0.5)
-            while 1:
-                self.screenshot()
-                if self.appear(self.I_SM_CONFIRM, interval=0.6):
-                    self.ui_click_until_disappear(self.I_SM_CONFIRM)
-                    break
-                if self.appear(self.I_SM_CONFIRM_2, interval=0.6):
-                    self.ui_click_until_disappear(self.I_SM_CONFIRM_2)
-                    break
-                if self.appear(self.I_ONE_TICKET, interval=1):
-                    # 某些时候会点击到 “语言召唤”
-                    if self.appear_then_click(self.I_UI_CANCEL, interval=0.8):
-                        continue
-                    if draw_mystery_pattern:
-                        self.summon_mystery_pattern()
+                    # 使用正则表达式提取字符串中的数字
+                    match = re.search(r'\d+', ticket_info)
+                    if match:
+                        ticket_info = int(match.group())
                     else:
-                        self.summon()
-                    continue
-            logger.info('Summon one success')
+                        logger.warning(f'Invalid ticket_info value: {ticket_info}, expected a numeric string')
+                        ticket_info = 0  # 将无效值设置为默认值 0
+                if ticket_info <= 0:
+                    logger.warning('There is no any one blue ticket')
+                    return
+                # 某些情况下滑动异常，召唤期间统一滑动规则名，结束后在 finally 恢复
+                for swipe in swipes:
+                    swipe.name = 'S_RANDOM_SWIPE'
+                ticket_timeout = Timer(60).start()
+                while 1:
+                    if ticket_timeout.reached():
+                        raise GameStuckError('Summon: timed out entering one-ticket screen')
+                    self.screenshot()
+                    if self.appear(self.I_ONE_TICKET):
+                        break
+                    if self.appear_then_click(self.I_BLUE_TICKET, interval=1):
+                        continue
+
+                # 画一张票
+                time.sleep(0.5)
+                draw_timeout = Timer(60).start()
+                while 1:
+                    if draw_timeout.reached():
+                        raise GameStuckError('Summon: timed out waiting for draw confirmation')
+                    self.screenshot()
+                    if self.appear(self.I_SM_CONFIRM, interval=0.6):
+                        self.ui_click_until_disappear(self.I_SM_CONFIRM)
+                        break
+                    if self.appear(self.I_SM_CONFIRM_2, interval=0.6):
+                        self.ui_click_until_disappear(self.I_SM_CONFIRM_2)
+                        break
+                    if self.appear(self.I_ONE_TICKET, interval=1):
+                        # 某些时候会点击到 “语言召唤”
+                        if self.appear_then_click(self.I_UI_CANCEL, interval=0.8):
+                            continue
+                        if draw_mystery_pattern:
+                            self.summon_mystery_pattern()
+                        else:
+                            self.summon()
+                        continue
+                progress_timeout.reset()
+                logger.info('Summon one success')
+        finally:
+            for swipe, original_name in zip(swipes, original_names):
+                swipe.name = original_name
 
 
     def back_summon_main(self):
@@ -139,7 +163,10 @@ class Summon(BaseTask, SummonAssets):
         返回召唤主界面
         :return:
         """
+        back_timeout = Timer(60).start()
         while 1:
+            if back_timeout.reached():
+                raise GameStuckError('Summon: timed out returning to summon main screen')
             self.screenshot()
             if self.appear(self.I_BLUE_TICKET):
                 break

@@ -44,7 +44,7 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralRoom, GameUi, SwitchSoul, 
             self.set_next_run('OtherWorldTwilight', finish=True, success=True)
         else:
             self.set_next_run('OtherWorldTwilight', finish=True, success=False)
-        raise TaskEnd('OtherWorldTwilight')
+        raise TaskEnd('OtherWorldTwilight', success=success)
 
     def run_leader(self):
         logger.info('Start run leader')
@@ -116,6 +116,7 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralRoom, GameUi, SwitchSoul, 
         self.goto_page(page_main)
         # 进入战斗流程
         self.device.stuck_record_add('BATTLE_STATUS_S')
+        success = True
         while 1:
             self.screenshot()
             if self.current_count >= self.conf.other_world_twilight_config.limit_count:
@@ -131,6 +132,8 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralRoom, GameUi, SwitchSoul, 
                 if self.wait_battle(wait_time=self.conf.invite_config.wait_time):
                     self.run_general_battle(config=self.conf.general_battle_config)
                 else:
+                    # wait_battle 返回 False 表示房间销毁/等待超时/队长离开，属于失败
+                    success = False
                     break
             # 队长秒开的时候，检测是否加入到战斗中
             if self.is_in_battle(False):
@@ -143,7 +146,7 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralRoom, GameUi, SwitchSoul, 
             # 可能在房间就退出，可能还在战斗中就退出战斗，两者都是幂等的
             self.exit_room()
             self.exit_battle()
-        return True
+        return success
 
     def run_alone(self):
         logger.info('Start run alone')
@@ -180,9 +183,12 @@ class ScriptTask(GeneralBattle, GeneralInvite, GeneralRoom, GameUi, SwitchSoul, 
 
     def is_room_dead(self) -> bool:
         # 如果在探索界面或者是出现在组队界面，那就是可能房间死了
+        # 两次检查之间必须刷新截图，否则读的是同一帧，延时复核无效
         sleep(0.5)
+        self.screenshot()
         if self.appear(self.I_MATCHING) or self.appear(self.I_CHECK_EXPLORATION):
             sleep(0.5)
+            self.screenshot()
             if self.appear(self.I_MATCHING) or self.appear(self.I_CHECK_EXPLORATION):
                 return True
         return False

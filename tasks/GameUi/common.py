@@ -143,6 +143,19 @@ def invoke_task_callable(target: Callable, task):
         signature = inspect.signature(target)
     except (TypeError, ValueError):
         return target(task)
-    if len(signature.parameters) <= 0:
-        return target()
-    return target(task)
+    parameters = list(signature.parameters.values())
+    positional = [p for p in parameters
+                  if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    has_var_positional = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in parameters)
+    required_positional = [p for p in positional if p.default is inspect.Parameter.empty]
+    required_keyword_only = [p for p in parameters
+                             if p.kind == inspect.Parameter.KEYWORD_ONLY
+                             and p.default is inspect.Parameter.empty]
+    if required_keyword_only or len(required_positional) > 1:
+        raise TypeError(
+            f"Task callable {target!r} must accept zero arguments or a single "
+            f"positional task argument; got signature {signature}")
+    if positional or has_var_positional:
+        return target(task)
+    return target()

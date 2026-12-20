@@ -1,13 +1,8 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-import time
-
-import cv2
-import numpy as np
 import random
 from module.atom.click import RuleClick
-from tasks.base_task import BaseTask
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
 from tasks.Component.GeneralBattle.battle import Battle
 from tasks.Component.GeneralBattle.battle_wait import battle_wait_strategy, battle_wait_options
@@ -19,7 +14,6 @@ from tasks.AreaBoss.config_boss import AreaBossFloor
 from module.logger import logger
 from module.exception import TaskEnd
 from module.atom.image import RuleImage
-from typing import List
 
 
 class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
@@ -44,8 +38,9 @@ class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
         运行脚本
         :return:
         """
-        # 直接手动关闭这个锁定阵容的设置
-        self.config.area_boss.general_battle.lock_team_enable = False
+        # 地域鬼王不锁定阵容：用副本关闭该设置，不改写共享配置对象
+        self._battle_conf = self.config.area_boss.general_battle.model_copy(
+            update={'lock_team_enable': False})
         con = self.config.area_boss.boss
 
         if self.config.area_boss.switch_soul.enable:
@@ -84,7 +79,7 @@ class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
         self.set_next_run(task='AreaBoss', success=boss_fought == dynamic_count, finish=False)
 
         # 以抛出异常的形式结束
-        raise TaskEnd
+        raise TaskEnd(success=boss_fought == dynamic_count)
 
     def go_back(self) -> None:
         """
@@ -192,10 +187,11 @@ class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
                 continue
             if not self.appear(self.I_AB_CLOSE_RED):  # 如果这个红色的关闭不见了才可以进行继续
                 break
-        strategies, options = self.loadout_from_config(self.config.area_boss.general_battle)
+        battle_conf = getattr(self, '_battle_conf', self.config.area_boss.general_battle)
+        strategies, options = self.loadout_from_config(battle_conf)
         options['completion'].check_imgs = [self.I_FIRE, self.I_FILTER]
-        self.loadout_show((strategies, options))  # 使用的是默认的策略： strategies
-        with battle_wait_options(**options):
+        self.loadout_show((strategies, options))
+        with battle_wait_strategy(**strategies), battle_wait_options(**options):
             win = self.battle_wait()
             return win
 
@@ -404,7 +400,7 @@ class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
             return 0
         return self.O_AB_NUM_OF_CHALLENGE.ocr_digit(self.device.image)
 
-    def get_bossName(self, click_area):
+    def get_bossName(self, click_area) -> str:
         """
             获取鬼王名字
         @param click_area: 鬼王相应的挑战按钮
@@ -415,7 +411,7 @@ class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
         # 如果鬼王不可挑战(未解锁),限制3次尝试打开鬼王详情界面
         if not self.open_boss_detail(click_area, 3):
             logger.info("%s unavailable", str(click_area))
-            return 0
+            return ''
         return self.read_boss_name()
 
     def read_boss_name(self) -> str:
@@ -495,18 +491,17 @@ class ScriptTask(Battle, GeneralBattle, GameUi, SwitchSoul, AreaBossAssets):
                 self.click(self.C_AB_REWARD_BTN, 1.5)
                 continue
 
-    def check_common_chars(self, bossName, name):
-        # 将两个字符串转为集合，去除重复的字符
-        set_boss = set(bossName)
-        set_name = set(name)
-
-        # 计算交集，判断交集的元素个数
-        common_chars = set_boss & set_name  # & 是集合的交集运算符
-
-        if len(common_chars) >= 2:
-            return 1
-        else:
-            return 0  # 如果交集的字符少于2个，可以根据需要返回其他值
+    def check_common_chars(self, bossName, name) -> bool:
+        # 顺序敏感的名称匹配：仅数共同字会把「酒吞童子」与「茨木童子」
+        # 这类共享后缀的名字误判为同一鬼王。
+        boss_name = ''.join(str(bossName).split())
+        target_name = ''.join(str(name).split())
+        if not boss_name or not target_name:
+            return False
+        if boss_name == target_name or boss_name in target_name or target_name in boss_name:
+            return True
+        from difflib import SequenceMatcher
+        return SequenceMatcher(None, boss_name, target_name).ratio() >= 0.6
 
 
 if __name__ == '__main__':

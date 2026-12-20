@@ -271,8 +271,8 @@ class BuyTest(unittest.TestCase):
         calls = [
             node for node in ast.walk(tree)
             if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "buy_mall_one"
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "dict"
             and any(
                 keyword.arg == "buy_money"
                 and isinstance(keyword.value, ast.Constant)

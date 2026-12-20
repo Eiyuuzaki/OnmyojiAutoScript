@@ -11,7 +11,10 @@ from tasks.base_task import BaseTask
 from tasks.Hyakkiyakou.config import ScreenshotMethod, ControlMethod
 
 def image_black(img) -> bool:
-    for y, x in [(0, 0), (719, 1279), (719, 0), (0, 1279)]:
+    if img is None or getattr(img, 'size', 0) == 0:
+        return True
+    h, w = img.shape[:2]
+    for y, x in [(0, 0), (h - 1, w - 1), (h - 1, 0), (0, w - 1)]:
         if np.all(img[y, x] != 0):
             return False
     return True
@@ -25,11 +28,13 @@ class HyaDevice(BaseTask):
     3. 考虑JIT加速
     我宣布世界上最好的 Linux 系统是 Windows
     """
-    hya_screenshot_interval = Timer(0.2)  # 300ms
-    hya_fs_check_timer = Timer(3 * 60)  # 五分钟跑不完就应该是出问题了
+    hya_screenshot_interval = Timer(0.2)  # 200ms
+    hya_fs_check_timer = Timer(3 * 60)  # 三分钟跑不完就应该是出问题了
 
     def fast_screenshot(self, screenshot: ScreenshotMethod):
-        self.hya_screenshot_interval.wait()
+        # 首次截图不等待（尚无上一帧），之后按间隔节奏等待
+        if self.hya_screenshot_interval.started():
+            self.hya_screenshot_interval.wait()
         self.hya_screenshot_interval.reset()
         self.device.image = self.device.screenshot_window_background() if screenshot == ScreenshotMethod.WINDOW_BACKGROUND else self.device.screenshot_nemu_ipc()
         if image_black(self.device.image):
@@ -37,7 +42,7 @@ class HyaDevice(BaseTask):
             raise RequestHumanTakeover('Screenshot image is black, try again')
         if self.hya_fs_check_timer.reached():
             logger.error('Fast screenshot check timer reached')
-            logger.error('Five minutes have not ended, the game is probably stuck, please check the game')
+            logger.error('Three minutes have not ended, the game is probably stuck, please check the game')
             raise GameStuckError
         if self.config.script.error.save_error:
             self.device.screenshot_deque.append({'time': datetime.now(), 'image': self.device.image})

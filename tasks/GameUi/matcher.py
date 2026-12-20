@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """页面识别条件组合器。"""
 
+from collections.abc import Iterable as _IterableABC, Mapping as _MappingABC
 from dataclasses import dataclass
 from typing import Iterable, Union
 
@@ -100,9 +101,19 @@ def ensure_matcher(target: Union[Matcher | RecognizerLike | Iterable[RecognizerL
         return None
     if isinstance(target, Matcher):
         return target
-    if isinstance(target, (list, tuple, set)):
+    if _is_recognizer_collection(target):
         return AnyMatcher(tuple(ensure_matcher(item) for item in target if item is not None))
     return AtomMatcher(target)
+
+
+def _is_recognizer_collection(target) -> bool:
+    """True for any iterable of recognizers (list/tuple/set/frozenset/generator...).
+
+    Strings, bytes and mappings are excluded: they are never valid
+    recognizer collections and iterating them would silently misfire.
+    Rule objects and callables are not Iterable, so they stay atomic.
+    """
+    return isinstance(target, _IterableABC) and not isinstance(target, (str, bytes, _MappingABC))
 
 
 def any_of(*targets: RecognizerLike | Matcher) -> Matcher:
@@ -172,7 +183,7 @@ def collect_rule_images(target: Union[Matcher | RecognizerLike | Iterable[Recogn
             return
         if isinstance(node, Matcher):
             return
-        if isinstance(node, (list, tuple, set)):
+        if _is_recognizer_collection(node):
             for item in node:
                 visit(item)
 

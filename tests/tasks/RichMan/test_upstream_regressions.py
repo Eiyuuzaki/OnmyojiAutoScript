@@ -18,6 +18,7 @@ class GuildStoreTests(unittest.TestCase):
         task.I_GUILD_CLOSE_RED = object()
         task.I_GUILD_SHRINE = object()
         task.S_GUILD_STORE = object()
+        task.I_GUILD_BLUE = object()
         task.goto_page = Mock()
         task.screenshot = Mock()
         task.appear = Mock(side_effect=lambda rule: rule in (task.I_GUILD_CLOSE_RED, task.I_GUILD_SHRINE))
@@ -25,7 +26,7 @@ class GuildStoreTests(unittest.TestCase):
         task.swipe = Mock(side_effect=[False] * 7 + [True, StopGuildStore()])
         con = SimpleNamespace(
             enable=True,
-            mystery_amulet=False,
+            mystery_amulet=True,
             black_daruma_scrap=False,
             skin_ticket=False,
         )
@@ -102,11 +103,12 @@ class ScalesTests(unittest.TestCase):
         with patch('tasks.RichMan.mall.scales.time.sleep'):
             task._scales_sea(20)
 
-        task._scales_buy_more.assert_called_once_with(task.I_SCA_PICTURE_BOOK)
+        # 余额 400 按单价 200 最多可买 2 个，与配置数量 20 取小
+        task._scales_buy_more.assert_called_once_with(task.I_SCA_PICTURE_BOOK, 2)
         task._scales_buy_sea_more.assert_not_called()
 
     def test_sea_auto_selection_stops_with_insufficient_balance(self):
-        task = self.make_sea_task(auto=True, money=399, buy_number=20)
+        task = self.make_sea_task(auto=True, money=199, buy_number=20)
         task._scales_sea(20)
 
         task._scales_buy_more.assert_not_called()
@@ -121,7 +123,7 @@ class ScalesTests(unittest.TestCase):
         task._scales_buy_more.assert_not_called()
 
     def test_sea_manual_selection_stops_with_insufficient_balance(self):
-        task = self.make_sea_task(auto=False, money=399)
+        task = self.make_sea_task(auto=False, money=199)
         task._scales_sea(2)
 
         task._scales_buy_sea_more.assert_not_called()

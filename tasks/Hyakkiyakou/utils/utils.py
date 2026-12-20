@@ -3,7 +3,7 @@
 # github https://github.com/runhey
 
 
-from datetime import datetime
+import time
 
 from module.logger import logger
 
@@ -13,13 +13,13 @@ class usage_time:
         self.name = 'Timer' if name is None else name
 
     def __enter__(self):
-        self.start_time = datetime.now()
+        self.start_time = time.perf_counter()
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        self.end_time = datetime.now()
+        self.end_time = time.perf_counter()
         execution_time = self.end_time - self.start_time
-        logger.info(f'{str(self.name)}: {execution_time.total_seconds() * 1000 }ms')
+        logger.info(f'{str(self.name)}: {execution_time * 1000 }ms')
 
 
 if __name__ == '__main__':

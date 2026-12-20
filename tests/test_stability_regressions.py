@@ -133,7 +133,13 @@ class BuyClickProtectionTests(unittest.TestCase):
     def run_buy(self, number):
         add_clicks = []
         device = SimpleNamespace(click_record_remove=Mock(), image=None)
-        timer = SimpleNamespace(start=Mock(), reached=Mock(return_value=True), reset=Mock())
+
+        # 区分短周期 OCR 节流计时器（已到达）与 60s 兜底超时计时器（未到达）；
+        # 生产代码用 Timer(...).start() 链式取超时对象，start 需返回计时器自身
+        def make_timer(interval=0.1, **kwargs):
+            t = SimpleNamespace(reached=Mock(return_value=float(interval) < 1), reset=Mock())
+            t.start = Mock(return_value=t)
+            return t
         task = SimpleNamespace(
             screenshot=Mock(), device=device,
             O_BUY_NUMBER=SimpleNamespace(ocr=Mock(side_effect=lambda _: number if len(add_clicks) >= 8 else len(add_clicks))),
@@ -149,7 +155,7 @@ class BuyClickProtectionTests(unittest.TestCase):
                 return len(add_clicks) <= 8
             return False
         task.appear_then_click = add
-        with patch('tasks.Component.Buy.buy.Timer', return_value=timer), \
+        with patch('tasks.Component.Buy.buy.Timer', side_effect=make_timer), \
                 patch('tasks.Component.Buy.buy.time.sleep'):
             self.assertTrue(Buy.buy_more(task, start_click=object(), number=number))
         return device, add_clicks

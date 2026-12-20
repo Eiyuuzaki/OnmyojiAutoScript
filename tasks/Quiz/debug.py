@@ -31,7 +31,6 @@ class Debugger:
         with lock:
             with open(file, 'a', encoding='utf-8') as f:
                 f.write(line)
-                f.flush()
 
     def close_fn(self):
         return

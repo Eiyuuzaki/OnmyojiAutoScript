@@ -2,7 +2,8 @@
 # @author runhey
 # github https://github.com/runhey
 from datetime import datetime, timedelta
-from module.exception import TaskEnd
+from module.exception import TaskEnd, GameStuckError
+from module.base.timer import Timer
 from module.logger import logger
 from random import choice
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
@@ -34,11 +35,14 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, GoryouRealmAssets):
         goryou_class = con.goryou_config.goryou_class
         if goryou_class == GoryouClass.RANDOM:
             goryou_class = choice(list(match_click.keys()))
+        enter_timer = Timer(120).start()
         while 1:
             self.screenshot()
             if self.appear(self.I_GR_FIRE):
                 logger.info('Enter GoryouRealm')
                 break
+            if enter_timer.reached():
+                raise GameStuckError('GoryouRealm: timeout entering realm page')
             if self.click(match_click[goryou_class], interval=1):
                 continue
         self.check_lock(con.general_battle_config.lock_team_enable, self.I_GR_LOCK, self.I_GR_UNLOCK)
@@ -55,18 +59,40 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, GoryouRealmAssets):
             if datetime.now() - self.start_time >= self.limit_time:
                 logger.info('GoryouRealm time limit out')
                 break
+            # 门票 OCR 失败也返回 0（Digit 契约），连续 3 次读到 0 才认定门票耗尽
             ticket = self.O_GR_TICKET.ocr(self.device.image)
             if ticket == 0:
-                break
+                zero_count = 1
+                while zero_count < 3:
+                    self.screenshot()
+                    if self.O_GR_TICKET.ocr(self.device.image) != 0:
+                        break
+                    zero_count += 1
+                if zero_count >= 3:
+                    logger.info('GoryouRealm ticket exhausted')
+                    break
+                logger.warning('GoryouRealm ticket OCR read 0 once, treat as OCR failure and continue')
+                continue
 
-            # 点击挑战
+            # 点击挑战：按钮连续 3 帧消失才认定已进入战斗，避免单帧漏检/弹窗误判
+            challenge_timer = Timer(60).start()
+            disappear_count = 0
+            clicked = False
             while 1:
                 self.screenshot()
+                if challenge_timer.reached():
+                    raise GameStuckError('GoryouRealm: timeout clicking challenge button')
                 if self.appear_then_click(self.I_GR_FIRE, interval=1):
-                    pass
-                if not self.appear(self.I_GR_FIRE):
-                    self.run_general_battle(config=con.general_battle_config)
-                    break
+                    clicked = True
+                    disappear_count = 0
+                    continue
+                if clicked and not self.appear(self.I_GR_FIRE):
+                    disappear_count += 1
+                    if disappear_count >= 3:
+                        self.run_general_battle(config=con.general_battle_config)
+                        break
+                else:
+                    disappear_count = 0
 
 
         self.ui_click(self.I_UI_BACK_YELLOW, self.I_CHECK_EXPLORATION)

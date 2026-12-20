@@ -2,7 +2,7 @@
 # @author runhey
 # github https://github.com/runhey
 from datetime import time, timedelta
-from pydantic import BaseModel, Field, validator, field_validator, model_validator
+from pydantic import Field, validator, model_validator
 from enum import Enum
 
 from module.logger import logger
@@ -19,10 +19,12 @@ class ApMode(str, Enum):
 class GeneralClimb(ConfigBase):
     limit_time: Time = Field(default=Time(minute=30), description='限制爬塔运行总时间')
     # boss_limit_time: Time = Field(default=Time(minute=5), description='boss单局限制时间')
-    pass_limit: int = Field(default=50, description='门票爬塔的最大次数')
-    ap_limit: int = Field(default=300, description='体力爬塔的最大次数')
-    boss_limit: int = Field(default=20, description='boss战爬塔的最大次数')
-    ap100_limit: int = Field(default=20, description='100体爬塔的最大次数')
+    # ge=0: negative limits are meaningless; 0 keeps the established
+    # "immediately reached" semantics (skip this climb type).
+    pass_limit: int = Field(default=50, ge=0, description='门票爬塔的最大次数')
+    ap_limit: int = Field(default=300, ge=0, description='体力爬塔的最大次数')
+    boss_limit: int = Field(default=20, ge=0, description='boss战爬塔的最大次数')
+    ap100_limit: int = Field(default=20, ge=0, description='100体爬塔的最大次数')
     run_sequence: str = Field(default='pass,ap100,boss,ap',
                               description='运行爬塔顺序(pass:门票,ap100:100体,boss:boss战,ap:体力)\n英文逗号分隔,从左到右运行,可自定义执行顺序\n例如:pass,ap100,boss,ap就是门票->100体->boss战->体力')
     # # 门票爬塔buff
@@ -65,14 +67,14 @@ class GeneralClimb(ConfigBase):
             return limit_time
         return default
 
-    # @model_validator(mode='after')
+    @model_validator(mode='after')
     def valid_run_sequence(self):
         if not self.run_sequence or not self.run_sequence.strip():
             raise ValueError('run sequence cannot be empty')
         sequence_list = [climb_type.strip() for climb_type in self.run_sequence.split(',')]
         if not sequence_list or len(sequence_list) < 1:
             raise ValueError('run sequence cannot be empty')
-        label_set = {field.replace('_limit', '') for field in self.model_fields if field.endswith('_limit')}
+        label_set = {field.replace('_limit', '') for field in type(self).model_fields if field.endswith('_limit')}
         for climb_type in sequence_list:
             if climb_type not in label_set:
                 raise ValueError(f'run sequence can only be one of {", ".join(label_set)}, now is {climb_type}')

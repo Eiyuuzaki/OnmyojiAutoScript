@@ -5,14 +5,11 @@
 from functools import wraps
 import zerorpc
 import zmq
-import msgpack
-import random
 import re
 import cv2
 import time
 import os
 import inflection
-import asyncio
 import json
 
 from datetime import date
@@ -34,7 +31,6 @@ from module.config.anti_ban import AntiBanGuard
 from module.device.device import Device
 from module.device.env import IS_WINDOWS
 from module.base.utils import load_module
-from module.base.decorator import del_cached_property
 from module.logger import logger
 from module.exception import *
 from module.server.i18n import I18n
@@ -58,6 +54,10 @@ class Script:
         # Failure count of tasks
         # Key: str, task name, value: int, failure count
         self.failure_record = {}
+        self._stop_event = threading.Event()
+        self.scheduler_state = 'stopped'
+        self.last_error = None
+        self._guard_failures = 0
         # 运行loop的线程
         self.loop_thread: Thread = None
         # 跨进程排队管理器（仅在 queue_mode=True 时初始化）
@@ -72,10 +72,10 @@ class Script:
             return config
         except RequestHumanTakeover:
             logger.critical('Request human takeover')
-            exit(1)
+            raise
         except Exception as e:
             logger.exception(e)
-            exit(1)
+            raise
 
     @cached_property
     def device(self) -> "Device":
@@ -85,10 +85,22 @@ class Script:
             return device
         except RequestHumanTakeover:
             logger.critical('Request human takeover')
-            exit(1)
+            raise
         except Exception as e:
             logger.exception(e)
-            exit(1)
+            raise
+
+    def _reload_config(self) -> None:
+        # 失效 config 缓存时同步设备持有的配置，避免任务读新配置而设备用旧配置
+        self.__dict__.pop('config', None)
+        device = self.__dict__.get('device')
+        if device is not None:
+            try:
+                device.config = self.config
+            except Exception:
+                # 同步失败时禁止继续复用持有旧配置的设备
+                self.__dict__.pop('device', None)
+                raise
 
     @cached_property
     def checker(self):
@@ -119,14 +131,16 @@ class Script:
                 image_time = datetime.strftime(data['time'], '%Y-%m-%d_%H-%M-%S-%f')
                 image = handle_sensitive_image(data['image'])
                 save_image(image, f'{folder}/{image_time}.png')
+            from collections import deque
             with open(logger.log_file, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
+                # 只保留尾部一万行，避免大日志全量读入内存
+                lines = list(deque(f, maxlen=10000))
                 start = 0
                 for index, line in enumerate(lines):
                     line = line.strip(' \r\t\n')
                     if re.match('^═{15,}$', line):
                         start = index
-                lines = lines[start - 2:]
+                lines = lines[max(0, start - 2):]
                 lines = handle_sensitive_logs(lines)
             with open(f'{folder}/log.txt', 'w', encoding='utf-8') as f:
                 f.writelines(lines)
@@ -141,7 +155,13 @@ class Script:
             self.server.bind(f'tcp://127.0.0.1:{port}')
             return port
         except zmq.error.ZMQError:
-            logger.error(f"Ocr server cannot bind on port {port}")
+            logger.exception(f"Script RPC server cannot bind on port {port}")
+            try:
+                self.server.close()
+            except Exception:
+                logger.exception('关闭绑定失败的 RPC 服务失败')
+            finally:
+                self.server = None
             return None
 
     def run_server(self) -> None:
@@ -149,6 +169,9 @@ class Script:
         启动zerorpc服务
         :return:
         """
+        if self.server is None:
+            logger.error('RPC 服务未初始化（绑定失败），无法启动')
+            return
         self.server.run()
 
     def gui_args(self, task: str) -> str:
@@ -269,7 +292,7 @@ class Script:
         """
         result = {}
         for key, value in self.config.model.dict().items():
-            if isinstance(value, str):
+            if not isinstance(value, dict):
                 continue
             if key == "restart":
                 continue
@@ -277,8 +300,10 @@ class Script:
                 continue
 
             scheduler = value["scheduler"]
-            item = {"enable": scheduler["enable"],
-                    "next_run": str(scheduler["next_run"])}
+            if not isinstance(scheduler, dict):
+                continue
+            item = {"enable": scheduler.get("enable", False),
+                    "next_run": str(scheduler.get("next_run", ""))}
             key = self.config.model.type(key)
             result[key] = item
         return json.dumps(result)
@@ -286,6 +311,9 @@ class Script:
     def _release_token_before_wait(func):
         @wraps(func)
         def wrapper(self, future):
+            stop_event = getattr(self, '_stop_event', None)
+            if stop_event is not None and stop_event.is_set():
+                return False
             if self.instance_guard and self.instance_guard.should_release(
                 pending_task=self.config.pending_task,
                 waiting_task=self.config.waiting_task,
@@ -306,18 +334,24 @@ class Script:
         Returns:
             bool: True if wait finished, False if config changed.
         """
+        stop_event = getattr(self, '_stop_event', None)
         future = future + timedelta(seconds=1)
+        if stop_event is not None and stop_event.is_set():
+            return False
+        # 单调时钟上限，避免系统时间回拨导致等待无限延长
+        deadline = time.monotonic() + max(0.0, (future - datetime.now()).total_seconds())
         self.config.start_watching()
-        while 1:
-            if datetime.now() > future:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return False
+            remaining = min(
+                (future - datetime.now()).total_seconds(),
+                deadline - time.monotonic()
+            )
+            if remaining <= 0:
                 return True
-            # if self.stop_event is not None:
-            #     if self.stop_event.is_set():
-            #         logger.info("Update event detected")
-            #         logger.info(f"[{self.config_name}] exited. Reason: Update")
-            #         exit(0)
-
-            time.sleep(5)
+            if stop_event is not None and stop_event.wait(min(5.0, remaining)):
+                return False
 
             # task_call 自身写配置不改变 mtime，需要主动刷新调度器。
             self.config.update_scheduler()
@@ -335,24 +369,29 @@ class Script:
         :return:
         """
         while True:
+            if self._stop_event.is_set():
+                raise RequestHumanTakeover('调度器已收到停止请求')
             task = self.config.get_next()
+            if task is None:
+                raise RequestHumanTakeover('无可用任务')
             self.config.task = task
             if self.state_queue:
                 self.state_queue.put({"schedule": self.config.get_schedule_data()})
             now = datetime.now()
             antiban_wake = self.anti_ban_guard.wake_time(now, self.config.script.anti_ban)
+            effective_next_run = task.next_run
             if antiban_wake is not None:
-                task.next_run = max(task.next_run, antiban_wake)
+                effective_next_run = max(effective_next_run, antiban_wake)
             if not self._try_acquire_queue_token():
-                del_cached_property(self, "config")
+                self._reload_config()
                 continue
             # 任务时间到了返回任务名称
-            if task.next_run <= now:
+            if effective_next_run <= now:
                 return task.command
             # 根据策略执行等待逻辑
-            if not self._handle_wait_during_idle(task.next_run):
+            if not self._handle_wait_during_idle(effective_next_run):
                 # 若等待被打断, 则刷新配置
-                del_cached_property(self, "config")
+                self._reload_config()
 
     def _try_acquire_queue_token(self) -> bool:
         """
@@ -364,6 +403,10 @@ class Script:
             True: 获取得执行权，可以执行任务
             False: 等待被配置变更打断，调用方应重新加载配置后重试
         """
+        if self._stop_event.is_set():
+            return False
+        # 单次排队最多等待一小时，超时后由调用方重新评估配置
+        deadline = time.monotonic() + 3600.0
         # 是否开启排队模式
         if not self.config.script.optimization.queue_mode:
             if self.instance_guard:
@@ -376,9 +419,20 @@ class Script:
             try:
                 self.instance_guard = InstanceGuard(self.config_name)
                 logger.info(f"[Queue] Queue mode enabled for '{self.config_name}'")
+                self._guard_failures = 0
             except Exception:
+                # 排队管理器不可用时禁止绕过排队执行，退避后由调用方重试
                 self.instance_guard = None
-                return True
+                self._guard_failures += 1
+                logger.exception(
+                    f"[Queue] '{self.config_name}' 排队管理器初始化失败"
+                    f"（第 {self._guard_failures} 次），暂停执行等待重试")
+                if self._guard_failures >= 5:
+                    # 连续失败升级为调度停止+通知，避免静默停摆无人察觉
+                    self._stop_with_error('排队管理器初始化连续失败 5 次，调度停止')
+                    return False
+                self._stop_event.wait(min(60.0, 5.0 * self._guard_failures))
+                return False
 
         # 尝试获取执行权
         if self.instance_guard.try_acquire():
@@ -394,10 +448,18 @@ class Script:
                 self._emulator_down = True
                 logger.info(f"[Queue] Emulator closed during queue wait")
             except Exception:
-                pass
+                logger.exception("[Queue] 关闭模拟器失败，继续排队等待")
         self.config.start_watching()
+        next_heartbeat = time.monotonic() + 30.0
         while True:
-            time.sleep(30)
+            if self._stop_event.is_set():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning(f"[Queue] '{self.config_name}' 等待执行权超过一小时，重新评估配置")
+                return False
+            if self._stop_event.wait(min(5.0, remaining)):
+                return False
 
             if self.config.should_reload():
                 logger.info(f"[Queue] Config changed, re-evaluating")
@@ -405,6 +467,11 @@ class Script:
 
             if self.instance_guard.try_acquire():
                 return True
+
+            now = time.monotonic()
+            if now >= next_heartbeat:
+                logger.info(f"[Queue] '{self.config_name}' 仍在等待执行权")
+                next_heartbeat = now + 30.0
 
     def _handle_wait_during_idle(self, next_run: datetime) -> bool:
         """
@@ -535,16 +602,20 @@ class Script:
         return self.wait_until(next_run)
 
     def exception_handler(self, e: Exception, command: str) -> None:
-        # 处理御魂溢出
-        from tasks.Utils.post_diagnotor import PostDiagnotor, AnalyzeType
-        image = getattr(self.device, 'image', None)
-        # image为None则不做处理
-        if image is None:
-            return
-        analyse_type = PostDiagnotor().handle(e=e, command=command, image=image)
-        if analyse_type == AnalyzeType.SoulOverflow:
-            self.config.task_call('SoulsTidy')
-            time.sleep(1)
+        # 诊断失败不能中断调用方后续的重启、通知等恢复动作
+        try:
+            # 处理御魂溢出
+            from tasks.Utils.post_diagnotor import PostDiagnotor, AnalyzeType
+            image = getattr(self.device, 'image', None)
+            # image为None则不做处理
+            if image is None:
+                return
+            analyse_type = PostDiagnotor().handle(e=e, command=command, image=image)
+            if analyse_type == AnalyzeType.SoulOverflow:
+                self.config.task_call('SoulsTidy')
+                self._stop_event.wait(1)
+        except Exception:
+            logger.exception(f'任务 {command} 的异常诊断失败，继续执行恢复流程')
 
     def _hold_for_network(self, command: str) -> bool:
         """
@@ -588,6 +659,28 @@ class Script:
         """
         if command == 'start' or command == 'goto_main':
             logger.error(f'Invalid command `{command}`')
+            return False
+
+        # 仅允许 tasks 下合法任务目录，解析后校验边界，拒绝 ../ 等逃逸
+        if not isinstance(command, str) or re.fullmatch(r'[A-Za-z0-9_]+', command) is None:
+            logger.error(f'Invalid command `{command}`')
+            return False
+        try:
+            tasks_root = (Path.cwd() / 'tasks').resolve()
+            task_dir = (tasks_root / command).resolve()
+            module_file = (task_dir / 'script_task.py').resolve()
+            task_dir.relative_to(tasks_root)
+            module_file.relative_to(tasks_root)
+            if (task_dir.parent != tasks_root
+                    or module_file.parent != task_dir
+                    or not task_dir.is_dir()
+                    or not module_file.is_file()):
+                logger.error(f'Invalid task path for command `{command}`')
+                return False
+            module_path = str(module_file)
+        except (OSError, RuntimeError, ValueError):
+            logger.exception(f'Invalid task path for command `{command}`')
+            return False
 
         if not self._try_acquire_queue_token():
             return False
@@ -605,12 +698,12 @@ class Script:
         try:
             self.device.screenshot()
             module_name = 'script_task'
-            module_path = str(Path.cwd() / 'tasks' / command / (module_name+'.py'))
             logger.info(f'module_path: {module_path}, module_name: {module_name}')
             task_module = load_module(module_name, module_path)
             task_module.ScriptTask(config=self.config, device=self.device).run()
-        except TaskEnd:
             return True
+        except TaskEnd as e:
+            return getattr(e, 'success', True)
         except GameNotRunningError as e:
             logger.warning(e)
             self.exception_handler(e=e, command=command)
@@ -649,26 +742,80 @@ class Script:
             logger.critical(e)
             self.exception_handler(e=e, command=command)
             logger.critical('This is likely to be a mistake of developers, but sometimes just random issues')
-            self.config.notifier.push(title=f'{I18n.trans_zh_cn(command)}{command}', content=f"<{self.config_name}> ScriptError")
-            exit(1)
+            self._stop_with_error(f'{command}: ScriptError: {e}')
+            return False
         except RequestHumanTakeover as e:
             logger.critical(e)
             self.exception_handler(e=e, command=command)
             if self._hold_for_network(command):
                 return False
             logger.critical('Request human takeover')
-            self.config.notifier.push(title=f'{I18n.trans_zh_cn(command)}{command}', content=f"<{self.config_name}> RequestHumanTakeover")
-            exit(1)
+            self._stop_with_error(f'{command}: RequestHumanTakeover: {e}')
+            return False
         except Exception as e:
             logger.exception(e)
             self.exception_handler(e=e, command=command)
-            self.save_error_log()
+            try:
+                self.save_error_log()
+            except Exception:
+                logger.exception('保存错误日志失败')
             if self._hold_for_network(command):
                 return False
-            self.config.notifier.push(title=f'{I18n.trans_zh_cn(command)}{command}', content=f"<{self.config_name}> Exception occured")
-            exit(1)
+            self._stop_with_error(f'{command}: {type(e).__name__}: {e}')
+            return False
+
+    def _stop_with_error(self, message: str) -> None:
+        # 置停止状态并通知，通知失败也不能影响调度器退出
+        self.last_error = message
+        self.scheduler_state = 'error'
+        self._stop_event.set()
+        logger.critical(f'[{self.config_name}] 调度器已停止：{message}')
+        try:
+            self.config.notifier.push(
+                title=f'{self.config_name} 调度器异常停止',
+                content=f'<{self.config_name}> {message}'
+            )
+        except Exception:
+            logger.exception('发送调度器停止通知失败，请人工检查')
 
     def loop(self):
+        # 调度线程入口：捕获一切异常，禁止子线程静默死亡
+        if self._stop_event.is_set():
+            logger.info(f'[{self.config_name}] 已收到停止请求，跳过调度')
+            return
+        self.scheduler_state = 'running'
+        self.last_error = None
+        try:
+            self._loop_impl()
+        except RequestHumanTakeover as e:
+            if self._stop_event.is_set():
+                logger.info(f'[{self.config_name}] 调度已停止')
+            else:
+                logger.exception(e)
+                self._stop_with_error(f'RequestHumanTakeover: {e}')
+        except Exception as e:
+            logger.exception(e)
+            if not self._stop_event.is_set():
+                self._stop_with_error(f'{type(e).__name__}: {e}')
+        finally:
+            self._stop_event.set()
+            if self.scheduler_state != 'error':
+                self.scheduler_state = 'stopped'
+            try:
+                config = self.__dict__.get('config')
+                if config is not None:
+                    config.model.running_task = ''
+            except Exception:
+                logger.exception('清理当前任务状态失败')
+            try:
+                if self.instance_guard is not None:
+                    self.instance_guard.remove_from_queue()
+                    self.instance_guard = None
+            except Exception:
+                logger.exception('释放排队执行权失败')
+            logger.info(f'[{self.config_name}] 调度线程结束，状态：{self.scheduler_state}')
+
+    def _loop_impl(self):
         """
         Main loop of scheduler.
         :return:
@@ -689,11 +836,11 @@ class Script:
                 logger.info('script.device.handle 未配置，跳过模拟器窗口前置')
             elif self.config.script.device.emulator_window_minimize:
                 minimize_by_name(target_window_name)
-                logger.info(f'重新显示: {target_window_name}')
+                logger.info(f'最小化窗口: {target_window_name}')
             else:
                 show_window_by_name(target_window_name)
                 
-        while 1:
+        while not self._stop_event.is_set():
             if date.today() > start_day:
                 with _log_switch_lock:
                     logger.set_file_logger(self.config_name, do_cleanup=True)
@@ -722,7 +869,7 @@ class Script:
             if self.is_first_task and task == 'Restart':
                 logger.info('Skip task `Restart` at scheduler start')
                 self.config.task_delay(task='Restart', success=True, server=True)
-                del_cached_property(self, 'config')
+                self._reload_config()
                 continue
 
             if self._emulator_down:
@@ -761,22 +908,23 @@ class Script:
                 logger.critical("Possible reason #2: There is a problem with this task. "
                                 "Please contact developers or try to fix it yourself.")
                 logger.critical('Request human takeover')
-                # 添加失败三次的推送通知
-                self.config.notifier.push(
-                    title=f'{I18n.trans_zh_cn(task)}{task}',
-                    content=f"<{self.config_name}> 任务连续失败三次，请上线查看"
-                )
-                # 关闭模拟器
-                if self.config.script.error.error_repeated:
-                    self.device.emulator_stop()
-                exit(1)
+                self._stop_with_error(f'任务 {task} 连续失败三次，请上线查看')
+                # 关闭模拟器失败也不能阻止停止状态生效
+                try:
+                    if self.config.script.error.error_repeated:
+                        self.device.emulator_stop()
+                except Exception:
+                    logger.exception('连续失败后关闭模拟器失败')
+                break
 
+            if self._stop_event.is_set():
+                break
             if success:
-                del_cached_property(self, 'config')
+                self._reload_config()
                 continue
             elif self.config.script.error.handle_error:
                 # self.config.task_delay(success=False)
-                del_cached_property(self, 'config')
+                self._reload_config()
                 # self.checker.check_now()
                 continue
             else:
@@ -787,9 +935,14 @@ class Script:
         创建一个线程，运行loop
         :return:
         """
-        if self.loop_thread is None:
+        if self.loop_thread is None or not self.loop_thread.is_alive():
+            self._stop_event.clear()
             self.loop_thread = Thread(target=self.loop, name='Script_loop')
             self.loop_thread.start()
+
+    def stop_loop(self) -> None:
+        # 唤醒可取消的等待，由调度线程统一清理资源
+        self._stop_event.set()
 
 
 if __name__ == "__main__":

@@ -11,7 +11,6 @@ from module.atom.click import RuleClick
 
 from module.base.timer import Timer
 from module.atom.image_grid import ImageGrid
-from module.atom.image import RuleImage
 from module.base.utils import point2str
 from module.logger import logger
 from module.exception import TaskEnd, GameStuckError
@@ -19,7 +18,6 @@ from module.exception import TaskEnd, GameStuckError
 from tasks.KekkaiUtilize.script_task import ScriptTask as KU
 from tasks.KekkaiUtilize.utils import CardClass
 from tasks.KekkaiActivation.assets import KekkaiActivationAssets
-from tasks.KekkaiActivation.utils import parse_rule
 from tasks.KekkaiActivation.config import ActivationConfig
 from tasks.Utils.config_enum import ShikigamiClass
 from tasks.GameUi.page import page_main, page_guild
@@ -44,7 +42,10 @@ class ScriptTask(KU, KekkaiActivationAssets):
         self.harvest_card()
         # 开始挂卡
         self.run_activation(con)
+        close_timeout = Timer(60).start()
         while 1:
+            if close_timeout.reached():
+                raise GameStuckError('Timed out closing card page')
             # 关闭到结界界面
             self.screenshot()
             if self.appear(self.I_REALM_SHIN):
@@ -107,7 +108,12 @@ class ScriptTask(KU, KekkaiActivationAssets):
         # 太诡异了 为什么有这么长的动画, 那么长的动画先休息一会
         logger.hr('Start activation')
         time.sleep(0.5)
+        # 无进展 300s 判定卡死；选卡/激活成功即重置，总硬上限 900s 兜底
+        activation_timeout = Timer(300).start()
+        hard_timeout = Timer(900).start()
         while 1:
+            if activation_timeout.reached() or hard_timeout.reached():
+                raise GameStuckError('Timed out completing card activation')
             self.screenshot()
             card_status = self.check_card_status()
             card_effect = self.check_card_effect()
@@ -131,7 +137,10 @@ class ScriptTask(KU, KekkaiActivationAssets):
             # 如果已经选中这张卡了， 那就激活这张卡
             if card_status and not card_effect:
                 logger.info('Card is selected but not using')
+                activate_ui_timeout = Timer(60).start()
                 while 1:
+                    if activate_ui_timeout.reached():
+                        raise GameStuckError('Timed out activating selected card')
                     self.screenshot()
                     if self.appear(self.I_A_INVITE, threshold=0.8):
                         logger.info('Card is activated')
@@ -147,13 +156,17 @@ class ScriptTask(KU, KekkaiActivationAssets):
             if not card_status and not card_effect:
                 logger.info('Card is not selected also not using')
                 self.screening_card(_config.card_type)
+                activation_timeout.reset()
 
     def goto_cards(self):
         """
         寮结界,前往挂卡界面
         :return:
         """
+        cards_timeout = Timer(60).start()
         while 1:
+            if cards_timeout.reached():
+                raise GameStuckError('Timed out entering card page')
             self.screenshot()
 
             if self.appear(self.I_A_CHECK_CARD):
@@ -187,7 +200,10 @@ class ScriptTask(KU, KekkaiActivationAssets):
         elif self.appear(self.I_A_ACTIVATE_YELLOW):
             return False
         logger.info('Unknown card effect')
+        effect_timeout = Timer(60).start()
         while 1:
+            if effect_timeout.reached():
+                raise GameStuckError('Timed out determining card effect')
             self.screenshot()
             if self.appear(self.I_A_INVITE, threshold=0.7):
                 return True
@@ -196,13 +212,13 @@ class ScriptTask(KU, KekkaiActivationAssets):
             elif self.appear(self.I_A_ACTIVATE_GRAY):
                 return False
 
-    def ocr_time(self, screenshot=False) -> timedelta or None:
+    def ocr_time(self, screenshot=False) -> timedelta:
         if screenshot:
             self.screenshot()
         delta = self.O_CARD_ALL_TIME.ocr_duration(self.device.image)
         if not isinstance(delta, timedelta):
             logger.warning('OCR error')
-            return None
+            raise GameStuckError('Failed to OCR remaining card time')
         if delta == timedelta(0):
             logger.error('The remaining time detected for this card is 0')
             logger.error('This may be due to the fact that the card has not yet been collected')
@@ -226,7 +242,10 @@ class ScriptTask(KU, KekkaiActivationAssets):
             self.push_notify(content='Unknown card rule')
             return
 
+        class_menu_timeout = Timer(60).start()
         while 1:
+            if class_menu_timeout.reached():
+                raise GameStuckError('Timed out opening card class menu')
             self.screenshot()
 
             if self.appear(target_class):
@@ -237,7 +256,10 @@ class ScriptTask(KU, KekkaiActivationAssets):
             if self.click(self.C_A_SELECT_CARD_LIST, interval=2.5):
                 continue
         logger.info('Appear card class: {}'.format(card_class))
+        class_select_timeout = Timer(60).start()
         while 1:
+            if class_select_timeout.reached():
+                raise GameStuckError('Timed out selecting card class')
             self.screenshot()
             if not self.appear(target_class):
                 break
@@ -246,14 +268,20 @@ class ScriptTask(KU, KekkaiActivationAssets):
         logger.info('Selected card class: {}'.format(card_class))
 
         # 找最优卡
+        optimal_card_timeout = Timer(300).start()
         while 1:
+            if optimal_card_timeout.reached():
+                raise GameStuckError('Timed out finding an optimal card')
             self.screenshot()
             target = self.check_card_num()
             if target is None:
                 # 未发现卡，处理逻辑
                 self._card_not_found()
             if self.appear(self.I_A_EMPTY):
+                placement_timeout = Timer(60).start()
                 while 1:
+                    if placement_timeout.reached():
+                        raise GameStuckError('Timed out placing selected card')
                     self.screenshot()
                     if not self.appear(self.I_A_EMPTY):
                         self.config.kekkai_activation.activation_config.card_not_found_count = 0
@@ -380,7 +408,10 @@ class ScriptTask(KU, KekkaiActivationAssets):
             self.set_shikigami(shikigami_order=7, stop_image=self.I_RS_NO_ADD)
 
         # 回到结界界面
+        realm_return_timeout = Timer(60).start()
         while 1:
+            if realm_return_timeout.reached():
+                raise GameStuckError('Timed out returning to realm page')
             self.screenshot()
 
             if self.appear(self.I_REALM_SHIN) and self.appear_multi_scale(self.I_SHI_GROWN):
@@ -425,7 +456,6 @@ class ScriptTask(KU, KekkaiActivationAssets):
 if __name__ == "__main__":
     from module.config.config import Config
     from module.device.device import Device
-    import cv2
 
     c = Config('oas1')
     d = Device(c)

@@ -38,14 +38,14 @@ class Consignment(Buy, MallNavbar):
             logger.warning('Consignment money is not enough')
             return
         remain_number = self.O_CON_NUMBER.ocr(self.device.image)
-        if remain_number == 0:
-            logger.warning('Consignment number is 0')
+        if not isinstance(remain_number, int) or remain_number <= 0:
+            logger.warning(f'Consignment number is {remain_number}')
             return
-        if remain_number == 10:
-            self.buy_more(self.I_CON_TICKET)
+        # buy_one 的第二参数是确认图规则，不能传数量；按剩余数量走 buy_more
+        if self.buy_more(self.I_CON_TICKET, remain_number):
+            logger.info('Consignment buy_sale_ticket is success')
         else:
-            self.buy_one(self.I_CON_TICKET, remain_number)
-        logger.info('Consignment buy_sale_ticket is success')
+            logger.warning('Consignment buy_sale_ticket failed')
 
 
 

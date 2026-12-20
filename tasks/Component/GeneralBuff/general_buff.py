@@ -3,12 +3,11 @@
 # github https://github.com/runhey
 import time
 
-import cv2
-import numpy as np
-
 from tasks.Component.GeneralBuff.assets import GeneralBuffAssets
 from module.atom.ocr import RuleOcr
 from module.atom.image import RuleImage
+from module.base.timer import Timer
+from module.exception import GameStuckError
 from tasks.base_task import BaseTask
 from module.logger import logger
 
@@ -21,18 +20,24 @@ class GeneralBuff(BaseTask, GeneralBuffAssets):
         :return:
         """
         logger.info('Open buff')
+        open_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if self.appear(self.I_CLOUD):
                 break
+            if open_timer.reached():
+                raise GameStuckError('Open buff timeout')
             if self.appear_then_click(self.I_BUFF_1, interval=2):
                 continue
 
         check_image = self.I_AWAKE
+        check_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if self.appear(check_image):
                 break
+            if check_timer.reached():
+                raise GameStuckError('Open buff: wait awake buff timeout')
 
             self.swipe(self.S_BUFF_UP, interval=2)
 
@@ -42,10 +47,13 @@ class GeneralBuff(BaseTask, GeneralBuffAssets):
         :return:
         """
         logger.info('Close buff')
+        close_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if not self.appear(self.I_CLOUD):
                 break
+            if close_timer.reached():
+                raise GameStuckError('Close buff timeout')
             if self.appear_then_click(self.I_BUFF_1, interval=2):
                 continue
 
@@ -61,7 +69,8 @@ class GeneralBuff(BaseTask, GeneralBuffAssets):
         self.reject_invite()
         self.screenshot()
         area = buff.ocr(self.device.image)
-        if area == tuple([432.0, 143.0, 325.0, 21.0]):
+        # RuleOcr Full 模式无结果时返回 (0, 0, 0, 0)
+        if area is None or tuple(area) == (0, 0, 0, 0):
             logger.info(f'No {buff.name} buff')
             return None
 
@@ -81,6 +90,18 @@ class GeneralBuff(BaseTask, GeneralBuffAssets):
         self.I_OPEN_YELLOW.roi_back = list(area)  # 动态设置roi
         self.I_CLOSE_RED.roi_back = list(area)
 
+    def save_switch_area(self) -> tuple:
+        """
+        保存开关规则的原始 roi_back。I_OPEN_YELLOW/I_CLOSE_RED 是共享资产对象，
+        动态改写后必须在操作结束时恢复，避免后续任务继续用旧区域匹配。
+        """
+        return list(self.I_OPEN_YELLOW.roi_back), list(self.I_CLOSE_RED.roi_back)
+
+    def restore_switch_area(self, saved: tuple):
+        open_roi, close_roi = saved
+        self.I_OPEN_YELLOW.roi_back = list(open_roi)
+        self.I_CLOSE_RED.roi_back = list(close_roi)
+
     def gold_50(self, is_open: bool = True):
         """
         金币50buff
@@ -93,13 +114,17 @@ class GeneralBuff(BaseTask, GeneralBuffAssets):
         if not area:
             logger.warning('No gold 50 buff')
             return None
-        self.set_switch_area(area)
-        if is_open:
-            if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=10):
-                logger.warning('Open gold 50 buff failed')
-        else:
-            if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=10):
-                logger.warning('Close gold 50 buff failed')
+        saved = self.save_switch_area()
+        try:
+            self.set_switch_area(area)
+            if is_open:
+                if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=10):
+                    logger.warning('Open gold 50 buff failed')
+            else:
+                if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=10):
+                    logger.warning('Close gold 50 buff failed')
+        finally:
+            self.restore_switch_area(saved)
 
     def gold_100(self, is_open: bool = True):
         """
@@ -113,13 +138,17 @@ class GeneralBuff(BaseTask, GeneralBuffAssets):
         if not area:
             logger.warning('No gold 100 buff')
             return None
-        self.set_switch_area(area)
-        if is_open:
-            if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=10):
-                logger.warning('Open gold 100 buff failed')
-        else:
-            if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=10):
-                logger.warning('Close gold 100 buff failed')
+        saved = self.save_switch_area()
+        try:
+            self.set_switch_area(area)
+            if is_open:
+                if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=10):
+                    logger.warning('Open gold 100 buff failed')
+            else:
+                if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=10):
+                    logger.warning('Close gold 100 buff failed')
+        finally:
+            self.restore_switch_area(saved)
 
     def _buff_conflict_toast(self) -> bool:
         """新手超绝加成等冲突提示：暂无法启动同类型加成。"""
@@ -167,18 +196,21 @@ class GeneralBuff(BaseTask, GeneralBuffAssets):
         :return:
         """
         logger.info(f'{"Open" if is_open else "Close"} exp 50 buff')
-        if not self._locate_exp_switch(self.O_EXP_50, 'exp 50'):
-            logger.warning('Skip exp 50 buff (not found or conflict)')
-            return None
-
-        if is_open:
-            if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=6):
-                logger.warning('Open exp 50 buff failed')
-                if self._buff_conflict_toast():
-                    logger.warning('Skip exp 50 due to newbie super buff conflict')
-        else:
-            if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=6):
-                logger.warning('Close exp 50 buff failed')
+        saved = self.save_switch_area()
+        try:
+            if not self._locate_exp_switch(self.O_EXP_50, 'exp 50'):
+                logger.warning('Skip exp 50 buff (not found or conflict)')
+                return None
+            if is_open:
+                if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=6):
+                    logger.warning('Open exp 50 buff failed')
+                    if self._buff_conflict_toast():
+                        logger.warning('Skip exp 50 due to newbie super buff conflict')
+            else:
+                if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=6):
+                    logger.warning('Close exp 50 buff failed')
+        finally:
+            self.restore_switch_area(saved)
 
     def exp_100(self, is_open: bool = True):
         """
@@ -187,18 +219,22 @@ class GeneralBuff(BaseTask, GeneralBuffAssets):
         :return:
         """
         logger.info(f'{"Open" if is_open else "Close"} exp 100 buff')
-        if not self._locate_exp_switch(self.O_EXP_100, 'exp 100'):
-            logger.warning('Skip exp 100 buff (not found or conflict)')
-            return None
+        saved = self.save_switch_area()
+        try:
+            if not self._locate_exp_switch(self.O_EXP_100, 'exp 100'):
+                logger.warning('Skip exp 100 buff (not found or conflict)')
+                return None
+            if is_open:
+                if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=6):
+                    logger.warning('Open exp 100 buff failed')
+                    if self._buff_conflict_toast():
+                        logger.warning('Skip exp 100 due to newbie super buff conflict')
+            else:
+                if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=6):
+                    logger.warning('Close exp 100 buff failed')
+        finally:
+            self.restore_switch_area(saved)
 
-        if is_open:
-            if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=6):
-                logger.warning('Open exp 100 buff failed')
-                if self._buff_conflict_toast():
-                    logger.warning('Skip exp 100 due to newbie super buff conflict')
-        else:
-            if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=6):
-                logger.warning('Close exp 100 buff failed')
 
     def get_area_image(self, target: RuleImage) -> list:
         """
@@ -234,13 +270,17 @@ class GeneralBuff(BaseTask, GeneralBuffAssets):
         if not area:
             logger.warning('No awake buff')
             return None
-        self.set_switch_area(area)
-        if is_open:
-            if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=10):
-                logger.warning('Open awake buff failed')
-        else:
-            if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=10):
-                logger.warning('Close awake buff failed')
+        saved = self.save_switch_area()
+        try:
+            self.set_switch_area(area)
+            if is_open:
+                if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=10):
+                    logger.warning('Open awake buff failed')
+            else:
+                if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=10):
+                    logger.warning('Close awake buff failed')
+        finally:
+            self.restore_switch_area(saved)
 
     def soul(self, is_open: bool = True):
         """
@@ -254,19 +294,27 @@ class GeneralBuff(BaseTask, GeneralBuffAssets):
         if not area:
             logger.warning('No soul buff')
             return None
-        self.set_switch_area(area)
-        if is_open:
-            if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=10):
-                logger.warning('Open soul buff failed')
-        else:
-            if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=10):
-                logger.warning('Close soul buff failed')
+        saved = self.save_switch_area()
+        try:
+            self.set_switch_area(area)
+            if is_open:
+                if not self.ui_click(click=self.I_CLOSE_RED, stop=self.I_OPEN_YELLOW, interval=1, timeout=10):
+                    logger.warning('Open soul buff failed')
+            else:
+                if not self.ui_click(click=self.I_OPEN_YELLOW, stop=self.I_CLOSE_RED, interval=1, timeout=10):
+                    logger.warning('Close soul buff failed')
+        finally:
+            self.restore_switch_area(saved)
 
     def reject_invite(self):
         from tasks.Component.GeneralInvite.assets import GeneralInviteAssets as gia
+        reject_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if not (self.appear(gia.I_I_REJECT_1) or self.appear(gia.I_I_REJECT_2) or self.appear(gia.I_I_REJECT_3)):
+                break
+            if reject_timer.reached():
+                logger.warning('Reject invite timeout, continue')
                 break
             if self.appear(gia.I_I_REJECT_3):
                 self.click(gia.I_I_REJECT_3, 6)

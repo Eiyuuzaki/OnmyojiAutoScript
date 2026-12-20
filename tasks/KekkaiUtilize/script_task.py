@@ -15,7 +15,6 @@ from tasks.GameUi.game_ui import GameUi
 from tasks.Utils.config_enum import ShikigamiClass
 from tasks.KekkaiUtilize.assets import KekkaiUtilizeAssets
 from tasks.KekkaiUtilize.config import UtilizeRule, SelectFriendList
-from tasks.KekkaiUtilize.utils import CardClass, target_to_card_class
 from tasks.Component.ReplaceShikigami.replace_shikigami import ReplaceShikigami
 from tasks.GameUi.page import page_main, page_guild
 from module.base.utils import point2str
@@ -32,6 +31,12 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
     first_utilize = True
 
     def run(self):
+        # 每轮运行重置任务状态，不依赖实例是否被复用
+        self.last_best_index = 99
+        self.utilize_add_count = 0
+        self.ap_max_num = 0
+        self.jade_max_num = 0
+        self.first_utilize = True
         con = self.config.kekkai_utilize.utilize_config
         self.goto_page(page_guild)
 
@@ -55,6 +60,9 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
         raise TaskEnd
 
     def recive_guild_ap_or_assets(self, max_tries: int = 3):
+        if max_tries < 1:
+            logger.warning(f'harvest_guild_max_times={max_tries} 无效，跳过收取寮资金/体力')
+            return
         for i in range(1, max_tries+1):
             self.goto_page(page_guild)
             # 在寮的主界面 检查是否有收取体力或者是收取寮资金
@@ -398,26 +406,6 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
             logger.error('Unknown utilize rule')
             raise ValueError('Unknown utilize rule')
 
-    @cached_property
-    def order_cards(self) -> list[CardClass]:
-        rule = self.config.kekkai_utilize.utilize_config.utilize_rule
-        result = []
-        if rule == UtilizeRule.DEFAULT:
-            result = [CardClass.FISH6, CardClass.TAIKO6, CardClass.FISH5, CardClass.TAIKO5,
-                      CardClass.TAIKO4, CardClass.FISH4, CardClass.TAIKO3, CardClass.FISH3]
-        elif rule == UtilizeRule.FISH:
-            result = [CardClass.FISH6, CardClass.FISH5,
-                      CardClass.TAIKO6, CardClass.TAIKO5, CardClass.FISH4, CardClass.TAIKO4, CardClass.FISH3,
-                      CardClass.TAIKO3]
-        elif rule == UtilizeRule.TAIKO:
-            result = [CardClass.TAIKO6, CardClass.TAIKO5,
-                      CardClass.FISH6, CardClass.FISH5, CardClass.TAIKO4, CardClass.FISH4, CardClass.TAIKO3,
-                      CardClass.FISH3]
-        else:
-            logger.error('Unknown utilize rule')
-            raise ValueError('Unknown utilize rule')
-        return result
-
     def run_utilize(self, friend: SelectFriendList = SelectFriendList.SAME_SERVER,
                     shikigami_class: ShikigamiClass = ShikigamiClass.N,
                     shikigami_order: int = 7):
@@ -502,13 +490,18 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
         self.set_shikigami(shikigami_order, stop_image)
         return True
 
+    # 资源档位与完美阈值集中定义，避免多处数值不一致
+    RESOURCE_PRESETS = {
+        '斗鱼': [151, 143, 134, 126, 101, 84],
+        '太鼓': [76,  76,  67,  67,  59,  50]
+    }
+    RESOURCE_CONFIG = {
+        '斗鱼': {'max': 151, 'record_attr': 'ap_max_num'},
+        '太鼓': {'max': 76, 'record_attr': 'jade_max_num'}
+    }
+
     def _select_optimal_resource_card(self):
         """整合后的智能选卡主逻辑（无嵌套函数版）"""
-        # 类常量声明（需在类中定义）
-        RESOURCE_PRESETS = {
-            '斗鱼': [151, 143, 134, 126, 101, 84],
-            '太鼓': [76,  76,  67,  67,  59,  50]
-        }
         MAX_INDEX = 99
 
         def get_resource_index(resource_name, current_value, preset_values):
@@ -520,44 +513,57 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
             logger.warning(f'⚠️ {resource_name}值[{current_value}]低于所有预设')
             return MAX_INDEX
 
-        while True:
-            self.screenshot()
+        self.screenshot()
 
-            # 第一阶段：初始记录获取
-            if self.ap_max_num == 0 and self.jade_max_num == 0:
-                logger.hr('第一阶段：初始记录获取', 2)
-                if self._current_select_best():
-                    logger.info(f'✅ 完美结界卡确认成功，重置状态')
-                    self.ap_max_num, self.jade_max_num = 0, 0
-                    return True
-                logger.info(f'📝 记录最佳值 | 斗鱼:{self.ap_max_num} 太鼓:{self.jade_max_num}')
-                return False
-
-            logger.hr('第二阶段：资源优先级判断', 2)
-            # 获取双资源档位
-            ap_index = get_resource_index('斗鱼', self.ap_max_num, RESOURCE_PRESETS['斗鱼'])
-            jade_index = get_resource_index('太鼓', self.jade_max_num, RESOURCE_PRESETS['太鼓'])
-
-            # 双资源超限处理
-            if ap_index == MAX_INDEX and jade_index == MAX_INDEX:
-                logger.warning('🔄 斗鱼和太鼓均低于预设，重置初始记录')
-                self.ap_max_num, self.jade_max_num = 0, 0
-                return False
-
-            # 决策优先级
-            res_type, target = ('斗鱼', self.ap_max_num) if ap_index <= jade_index else ('太鼓', self.jade_max_num)
-            logger.info(f'⚖️ 选择{res_type}卡 | 目标: {target}')
-
-            # 第三阶段：执行选卡操作
-            logger.hr('第三阶段：执行选卡操作', 2)
-            if self._current_select_best(res_type, target, selected_card=True):
-                logger.info(f'✅ {res_type}卡确认成功，重置状态')
+        # 第一阶段：初始记录获取
+        if self.ap_max_num == 0 and self.jade_max_num == 0:
+            logger.hr('第一阶段：初始记录获取', 2)
+            if self._current_select_best():
+                logger.info(f'✅ 完美结界卡确认成功，重置状态')
                 self.ap_max_num, self.jade_max_num = 0, 0
                 return True
-            else:
-                logger.warning(f'❌ {res_type}卡确认失败，重置状态')
-                self.ap_max_num, self.jade_max_num = 0, 0
-                return False
+            logger.info(f'📝 记录最佳值 | 斗鱼:{self.ap_max_num} 太鼓:{self.jade_max_num}')
+            return False
+
+        logger.hr('第二阶段：资源优先级判断', 2)
+        # 获取双资源档位
+        ap_index = get_resource_index('斗鱼', self.ap_max_num, self.RESOURCE_PRESETS['斗鱼'])
+        jade_index = get_resource_index('太鼓', self.jade_max_num, self.RESOURCE_PRESETS['太鼓'])
+
+        # 双资源超限处理
+        if ap_index == MAX_INDEX and jade_index == MAX_INDEX:
+            logger.warning('🔄 斗鱼和太鼓均低于预设，重置初始记录')
+            self.ap_max_num, self.jade_max_num = 0, 0
+            return False
+
+        # 决策优先级
+        res_type, target = ('斗鱼', self.ap_max_num) if ap_index <= jade_index else ('太鼓', self.jade_max_num)
+        logger.info(f'⚖️ 选择{res_type}卡 | 目标: {target}')
+
+        # 第三阶段：执行选卡操作
+        logger.hr('第三阶段：执行选卡操作', 2)
+        # 探索阶段已向下滑动到列表深处，确认扫描前先回到列表顶部，
+        # 否则前面记录的最佳卡可能不在后续同方向扫描范围内
+        self._scroll_to_top()
+        if self._current_select_best(res_type, target, selected_card=True):
+            logger.info(f'✅ {res_type}卡确认成功，重置状态')
+            self.ap_max_num, self.jade_max_num = 0, 0
+            return True
+        else:
+            logger.warning(f'❌ {res_type}卡确认失败，重置状态')
+            self.ap_max_num, self.jade_max_num = 0, 0
+            return False
+
+    def _scroll_to_top(self):
+        """反向滑动回到好友列表顶部：画面不再变化或达到上限时停止"""
+        prev_hash = None
+        for _ in range(25):
+            self.perform_swipe_action(reverse=True)
+            self.screenshot()
+            current_hash = hash(self.device.image.tobytes())
+            if current_hash == prev_hash:
+                break
+            prev_hash = current_hash
 
     def _current_select_best(self, best_card_type=None, best_card_num=0, selected_card=False):
         """结界卡选择核心逻辑（集成版）
@@ -571,10 +577,7 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
         :return: 找到符合条件返回True，否则None
         """
         # ============== 配置常量 ==============#
-        RESOURCE_CONFIG = {
-            '斗鱼': {'max': 151, 'record_attr': 'ap_max_num'},
-            '太鼓': {'max': 76, 'record_attr': 'jade_max_num'}
-        }
+        RESOURCE_CONFIG = self.RESOURCE_CONFIG
         MAX_SWIPES = 20  # 最大滑动次数
         CONSEC_MISS = 3  # 允许连续无卡次数
         TIMEOUT = 120  # 操作超时(秒)
@@ -619,10 +622,19 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
 
             # 遍历所有结界卡（已按位置排序）
             for _, _, area in cards:
+                if timer.reached():
+                    logger.warning('⏰ 操作超时，终止流程')
+                    return None
                 # 设置点击区域并获取结界卡详情
                 self.C_SELECT_CARD.roi_front = area
                 self.click(self.C_SELECT_CARD)
-                time.sleep(2)  # 等待结界卡详情加载
+                # 有界等待详情数值出现，替代固定休眠
+                detail_timer = Timer(3).start()
+                while not detail_timer.reached():
+                    self.screenshot()
+                    if self.O_CARD_NUM.ocr(self.device.image):
+                        break
+                    time.sleep(0.3)
 
                 # 解析结界卡类型和数值
                 card_type, card_value = self.check_card_num()
@@ -678,13 +690,15 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
             time.sleep(0.5)
         time.sleep(1)
 
-    def perform_swipe_action(self):
-        """统一滑动操作"""
+    def perform_swipe_action(self, reverse: bool = False):
+        """统一滑动操作；reverse=True 时反向滑动（回列表顶部）"""
         duration = 2
         safe_pos_x = random.randint(340, 600)
         safe_pos_y = random.randint(500, 565)
         p1 = (safe_pos_x, safe_pos_y)
         p2 = (safe_pos_x, safe_pos_y - 416)
+        if reverse:
+            p1, p2 = p2, p1
         logger.info('Swipe %s -> %s, %sS ' % (point2str(*p1), point2str(*p2), duration))
         self.device.swipe_adb(p1, p2, duration=duration)
 
@@ -695,8 +709,11 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
     def check_card_num(self) -> tuple[str, int]:
         """优化版数值提取方法，返回结界卡类型及对应数值"""
         self.screenshot()
-        # OCR识别
+        # OCR识别（Single 模式保证返回 str，失败为 ""）
         raw_text = self.O_CARD_NUM.ocr(self.device.image)
+        if not isinstance(raw_text, str):
+            logger.warning(f'结界卡数值 OCR 返回非字符串: {raw_text!r}')
+            return 'unknown', 0
         # logger.info(f'OCR原始结果: {raw_text}')
 
         # 判断结界卡类型
@@ -709,15 +726,19 @@ class ScriptTask(GameUi, ReplaceShikigami, KekkaiUtilizeAssets):
             # self.push_notify(content=f'结界卡类型识别失败: {raw_text}')
             return 'unknown', 0  # 未知类型返回0
 
-        # 提取纯数字部分（兼容带+号的情况，如+100）
-        cleaned = re.sub(r'[^\d+]', '', raw_text)  # 保留数字和加号
-        match = re.search(r'\d+', cleaned)  # 匹配连续数字
+        # 在原始文本上取第一组连续数字，避免先删分隔符把多个数字字段拼成大数
+        match = re.search(r'\d+', raw_text)
 
         try:
             value = int(match.group()) if match else 0
         except ValueError:
-            logger.warning(f'数值转换异常，清理后文本: {cleaned}')
+            logger.warning(f'数值转换异常，原始文本: {raw_text}')
             value = 0
+
+        # 结界卡资源数值上限远低于此，超限视为 OCR 误读
+        if value > 300:
+            logger.warning(f'结界卡数值异常偏大: {raw_text} -> {value}')
+            return card_type, 0
 
         if value <= 0:
             self.push_notify(content=f'数值异常: {raw_text} -> 解析值: {value}')

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import random
-from module.base.decorator import run_once
 from tasks.Exploration.assets import ExplorationAssets
 from tasks.GlobalGame.assets import GlobalGameAssets
 
@@ -9,9 +8,11 @@ from tasks.GlobalGame.assets import GlobalGameAssets
 
 import heapq
 import inspect
+import math
 import time
 from pathlib import Path
 from time import sleep
+from typing import NoReturn
 
 from module.atom.click import RuleClick
 from module.atom.gif import RuleGif
@@ -25,7 +26,7 @@ from tasks.ActivityShikigami.assets import ActivityShikigamiAssets
 from tasks.GameUi.action import ActionSequence, ConditionalAction
 from tasks.GameUi.assets import GameUiAssets
 from tasks.GameUi.chess_battle import ChessBattleNavigationMixin
-from tasks.GameUi.common import infer_tasks_category_from_parts, infer_tasks_category_from_path
+from tasks.GameUi.common import infer_tasks_category_from_parts, infer_tasks_category_from_path, invoke_task_callable
 from tasks.GameUi.matcher import collect_rule_images
 from tasks.GameUi.page_definition import Page, Transition, sort_pages_by_priority
 from tasks.GameUi.registry import PageRegistry
@@ -63,6 +64,7 @@ class GameUi(ChessBattleNavigationMixin, BaseTask, GameUiAssets):
         """
 
         super().__init__(config, device)
+        self._unknown_page_env_checked = False
         PageRegistry.load_all_pages()
         # 当前任务的导航 session，持有页面快照和运行期状态。
         self.navigator = NavigatorSession(task_category=self._infer_task_category())
@@ -135,13 +137,7 @@ class GameUi(ChessBattleNavigationMixin, BaseTask, GameUiAssets):
             调用结果。
         """
 
-        try:
-            signature = inspect.signature(target)
-        except (TypeError, ValueError):
-            return target(self)
-        if len(signature.parameters) == 0:
-            return target()
-        return target(self)
+        return invoke_task_callable(target, self)
 
     def match_page_once(self, page: Page) -> bool:
         """执行一次页面识别。
@@ -319,11 +315,13 @@ class GameUi(ChessBattleNavigationMixin, BaseTask, GameUiAssets):
                 self._execute_action(item, interval=interval, skip_first_screenshot=(index == 0 and skip_first_screenshot))
                 for index, item in enumerate(action.actions)
             ]
-            if action.success_index < len(results):
+            if -len(results) <= action.success_index < len(results):
                 return results[action.success_index]
             return any(results)
 
         if isinstance(action, (list, tuple)):
+            if not action:
+                return False
             return self._execute_action(
                 ActionSequence(tuple(action)),
                 interval=interval,
@@ -402,7 +400,7 @@ class GameUi(ChessBattleNavigationMixin, BaseTask, GameUiAssets):
         pages[destination.key] = destination
         return pages
 
-    def _build_path(self, current: Page, destination: Page) -> list[Transition]:
+    def _build_path(self, current: Page, destination: Page) -> list[Transition] | None:
         """在允许页面集合内构建最小代价路径。
 
         Args:
@@ -437,7 +435,16 @@ class GameUi(ChessBattleNavigationMixin, BaseTask, GameUiAssets):
                 next_page = transition.destination
                 if next_page.key not in allowed_pages:
                     continue
-                next_cost = cost + next_page.cost + transition.cost + self.navigator.penalty_of(transition)
+                # Dijkstra requires finite non-negative weights. Page and
+                # Transition costs are validated at construction; guard the
+                # session penalty here as well so a bad weight can never
+                # create a negative cycle that spins the queue forever.
+                weight = next_page.cost + transition.cost + self.navigator.penalty_of(transition)
+                if not math.isfinite(weight) or weight < 0:
+                    logger.warning(
+                        f"Skip transition {transition.key} with invalid weight {weight!r}")
+                    continue
+                next_cost = cost + weight
                 if next_cost >= best_cost.get(next_page.key, float("inf")):
                     continue
                 best_cost[next_page.key] = next_cost
@@ -493,7 +500,24 @@ class GameUi(ChessBattleNavigationMixin, BaseTask, GameUiAssets):
             if self.confirm_page(destination, skip_first_screenshot=False):
                 self.navigator.current_page = destination
                 return True
+            sleep(0.1)
         return False
+
+    @staticmethod
+    def _is_valid_fallback_roi(roi_front) -> bool:
+        """保底点击只允许落在有效的小图标区域内，拒绝空/占位/整屏 ROI。"""
+
+        try:
+            x, y, width, height = roi_front
+        except (TypeError, ValueError):
+            return False
+        if width <= 0 or height <= 0 or x < 0 or y < 0:
+            return False
+        if x + width > 1280 or y + height > 720:
+            return False
+        # Town entry icons are small; a near-fullscreen ROI is a
+        # placeholder/check region, not a clickable entry.
+        return width * height <= 1280 * 720 // 4
 
     def _execute_transition(self, transition: Transition) -> bool:
         """执行一条导航边。
@@ -524,6 +548,7 @@ class GameUi(ChessBattleNavigationMixin, BaseTask, GameUiAssets):
             not action_done
             and source.key == "page_town"
             and isinstance(transition.action, (RuleImage, RuleGif))
+            and self._is_valid_fallback_roi(transition.action.roi_front)
             and self.confirm_page(source, skip_first_screenshot=False)
         ):
             x, y, width, height = transition.action.roi_front
@@ -608,8 +633,8 @@ class GameUi(ChessBattleNavigationMixin, BaseTask, GameUiAssets):
         repeated_failure_transition_key: str | None = None,
         repeated_failure_count: int = 0,
         last_repeated_failure_close_result: str | None = None,
-    ) -> None:
-        """输出导航超时诊断日志。
+    ) -> NoReturn:
+        """输出导航超时诊断日志，并抛出 GamePageUnknownError（不会正常返回）。
 
         Args:
             destination: 当前导航目标页面。
@@ -726,23 +751,16 @@ class GameUi(ChessBattleNavigationMixin, BaseTask, GameUiAssets):
                 return True
         self._record_unknown_close_event(f"None")
 
-        @run_once
-        def app_check():
+        # These checks must run once per GameUi instance. Defining
+        # @run_once functions here would recreate the wrapper (and its
+        # has_run flag) on every call, defeating the decorator.
+        if not self._unknown_page_env_checked:
+            self._unknown_page_env_checked = True
             if not self.device.app_is_running():
                 raise GameNotRunningError("Game not running")
-
-        @run_once
-        def minicap_check():
             if self.config.script.device.control_method == "uiautomator2":
                 self.device.uninstall_minicap()
-
-        @run_once
-        def rotation_check():
             self.device.get_orientation()
-
-        app_check()
-        minicap_check()
-        rotation_check()
         return False
 
     def _finalize_arrival(self, destination: Page, confirm_wait: float, start_time: float) -> bool:
@@ -811,6 +829,7 @@ class GameUi(ChessBattleNavigationMixin, BaseTask, GameUiAssets):
                     last_detected_page_key = None
                     reset_repeated_transition_failures()
                 elif progress_timer.reached():
+                    # _log_navigation_timeout raises GamePageUnknownError.
                     self._log_navigation_timeout(
                         destination,
                         last_path_signature=last_progress_signature,
@@ -818,7 +837,6 @@ class GameUi(ChessBattleNavigationMixin, BaseTask, GameUiAssets):
                         repeated_failure_count=repeated_failure_count,
                         last_repeated_failure_close_result=last_repeated_failure_close_result,
                     )
-                    raise GamePageUnknownError(f"Cannot goto page[{destination}]")
                 continue
 
             if current.key != last_detected_page_key:
@@ -881,6 +899,7 @@ class GameUi(ChessBattleNavigationMixin, BaseTask, GameUiAssets):
                 # _execute_transition 的到达等待已对目标页完成两帧确认，直接收尾返回，避免回环重复确认。
                 return self._finalize_arrival(destination, confirm_wait, start_time)
             if progress_timer.reached():
+                # _log_navigation_timeout raises GamePageUnknownError.
                 self._log_navigation_timeout(
                     destination,
                     last_path_signature=last_progress_signature,
@@ -888,4 +907,3 @@ class GameUi(ChessBattleNavigationMixin, BaseTask, GameUiAssets):
                     repeated_failure_count=repeated_failure_count,
                     last_repeated_failure_close_result=last_repeated_failure_close_result,
                 )
-                raise GamePageUnknownError(f"Cannot goto page[{destination}]")

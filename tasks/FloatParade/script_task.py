@@ -1,10 +1,6 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-import time
-
-from pydantic.deprecated import config
-from tasks.GameUi.game_ui import GameUi
 from tasks.GameUi.page import page_main
 from tasks.TalismanPass.assets import TalismanPassAssets
 from tasks.FloatParade.assets import FloatParadeAssets
@@ -81,14 +77,12 @@ class ScriptTask(RightActivity, FloatParadeAssets, TalismanPassAssets):
 
             if self.appear(self.I_FP_GIFT_FLAG1) and self.appear_then_click(match_level[level1], interval=0.8):
                 logger.info(f'Select {level1} reward')
-                if self.appear_then_click(self.I_OVERFLOW_CONFIRME, interval=0.8):
-                    pass
+                self.appear_then_click(self.I_OVERFLOW_CONFIRME, interval=0.8)
                 check_timer.reset()
                 continue
             if self.appear(self.I_FP_GIFT_FLAG2) and self.appear_then_click(match_level[level2], interval=0.8):
                 logger.info(f'Select {level2} reward')
-                if self.appear_then_click(self.I_OVERFLOW_CONFIRME, interval=0.8):
-                    pass
+                self.appear_then_click(self.I_OVERFLOW_CONFIRME, interval=0.8)
                 check_timer.reset()
                 continue
 
@@ -100,8 +94,8 @@ class ScriptTask(RightActivity, FloatParadeAssets, TalismanPassAssets):
                 logger.warning('No reward and break')
                 break
 
-            apper_get_all_0 = self.appear(self.I_FP_GETALL0)  # 出现一键领取就不大会点”任务“
-            if apper_get_all_0:
+            appear_get_all_0 = self.appear(self.I_FP_GETALL0)  # 出现一键领取就不大会点”任务“
+            if appear_get_all_0:
                 self.click(self.I_FP_GETALL0, interval=2.1)
                 check_timer.reset()
                 continue

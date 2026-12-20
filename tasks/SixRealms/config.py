@@ -12,7 +12,7 @@ class SixRealmsGate(BaseModel):
     # 限制时间
     limit_time: Time = Field(default=Time(minute=30), description='limit_time_help')
     # 限制次数
-    limit_count: int = Field(default=1, description='limit_count_help')
+    limit_count: int = Field(default=1, description='limit_count_help', ge=0)
 
 
 class SixRealms(ConfigBase):

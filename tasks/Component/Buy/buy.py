@@ -25,7 +25,11 @@ class Buy(BaseTask, BuyAssets):
         :param start_click: 开始点击
         :return:
         """
+        open_timeout = Timer(60).start()
         while 1:
+            if open_timeout.reached():
+                logger.warning('Open single-buy window timeout')
+                return False
             self.screenshot()
 
             if self.appear(check_image):
@@ -40,13 +44,21 @@ class Buy(BaseTask, BuyAssets):
             elif isinstance(start_click, RuleClick):
                 if self.click(start_click, interval=1):
                     continue
+        purchase_timeout = Timer(60).start()
         while 1:
+            if purchase_timeout.reached():
+                logger.warning('Single-buy confirmation timeout')
+                return False
             self.screenshot()
 
             if self.appear(self.I_BUY_RMB):
                 # 用人民币购买的，就取消
                 logger.warning('OAS do not support buy with RMB')
+                cancel_timeout = Timer(60).start()
                 while 1:
+                    if cancel_timeout.reached():
+                        logger.warning('Cancel RMB purchase timeout')
+                        return False
                     self.screenshot()
                     if not self.appear(self.I_BUY_RMB):
                         break
@@ -60,7 +72,11 @@ class Buy(BaseTask, BuyAssets):
                 break
 
             if self.ui_reward_appear_click():
+                reward_timeout = Timer(60).start()
                 while 1:
+                    if reward_timeout.reached():
+                        logger.warning('Buy reward animation timeout')
+                        return False
                     self.screenshot()
                     # 等待动画结束
                     if not self.appear(self.I_UI_REWARD, threshold=0.6):
@@ -84,8 +100,16 @@ class Buy(BaseTask, BuyAssets):
         :param number: 不指定就是拉满
         :return:
         """
+        if number is not None and number < 1:
+            logger.warning(f'Invalid buy quantity: {number}')
+            return False
         try_click_count = 0
+        # try_click_count 只统计成功点击，点击一直失败时靠总超时退出
+        open_timeout = Timer(60).start()
         while 1:
+            if open_timeout.reached():
+                logger.warning('Open multi-buy window timeout')
+                return False
             self.screenshot()
 
             if self.appear(self.I_BUY_PLUS):
@@ -115,11 +139,16 @@ class Buy(BaseTask, BuyAssets):
         else:
             # 四次截图数字都一样，就可以退出了
             number_record = []
+            ocr_failures = 0
             add_click_count = 0
             clear_add_click_record = number > 10
             ocr_timer = Timer(0.8)
             ocr_timer.start()
+            quantity_timeout = Timer(60).start()
             while 1:
+                if quantity_timeout.reached():
+                    logger.warning('Set buy quantity timeout')
+                    return False
                 self.screenshot()
 
                 if self.appear_then_click(self.I_BUY_ADD, interval=0.8):
@@ -134,10 +163,18 @@ class Buy(BaseTask, BuyAssets):
                     continue
                 ocr_timer.reset()
                 current = self.O_BUY_NUMBER.ocr(self.device.image)
+                if current == 0:
+                    # OCR 失败哨兵不计入稳定性判断，连续失败直接中止购买
+                    ocr_failures += 1
+                    number_record.clear()
+                    logger.warning(f'OCR current number failed {current}')
+                    if ocr_failures >= 4:
+                        logger.warning('Buy quantity OCR failed repeatedly')
+                        return False
+                    continue
+                ocr_failures = 0
                 if current >= number:
                     break
-                if current == 0:
-                    logger.warning(f'OCR current number failed {current}')
                 number_record.append(current)
                 if len(number_record) >= 4:
                     if number_record[0] == number_record[1] == number_record[2] == number_record[3]:
@@ -145,12 +182,20 @@ class Buy(BaseTask, BuyAssets):
                     number_record.pop(0)
 
         # 购买确认
+        purchase_timeout = Timer(60).start()
         while 1:
+            if purchase_timeout.reached():
+                logger.warning('Multi-buy confirmation timeout')
+                return False
             self.screenshot()
 
             if self.ui_reward_appear_click():
                 time.sleep(0.5)
+                reward_timeout = Timer(60).start()
                 while 1:
+                    if reward_timeout.reached():
+                        logger.warning('Buy reward animation timeout')
+                        return False
                     self.screenshot()
                     # 等待动画结束
                     if not self.appear(self.I_UI_REWARD, threshold=0.6):
@@ -266,8 +311,12 @@ class Buy(BaseTask, BuyAssets):
             self.screenshot()
         x, y, w, h = self.I_BUY_JADE.roi_front
         # 只取图标右边, 裁剪框碰到图标会把图标读成 1, 例如 90 读成 190
-        self.O_BUY_PRICE.roi = [x + w, y, 60, h]
-        price = self.O_BUY_PRICE.ocr(self.device.image)
+        old_roi = self.O_BUY_PRICE.roi
+        try:
+            self.O_BUY_PRICE.roi = [x + w, y, 60, h]
+            price = self.O_BUY_PRICE.ocr(self.device.image)
+        finally:
+            self.O_BUY_PRICE.roi = old_roi
         try:
             price = int(price)
         except (TypeError, ValueError):
@@ -313,11 +362,19 @@ class Buy(BaseTask, BuyAssets):
                 return self.buy_more(start_click, 1)
             self.screenshot()
         logger.info('Buy window with number selector, buy one with default number')
+        purchase_timeout = Timer(60).start()
         while 1:
+            if purchase_timeout.reached():
+                logger.warning('Default-quantity buy confirmation timeout')
+                return False
             self.screenshot()
 
             if self.ui_reward_appear_click():
+                reward_timeout = Timer(60).start()
                 while 1:
+                    if reward_timeout.reached():
+                        logger.warning('Buy reward animation timeout')
+                        return False
                     self.screenshot()
                     # 等待动画结束
                     if not self.appear(self.I_UI_REWARD, threshold=0.6):

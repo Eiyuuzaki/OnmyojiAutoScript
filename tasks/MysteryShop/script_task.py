@@ -1,22 +1,19 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-import re
 from time import sleep
 from datetime import timedelta, datetime, time
-from cached_property import cached_property
 
 from module.exception import TaskEnd
 from module.logger import logger
 from module.base.timer import Timer
 
-from tasks.GameUi.page import page_main, page_mall
-from tasks.GameUi.game_ui import GameUi
+from tasks.GameUi.page import page_mall
 from tasks.RichMan.mall.friendship_points import FriendshipPoints
 from tasks.MysteryShop.config import MysteryShop, ShopConfig, ShareConfig
 from tasks.MysteryShop.assets import MysteryShopAssets
 from tasks.Component.GeneralInvite.general_invite import GeneralInvite
-from tasks.Component.GeneralInvite.config_invite import InviteConfig, InviteNumber, FindMode
+from tasks.Component.GeneralInvite.config_invite import FindMode
 
 class ScriptTask(FriendshipPoints, MysteryShopAssets, GeneralInvite):
 
@@ -67,17 +64,37 @@ class ScriptTask(FriendshipPoints, MysteryShopAssets, GeneralInvite):
             logger.info('Switch to next friend')
             return True
 
-        present_friend = self.O_MS_FRIEND.ocr(self.device.image)
+        present_friend = self._stable_friend_name()
+        if not present_friend:
+            logger.warning('Cannot read current friend name, switch aborted')
+            return False
+        switch_timer = Timer(60).start()
+        clicked = False
         while 1:
-            self.screenshot()
-            next_friend = self.O_MS_FRIEND.ocr(self.device.image)
-            if present_friend != next_friend:
-                break
+            if switch_timer.reached():
+                logger.warning('Switch to next friend timeout')
+                return False
             if self.appear_then_click(self.I_MS_NEXT, interval=2.5):
+                clicked = True
                 continue
+            if clicked:
+                next_friend = self._stable_friend_name()
+                # 新名字必须有效且与原名字不同，空结果/抖动不算切换成功
+                if next_friend and next_friend != present_friend:
+                    break
+            self.screenshot()
 
         logger.info('Switch to next friend')
         return True
+
+    def _stable_friend_name(self) -> str:
+        """连续两次 OCR 结果一致且非空才视为稳定名字，否则返回空字符串"""
+        first = self.O_MS_FRIEND.ocr(self.device.image)
+        if not first:
+            return ''
+        self.screenshot()
+        second = self.O_MS_FRIEND.ocr(self.device.image)
+        return first if second == first else ''
 
 
 
@@ -86,23 +103,27 @@ class ScriptTask(FriendshipPoints, MysteryShopAssets, GeneralInvite):
         在当前的商店进行购买
         :return:
         """
+        # 每种商品设购买次数上限，防止 buy_mall_one 误报成功时无限购买
+        buy_plan = []
         if shop_config.mystery_amulet:
-            while self.buy_mall_one(buy_button=self.I_MS_BLUE, buy_check=self.I_MS_CHECK_BLUE,
-                                    money_ocr=self.O_MALL_RESOURCE_5, buy_money=85, more_window=True,
-                                    max_price=85):
-                pass
+            buy_plan.append(dict(buy_button=self.I_MS_BLUE, buy_check=self.I_MS_CHECK_BLUE,
+                                 money_ocr=self.O_MALL_RESOURCE_5, buy_money=85, more_window=True,
+                                 max_price=85))
         if shop_config.black_daruma_scrap:
-            while self.buy_mall_one(buy_button=self.I_MS_BLACK, buy_check=self.I_MS_CHECK_BLACK,
-                                    money_ocr=self.O_MALL_RESOURCE_5, buy_money=60):
-                pass
+            buy_plan.append(dict(buy_button=self.I_MS_BLACK, buy_check=self.I_MS_CHECK_BLACK,
+                                 money_ocr=self.O_MALL_RESOURCE_5, buy_money=60))
         if shop_config.shop_kaiko_3:
-            while self.buy_mall_one(buy_button=self.I_MS_TAIKO_3, buy_check=self.I_MS_CHECK_TAIKO_3,
-                                    money_ocr=self.O_MALL_RESOURCE_5, buy_money=45):
-                pass
+            buy_plan.append(dict(buy_button=self.I_MS_TAIKO_3, buy_check=self.I_MS_CHECK_TAIKO_3,
+                                 money_ocr=self.O_MALL_RESOURCE_5, buy_money=45))
         if shop_config.shop_kaiko_4:
-            while self.buy_mall_one(buy_button=self.I_MS_TAIKO_4, buy_check=self.I_MS_CHECK_TAIKO_4,
-                                    money_ocr=self.O_MALL_RESOURCE_5, buy_money=80):
-                pass
+            buy_plan.append(dict(buy_button=self.I_MS_TAIKO_4, buy_check=self.I_MS_CHECK_TAIKO_4,
+                                 money_ocr=self.O_MALL_RESOURCE_5, buy_money=80))
+        for plan in buy_plan:
+            for _ in range(100):
+                if not self.buy_mall_one(**plan):
+                    break
+            else:
+                logger.warning(f"Buy {plan['buy_button'].name} reached 100 times, stop")
 
     def share(self, share_config: ShareConfig = None):
         logger.hr('Share', 3)
@@ -110,32 +131,18 @@ class ScriptTask(FriendshipPoints, MysteryShopAssets, GeneralInvite):
             logger.info('Share is disabled')
             return
 
-        if share_config.share_friend_1 == '':
+        friends = [share_config.share_friend_1, share_config.share_friend_2, share_config.share_friend_3,
+                   share_config.share_friend_4, share_config.share_friend_5]
+        if not any(friends):
             logger.info('Share friend is empty')
             return
-        self.ui_click(self.I_MS_SHARE, self.I_INVITE_ENSURE)
-        if not self.invite_friend(share_config.share_friend_1):
-            logger.warning(f'Share friend 1 {share_config.share_friend_1} is not exist')
-
-        if share_config.share_friend_2 != '':
+        # 逐个跳过空项：第一位为空不影响后面已配置的好友
+        for index, friend in enumerate(friends, start=1):
+            if friend == '':
+                continue
             self.ui_click(self.I_MS_SHARE, self.I_INVITE_ENSURE)
-            if not self.invite_friend(share_config.share_friend_2):
-                logger.warning(f'Share friend 2 {share_config.share_friend_2} is not exist')
-
-        if share_config.share_friend_3 != '':
-            self.ui_click(self.I_MS_SHARE, self.I_INVITE_ENSURE)
-            if not self.invite_friend(share_config.share_friend_3):
-                logger.warning(f'Share friend 3 {share_config.share_friend_3} is not exist')
-
-        if share_config.share_friend_4 != '':
-            self.ui_click(self.I_MS_SHARE, self.I_INVITE_ENSURE)
-            if not self.invite_friend(share_config.share_friend_4):
-                logger.warning(f'Share friend 4 {share_config.share_friend_4} is not exist')
-
-        if share_config.share_friend_5 != '':
-            self.ui_click(self.I_MS_SHARE, self.I_INVITE_ENSURE)
-            if not self.invite_friend(share_config.share_friend_5):
-                logger.warning(f'Share friend 5 {share_config.share_friend_5} is not exist')
+            if not self.invite_friend(friend):
+                logger.warning(f'Share friend {index} {friend} is not exist')
 
     def invite_friend(self, name: str = None, find_mode: FindMode = FindMode.AUTO_FIND) -> bool:
         """
@@ -145,16 +152,11 @@ class ScriptTask(FriendshipPoints, MysteryShopAssets, GeneralInvite):
         :return:
         """
         def select(name: str) -> bool:
-            selected = False
             sleep(1)
-            if not selected:
-                if self.detect_select(name):
-                    selected = True
+            if self.detect_select(name):
+                return True
             sleep(1)
-            if not selected:
-                if self.detect_select(name):
-                    selected = True
-            return selected
+            return self.detect_select(name)
 
         selected = False
         self.ui_click_until_disappear(self.I_FLAG_1_OFF)
@@ -166,13 +168,14 @@ class ScriptTask(FriendshipPoints, MysteryShopAssets, GeneralInvite):
             logger.info(f'Now find friend in different server')
             selected = select(name)
 
-        self.ui_click_until_disappear(self.I_INVITE_ENSURE)
         if selected:
+            self.ui_click_until_disappear(self.I_INVITE_ENSURE)
             logger.info('Click invite ensure')
             return True
-        else:
-            logger.warning('Friend not found')
-            return False
+        # 未找到好友时不能点确认（按钮可能禁用/不消失会卡死），走返回关闭邀请页
+        logger.warning('Friend not found, close invite page without confirming')
+        self.ui_click_until_disappear(self.I_UI_BACK_YELLOW)
+        return False
 
     def shop_reward(self):
         logger.info('Shop reward')
@@ -205,7 +208,7 @@ class ScriptTask(FriendshipPoints, MysteryShopAssets, GeneralInvite):
                 self.set_next_run(task='MysteryShop', success=True, finish=True)
             else:
                 self.set_next_run(task='MysteryShop', success=False, finish=True)
-            raise TaskEnd('MysteryShop')
+            raise TaskEnd('MysteryShop', success=success)
         now = datetime.now()
         day_of_week = now.weekday()
         now_datetime = now.replace(hour=0, minute=0, second=0, microsecond=0)

@@ -14,7 +14,8 @@ from tasks.Hyakkiyakou.slave.hya_slave import HyaBuff
 
 
 class Focus:
-    def __init__(self, inputs: list[tuple]):
+    def __init__(self, inputs: tuple):
+        # inputs 为单条跟踪记录: (_id, _class, _conf, _cx, _cy, _w, _h, _v)
         self._id: int = inputs[0]
         self._class: int = inputs[1]
         self._conf: int = inputs[2]
@@ -28,7 +29,17 @@ class Focus:
         self._omega_buff: float = 0.
 
     def __eq__(self, o):
-        return self._id == o._id or o._class == self._class
+        if not isinstance(o, Focus):
+            return NotImplemented
+        if self._id == o._id:
+            return True
+        # 跟踪 ID 可能漂移：同类别且中心位置接近时视为同一目标，
+        # 避免仅按类别相等导致不同个体被误判为同一焦点
+        if self._class == o._class:
+            return abs(self._cx - o._cx) <= 100 and abs(self._cy - o._cy) <= 100
+        return False
+
+    __hash__ = object.__hash__
 
     def __str__(self):
         return f"""
@@ -98,10 +109,17 @@ velocity: {self._v}"""
             is_rare_ssr_sp = True
         _r = self.r(vector=state, omega=self._omega, omega_buff=self._omega_buff, is_rare_ssr_sp=is_rare_ssr_sp, freeze=freeze, is_buff=buffed)
         throw = True if _r > 0 else False
+        # 预测坐标钳制到 1280x720 画布内，避免速度补偿产生负值/越界点击
+        target_x = int(max(0, min(1279, target_x)))
+        target_y = int(max(0, min(719, target_y)))
+        # 豆子数量：默认 10；启用 auto_bean 时高价值目标用 10 豆、普通目标用 5 豆
+        bean_number = 10
+        if strategy.get('auto_bean') and not (is_rare_ssr_sp or buffed or self._omega >= 1.5):
+            bean_number = 5
         # x, y, throw, number
-        return [target_x, target_y, throw, 10]
+        return [target_x, target_y, throw, bean_number]
 
-    def omega_buff(self, tracks, invite_friend: bool, has_prob_up: bool) -> float:
+    def omega_buff(self, tracks, invite_friend: bool, has_prob_up: bool) -> tuple:
         max_omega = 0.
         max_cx = 0
         max_cy = 0
@@ -130,6 +148,9 @@ velocity: {self._v}"""
             
     @classmethod
     def r(cls, vector: list, omega: float, omega_buff: float, is_rare_ssr_sp: bool, freeze: bool = False, is_buff: bool = False) -> float:
+        # 状态向量至少需要 [间隔ms, 剩余豆子, 剩余式神] 三项，不完整时不投豆
+        if vector is None or len(vector) < 3 or not all(isinstance(v, (int, float)) for v in vector[:3]):
+            return -999.0
         _omega = max(omega, omega_buff)
         tau = - 140 / (max(101, vector[0]) - 100) # 时间冷却项：避免过密投豆
         upsilon = (vector[1] / 250 - vector[2] / 35) # 豆子数量 vs 进度：豆多进度低 -> 倾向多砸；豆少进度高 -> 惩罚多砸

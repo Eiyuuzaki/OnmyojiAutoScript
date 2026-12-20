@@ -1,13 +1,12 @@
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from tasks.Component.GeneralBattle.config_general_battle import GreenMarkType
 from tasks.Component.config_scheduler import Scheduler
-from tasks.Component.config_base import ConfigBase, TimeDelta
-from tasks.Component.BaseActivity.config_activity import GeneralClimb
+from tasks.Component.config_base import ConfigBase
 
 class DailyTraining(ConfigBase):
-    limit_daily_training: int = Field(default=200, description='limit_daily_training_help')
-    limit_cultivation_drills: int = Field(default=30, description='limit_cultivation_drills_help')
+    limit_daily_training: int = Field(default=200, ge=0, description='limit_daily_training_help')
+    limit_cultivation_drills: int = Field(default=30, ge=0, description='limit_cultivation_drills_help')
     active_souls_clean: bool = Field(default=False, description='是否运行结束后清理御魂')  # 结束后激活 御魂清理
     random_sleep: bool = Field(default=False, description='是否启用在点击战斗前随机休息')  # 点击战斗随机休息
 
@@ -23,7 +22,7 @@ class SwitchSoulConfig(BaseModel):
     group_team_name_cultivation_drills: str = Field(default='', description='组名,队伍名 中间用英文,分隔')
 
     def get_label_set(self):
-        return {field.replace("enable_switch_", "") for field in self.model_fields if
+        return {field.replace("enable_switch_", "") for field in type(self).model_fields if
                      field.startswith("enable_switch_") and not field.endswith("by_name")}
 
     def validate_switch_soul(self):

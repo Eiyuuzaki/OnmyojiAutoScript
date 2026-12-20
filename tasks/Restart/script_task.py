@@ -1,13 +1,12 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-from datetime import datetime
+from datetime import datetime, time
 
 from tasks.Restart.config_scheduler import Scheduler
 from tasks.Restart.login import LoginHandler
 from tasks.Restart.assets import RestartAssets
 from tasks.base_task import BaseTask, Time
-from datetime import datetime, time
 
 from module.logger import logger
 from module.exception import TaskEnd, RequestHumanTakeover
@@ -70,7 +69,7 @@ class ScriptTask(LoginHandler):
         logger.warning('Delay pending tasks')
         # running 中的必然是 Restart
         for task in self.config.pending_task:
-            print(task.command)
+            logger.info(task.command)
             self.set_next_run(task=task.command, target=datetime_now.replace(hour=9, minute=0, second=0, microsecond=0))
         self.set_next_run(task='Restart', success=True, finish=True, server=True)
         return True

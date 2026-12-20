@@ -12,6 +12,7 @@ from tasks.Component.GeneralBattle.battle_wait import (
     PerBattleSetup,
     PerBattleState,
     PerTaskSetup,
+    PerTaskState,
     runtime,
     battle_wait_options,
     battle_wait_strategy,
@@ -403,19 +404,19 @@ def test_runtime_task_owner_switch_resets_per_task():
     battle_wait = _make_runtime_probe()
     getattr(battle_wait, '_bw_setup_probe')()
     runtime.pub_ctx.cross['keep'] = 1
-    runtime.pub_ctx.per_task.count = 7
-    getattr(battle_wait, '_bw_randomclick_probe')()
-    runtime.pri_ctx['_bw_randomclick_probe'].per_task.last_attempt_time = 12.0
+    runtime.pub_ctx.per_task.count = 5
+    runtime.pri_ctx['_bw_setup_probe'].cross['keep'] = 1
+    runtime.pri_ctx['_bw_setup_probe'].per_task.marker = 1
 
-    # 换一个 owner 触发 reset_per_task: cross 保留, per_task 清空
+    # 换一个 owner 触发 bind_owner: owner 作用域状态（cross/per_task/per_battle）整体重置
     other = _make_runtime_probe()
     getattr(other, '_bw_setup_probe')()
-    getattr(other, '_bw_randomclick_probe')()
 
-    assert runtime.pub_ctx.cross == {'keep': 1}
-    assert runtime.pub_ctx.per_task.count == 0
+    assert runtime.task_owner is other
+    assert runtime.pub_ctx.cross == {}
+    assert runtime.pub_ctx.per_task == PerTaskState()
+    assert runtime.pri_ctx['_bw_setup_probe'].cross == {}
     assert runtime.pri_ctx['_bw_setup_probe'].per_task == PerTaskSetup()
-    assert runtime.pri_ctx['_bw_randomclick_probe'].per_task.last_attempt_time == 0.0
 
 
 def test_runtime_reset_per_battle_keeps_cross_and_per_task():

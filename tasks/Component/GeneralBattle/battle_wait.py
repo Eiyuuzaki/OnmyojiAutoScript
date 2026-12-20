@@ -78,6 +78,8 @@ import time
 import copy
 import math
 import difflib
+import inspect
+import threading
 from copy import deepcopy
 
 
@@ -92,6 +94,7 @@ from module.base.timer import Timer
 from module.atom.click import RuleClickExclude
 from module.atom.image import RuleImage
 from module.base.utils import get_color, color_similar
+from module.exception import GameStuckError
 
 from tasks.base_task import BaseTask
 from tasks.Component.GeneralBattle.assets import GeneralBattleAssets
@@ -225,6 +228,35 @@ class OptionRandomclickDefault:
     # 本场战斗最多执行几次；元组表示开场时随机取一个上限， 每次战斗重抽一次，存状态到per_battle.execution_limit_resolved
     execution_limit: tuple[int, int] = (1, 2)
 
+    def __post_init__(self):
+        # 配置校验：范围非法会在 expected_random_clicks 除零或 randint 处异常，提前给出明确错误
+        self.start_delay = self._check_range('start_delay', self.start_delay, integer=False)
+        self.cooldown = self._check_range('cooldown', self.cooldown, integer=False)
+        self.execution_limit = self._check_range('execution_limit', self.execution_limit, integer=True)
+        if self.cooldown[1] <= 0:
+            raise ValueError(f'randomclick cooldown upper bound must be > 0, got {self.cooldown!r}')
+        if isinstance(self.trigger_probability, bool) or not isinstance(self.trigger_probability, (int, float)) \
+                or not math.isfinite(self.trigger_probability) \
+                or not 0 <= self.trigger_probability <= 1:
+            raise ValueError(
+                f'randomclick trigger_probability must be a finite number in [0, 1], '
+                f'got {self.trigger_probability!r}'
+            )
+
+    @staticmethod
+    def _check_range(name: str, value, integer: bool) -> tuple:
+        if not isinstance(value, (tuple, list)) or len(value) != 2:
+            raise ValueError(f'randomclick {name} must be a (low, high) pair, got {value!r}')
+        low, high = value
+        for item in (low, high):
+            if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
+                raise ValueError(f'randomclick {name} bounds must be finite numbers, got {value!r}')
+            if integer and not isinstance(item, int):
+                raise ValueError(f'randomclick {name} bounds must be integers, got {value!r}')
+        if low < 0 or high < low:
+            raise ValueError(f'randomclick {name} must satisfy 0 <= low <= high, got {value!r}')
+        return (low, high)
+
     def expected_random_clicks(
             self,
             battle_seconds: float = 30.0,
@@ -282,6 +314,19 @@ _OPTION_CLASSES: dict[str, type] = {
     'echo': OptionEchoDefault,
     'randomclick': OptionRandomclickDefault,
 }
+
+
+# 已知事件名注册表：hook 名 -> event 的显式映射优先，避免从下划线反推事件时
+# strategy 名含下划线导致解析错误；最长前缀匹配只作兼容回退。
+_KNOWN_EVENTS: set[str] = set(_HOOKS_DEFAULT) | set(_OPTION_CLASSES)
+_HOOK_EVENT_MAP: dict[str, str] = {}
+
+
+def _register_hook_event(event: str, strategy: str) -> str:
+    _KNOWN_EVENTS.add(event)
+    hook_name = f'_bw_{event}_{strategy}'
+    _HOOK_EVENT_MAP[hook_name] = event
+    return hook_name
 
 
 def _options_to_instances(raw: dict) -> dict:
@@ -398,13 +443,15 @@ class PerBattleSuccess:
     @classmethod
     def reward_exclude_click(
             cls,
-            onwer,
+            owner,
             areas: list[str] = None,
             name: str = 'success_exclude_click'
     ) -> RuleClickExclude:
+        if not areas:
+            raise ValueError('reward_exclude_click requires a non-empty areas list')
         inputs = []
         for area in areas:
-            click = getattr(onwer, area, None)
+            click = getattr(owner, area, None)
             if click is None:
                 raise ValueError(f'Unknown success exclusion click: {area!r}')
             inputs.append(click)
@@ -525,6 +572,7 @@ class BattleWaitPlan:
                     f'{event_strategy!r}; expected "event_strategy" format'
                 )
             setattr(self, event, strategy)
+            _KNOWN_EVENTS.add(event)
             if event not in self.HOOKS_DEFAULT:
                 extra_sequence += f'{event} > '
 
@@ -537,6 +585,7 @@ class BattleWaitPlan:
                     f'Battle wait event {event!r} was configured more than once'
                 )
             setattr(self, event, strategy)
+            _KNOWN_EVENTS.add(event)
             if event not in self.HOOKS_DEFAULT:
                 extra_sequence += f'{event} > '
 
@@ -594,7 +643,7 @@ class BattleWaitPlan:
     def function_setup_name(self) -> str:
         if getattr(self, 'setup', None) is None:
             self.setup = 'default'
-        return f'_bw_setup_{self.setup}'
+        return _register_hook_event('setup', self.setup)
 
     def sequence_function_names(self) -> list[str]:
         """
@@ -616,7 +665,7 @@ class BattleWaitPlan:
                     f'{strategy_name!r}'
                 )
 
-            function_names.append(f'_bw_{event_name}_{strategy_name}')
+            function_names.append(_register_hook_event(event_name, strategy_name))
         return function_names
 
     def override(self, *arg, **kwargs):
@@ -642,6 +691,7 @@ class BattleWaitPlan:
                 raise ValueError('sequence cannot be overridden')
 
             is_new = not hasattr(self, event)
+            _KNOWN_EVENTS.add(event)
             setattr(self, event, strategy)
             if is_new:
                 events.insert(idle_index, event)
@@ -667,6 +717,10 @@ class battle_wait_strategy:
     未指定时新增事件插到 failure 与 idle 之间。
     """
     battle_wait_plan: BattleWaitPlan = None
+    # with 临时覆盖的作用域栈：元素为 (plan, 进入前的类属性镜像)，
+    # 支持同一实例嵌套进入；装饰器调用时以栈顶为准，无栈时用装饰器实例自己的 plan，
+    # 避免多个任务后装饰的策略覆盖先装饰的策略。
+    _active_stack: list = []
 
     def __init__(self, *arg, **kwargs):
         self._scope = 'decorator'
@@ -674,12 +728,16 @@ class battle_wait_strategy:
 
     def __enter__(self):
         self._scope = 'temporary'
-        self._previous_plan = battle_wait_strategy.battle_wait_plan
+        battle_wait_strategy._active_stack.append(
+            (self._battle_wait_plan, battle_wait_strategy.battle_wait_plan)
+        )
         battle_wait_strategy.battle_wait_plan = self._battle_wait_plan
         return self
 
     def __exit__(self, *exc):
-        battle_wait_strategy.battle_wait_plan = self._previous_plan
+        if battle_wait_strategy._active_stack:
+            _, previous_plan = battle_wait_strategy._active_stack.pop()
+            battle_wait_strategy.battle_wait_plan = previous_plan
         return False
 
     def __str__(self):
@@ -707,29 +765,51 @@ class battle_wait_strategy:
 
         @wraps(func)
         def inner(owner, *args: P.args, **kwargs: P.kwargs) -> T:
-            # 兼容性处理
+            # 兼容性处理：random_click_swipt_enable 是旧接口的策略开关，
+            # 从参数中拆出后其余 args/kwargs 原样透传给目标函数
             #-----------------------------------------------------------------------
-            if kwargs:
-                override_kwargs = {}
-                override_args = list()
-                for key, value in kwargs.items():
-                    if key == 'random_click_swipt_enable' and value:
-                        override_kwargs['randomclick'] = 'default'
-                        override_args.append('randomclick_default')
-                current_plan = copy.deepcopy(battle_wait_strategy.battle_wait_plan)
-                current_plan = current_plan.override(*override_args)
+            args = list(args)
+            random_click_enable = kwargs.pop('random_click_swipt_enable', None)
+            if random_click_enable is None and len(args) == 1 and isinstance(args[0], bool):
+                # 仅当被装饰函数的首个业务位置参数确实是该开关时才吞 bool，
+                # 避免未来装饰目标签名变化时误吞首参
+                try:
+                    positional = [
+                        parameter for parameter in inspect.signature(func).parameters.values()
+                        if parameter.kind in (
+                            inspect.Parameter.POSITIONAL_ONLY,
+                            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        )
+                    ]
+                    if positional and positional[0].name in ('self', 'owner', 'cls'):
+                        positional = positional[1:]
+                    first_argument = positional[0] if positional else None
+                except (TypeError, ValueError):
+                    first_argument = None
+                if first_argument is not None and first_argument.name == 'random_click_swipt_enable':
+                    random_click_enable = args.pop(0)
+            explicit_plan = kwargs.pop('battle_wait_plan', None)
+            explicit_options = kwargs.pop('options', None)
+
+            if explicit_plan is not None:
+                current_plan = explicit_plan
+            elif battle_wait_strategy._active_stack:
+                current_plan = battle_wait_strategy._active_stack[-1][0]
             else:
-                current_plan = battle_wait_strategy.battle_wait_plan
+                current_plan = self._battle_wait_plan
+            if random_click_enable:
+                current_plan = copy.deepcopy(current_plan).override('randomclick_default')
             # -----------------------------------------------------------------------
-            # kwargs.setdefault(
-            #     'battle_wait_plan',
-            #     self.battle_wait_plan,
-            # )
-            options = battle_wait_options.options or None
+            if explicit_options is not None:
+                options = explicit_options
+            else:
+                options = battle_wait_options.options
+                if options is None:
+                    options = {}
+            runtime.bind_owner(owner)
             runtime.reset_per_battle()
             runtime.update_options(options, plan=current_plan)
-            return func(owner, battle_wait_plan=current_plan, options=options) \
-                if options else func(owner, battle_wait_plan=current_plan)
+            return func(owner, *args, battle_wait_plan=current_plan, options=options, **kwargs)
 
         return inner
 
@@ -778,15 +858,18 @@ class battle_wait_options:
 
     def __call__(self, func: Callable[P, T]) -> Callable[P, T]:
         # 装饰器 = 永久覆盖（任务级）; 调用结束后还原，避免跨任务污染
-        self._options_saved = type(self).options
-
         @wraps(func)
         def inner(owner, *args: P.args, **kwargs: P.kwargs) -> T:
-            type(self).options = deepcopy(self._overrides)
+            previous = type(self).options
+            # 局部覆盖必须与当前默认 options 合并，只替换被覆盖的 event，
+            # 否则未覆盖的默认配置（如 randomclick）会丢失
+            merged = deepcopy(previous) or {}
+            merged.update(deepcopy(self._overrides))
+            type(self).options = merged
             try:
                 return func(owner, *args, **kwargs)
             finally:
-                type(self).options = self._options_saved
+                type(self).options = previous
 
         return inner
 
@@ -811,6 +894,11 @@ class runtime:
     task_owner = None
     pri_ctx: dict[str, PrivateContext] = {}
     pub_ctx: PublicContext = None
+    # 保护类级状态的局部变更不被其他线程穿插；注意这不等于完整的并发隔离，
+    # 同一进程内同时跑两场 battle_wait 仍会共享状态（由 battle_wait_with_strategy
+    # 的重入守卫直接报错，OAS 调度器本身是串行跑任务的）。
+    _lock = threading.RLock()
+    _battle_active = False
 
     def __init__(self, func: Callable):
         self.func = func
@@ -829,14 +917,26 @@ class runtime:
         return bound
 
     def __call__(self, owner, *args, **kwargs):
-        # 新任务重置一下
-        if runtime.task_owner is None or owner is not runtime.task_owner:
-            runtime.task_owner = owner
-            runtime.reset_per_task()
+        runtime.bind_owner(owner)
         runtime._ensure_pub_default()
         runtime._ensure_pri_default(self.hook_name)
 
         return self.func(owner, pub=runtime.pub_ctx, pri=runtime.pri_ctx[self.hook_name])
+
+    @classmethod
+    def bind_owner(cls, owner):
+        """绑定当前任务：owner 切换时清理上一任务的 per_task/per_battle/cross 状态，
+        避免跨任务污染；options 由 update_options 在绑定后整体写入，不在此清理。"""
+        with cls._lock:
+            if cls.task_owner is owner:
+                return
+            cls.task_owner = owner
+            cls._ensure_pub_default()
+            cls.reset_per_task()
+            cls.reset_per_battle()
+            cls.pub_ctx.cross.clear()
+            for ctx in cls.pri_ctx.values():
+                ctx.cross.clear()
 
     def __str__(self):
         pub = runtime.pub_ctx or PublicContext()
@@ -860,21 +960,23 @@ class runtime:
 
     @classmethod
     def reset_per_task(cls):
-        cls._ensure_pub_default()
-        cls.pub_ctx.per_task = PerTaskState()
-        for hook_name, ctx in cls.pri_ctx.items():
-            event = cls.hook2event(hook_name)
-            cls_type = _PER_TASK_CLASSES.get(event, dict)
-            ctx.per_task = cls_type()
+        with cls._lock:
+            cls._ensure_pub_default()
+            cls.pub_ctx.per_task = PerTaskState()
+            for hook_name, ctx in cls.pri_ctx.items():
+                event = cls.hook2event(hook_name)
+                cls_type = _PER_TASK_CLASSES.get(event, dict)
+                ctx.per_task = cls_type()
 
     @classmethod
     def reset_per_battle(cls):
-        cls._ensure_pub_default()
-        cls.pub_ctx.per_battle = PerBattleState()
-        for hook_name, ctx in cls.pri_ctx.items():
-            event = cls.hook2event(hook_name)
-            cls_type = _PER_BATTLE_CLASSES.get(event, dict)
-            ctx.per_battle = cls_type()
+        with cls._lock:
+            cls._ensure_pub_default()
+            cls.pub_ctx.per_battle = PerBattleState()
+            for hook_name, ctx in cls.pri_ctx.items():
+                event = cls.hook2event(hook_name)
+                cls_type = _PER_BATTLE_CLASSES.get(event, dict)
+                ctx.per_battle = cls_type()
 
     @classmethod
     def _ensure_pub_default(cls):
@@ -893,7 +995,16 @@ class runtime:
     @classmethod
     def hook2event(cls, func_name: str) -> str:
         # '_bw_success_soul'    -> 'success'（strategy 名里带下划线也能正确切出事件名）
-        return func_name[len('_bw_'):].rsplit('_', 1)[0]
+        # 优先查 plan 生成 hook 名时登记的显式映射，其次按已知事件最长前缀匹配，
+        # 最后才回退到按最后一个下划线切分（兼容未登记的自定义 hook）
+        event = _HOOK_EVENT_MAP.get(func_name)
+        if event is not None:
+            return event
+        rest = func_name[len('_bw_'):] if func_name.startswith('_bw_') else func_name
+        for known in sorted(_KNOWN_EVENTS, key=len, reverse=True):
+            if rest == known or rest.startswith(f'{known}_'):
+                return known
+        return rest.rsplit('_', 1)[0]
 
     @classmethod
     def event2hook(cls, event_name: str, strategy_name: str) -> str:
@@ -917,19 +1028,22 @@ class runtime:
         runtime.pri_ctx['_bw_preset_default'].options  == OptionPresetDefault(preset_enable=True, preset_group=1, preset_team=2)
         runtime.pri_ctx['_bw_success_default'].options == OptionSuccessDefault()
         """
-        cls._ensure_pub_default()
-        if options is None:
-            options = {}
-        elif not isinstance(options, dict):
-            raise TypeError(f'battle wait options must be a dict or None, got {type(options)!r}')
-        cls.pub_ctx.options = options
-        if plan is not None:
-            for hook in [plan.function_setup_name] + plan.sequence_function_names():
-                cls._ensure_pri_default(hook)
-                opt = options.get(cls.hook2event(hook))
-                ctx = cls.pri_ctx[hook]
-                ctx.options = opt if isinstance(opt, cls._option_class(hook)) \
-                    else cls._option_class(hook)()
+        with cls._lock:
+            cls._ensure_pub_default()
+            if options is None:
+                options = {}
+            if not isinstance(options, dict):
+                raise TypeError(
+                    f'battle wait options must be a dict or None, got {type(options).__name__}: {options!r}'
+                )
+            cls.pub_ctx.options = options
+            if plan is not None:
+                for hook in [plan.function_setup_name] + plan.sequence_function_names():
+                    cls._ensure_pri_default(hook)
+                    opt = options.get(cls.hook2event(hook))
+                    ctx = cls.pri_ctx[hook]
+                    ctx.options = opt if isinstance(opt, cls._option_class(hook)) \
+                        else cls._option_class(hook)()
 
     @classmethod
     def _option_class(cls, hook_name: str) -> type:
@@ -939,7 +1053,7 @@ class runtime:
     def hook_enabled(cls) -> set:
         _hook_enabled = cls.pub_ctx.per_battle.hook_enabled
         if not _hook_enabled:
-            raise
+            raise RuntimeError('battle wait hook_enabled is empty, state machine invariant violated')
         return _hook_enabled
 
     @classmethod
@@ -947,10 +1061,11 @@ class runtime:
         """
         hook_enabled 的更新只能在 BattleWait 上。不可以在 battle_wait_options 或者 battle_wait_strategy 上
         """
-        if enable:
-            cls.pub_ctx.per_battle.hook_enabled.update(enable)
-        if disable:
-            cls.pub_ctx.per_battle.hook_enabled.difference_update(disable)
+        with cls._lock:
+            if enable:
+                cls.pub_ctx.per_battle.hook_enabled.update(enable)
+            if disable:
+                cls.pub_ctx.per_battle.hook_enabled.difference_update(disable)
         return HookSignal.CONTINUE
 
 
@@ -963,7 +1078,9 @@ def randomclick_gate(func: Callable) -> Callable:
     """
     @wraps(func)
     def wrapper(self, pub: PublicContext, pri: PrivateContext) -> HookSignal:
-        options = pub.options.get('randomclick')
+        # pri.options 已按 hook 分发并补齐默认值，优先用它；pub.options 仅作回退
+        options = pri.options if isinstance(pri.options, OptionRandomclickDefault) \
+            else pub.options.get('randomclick')
         state_battle: PerBattleRandomclick = pri.per_battle
         state_task: PerTaskRandomclick = pri.per_task
         if not isinstance(options, OptionRandomclickDefault):
@@ -1130,15 +1247,23 @@ class BattleWait(BaseTask, GeneralBattleAssets):
         logger.info('Battle completion process')
         state: PerBattleCompletion = pri.per_battle
         options: OptionCompletionDefault = pri.options
-        if not isinstance(state, PerBattleCompletion) or not isinstance(options, OptionCompletionDefault):
-            raise
+        if not isinstance(state, PerBattleCompletion):
+            raise TypeError(
+                f"completion per_battle state must be PerBattleCompletion, got {type(state).__name__}"
+            )
+        if not isinstance(options, OptionCompletionDefault):
+            raise TypeError(
+                f"completion options must be OptionCompletionDefault, got {type(options).__name__}"
+            )
         if options.check_imgs is None:
             pub.per_task.count += 1
             # self.current_count += 1  # 兼容旧的计数
             return HookSignal.DONE
         # 如果需要进一步确认
         if not isinstance(options.check_imgs, list):
-            raise
+            raise TypeError(
+                f'completion check_imgs must be a list or None, got {type(options.check_imgs).__name__}'
+            )
         appears = [self.appear(check) for check in options.check_imgs]
         if any(appears):
             pub.per_task.count += 1
@@ -1152,14 +1277,18 @@ class BattleWait(BaseTask, GeneralBattleAssets):
             logger.info('Fallback timer expired')
             return HookSignal.DONE
         if not isinstance(state.fallback_timer, Timer):
-            raise
+            raise TypeError(
+                f'completion fallback_timer must be Timer, got {type(state.fallback_timer).__name__}'
+            )
         if not state.fallback_timer.reached():
             return HookSignal.CONTINUE
         state.fallback_timer.reset()
         if state.click_stage_2 is None:
             state.click_stage_2 = PerBattleSuccess.reward_exclude_click(self, options.excludes, name='completion_exclude_click')
-        if self.click(state.click_stage_2, interval=1.5):
-            state.fallback_cnt += 1
+        # 按兜底尝试次数计数：click 因 interval 未到返回 False 时也必须累计，
+        # 否则 fallback_cnt 永远达不到上限、兜底循环永久等待
+        state.fallback_cnt += 1
+        self.click(state.click_stage_2, interval=1.5)
         # x, y = state.click_stage_2.coord()
         # self.device.click(x=x, y=y, control_name='completion_exclude_click')
         return HookSignal.CONTINUE
@@ -1175,8 +1304,14 @@ class BattleWait(BaseTask, GeneralBattleAssets):
     def _bw_success_default(self, pub: PublicContext, pri: PrivateContext) -> HookSignal:
         state: PerBattleSuccess = pri.per_battle
         options: OptionSuccessDefault = pri.options
-        if not isinstance(state, PerBattleSuccess) or not isinstance(options, OptionSuccessDefault):
-            raise
+        if not isinstance(state, PerBattleSuccess):
+            raise TypeError(
+                f"success per_battle state must be PerBattleSuccess, got {type(state).__name__}"
+            )
+        if not isinstance(options, OptionSuccessDefault):
+            raise TypeError(
+                f"success options must be OptionSuccessDefault, got {type(options).__name__}"
+            )
         if state.click_stage_1 is None:
             state.click_stage_1 = PerBattleSuccess.reward_exclude_click(self, pri.options.excludes_1, name='reward_exclude_click_1')
         if state.click_stage_2 is None:
@@ -1191,10 +1326,12 @@ class BattleWait(BaseTask, GeneralBattleAssets):
             self.appear(self.I_REWARD_GOLD),
             self.appear(self.I_REWARD_GOLD_SNAKE_SKIN)
         )
-        if not any([appear_ghost, appear_reward, appear_gold, appear_skin]):
+        if not any((appear_ghost, appear_reward, appear_gold, appear_skin)):
             return HookSignal.CONTINUE
         logger.info('Win battle')
-        timer = Timer(20).start()
+        # 奖励已出现即已胜利；内层领奖给总上限，超时交给 completion 兜底，
+        # 避免 reached_and_reset 反复续命形成无界循环
+        timer = Timer(60).start()
         while 1:
             self.screenshot()
 
@@ -1213,7 +1350,7 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                 self.appear(self.I_REWARD_GOLD_SNAKE_SKIN)
             )
             # logger.info(f'_appear_ghost: {_appear_ghost} _appear_reward: {_appear_reward} _appear_gold: {_appear_gold} _appear_skin: {_appear_skin}')
-            if any([_appear_ghost, _appear_reward, _appear_gold, _appear_skin]):
+            if any((_appear_ghost, _appear_reward, _appear_gold, _appear_skin)):
                 if random.random() < 0.02:
                     # 有一定的概率专门点击具体的奖励物品
                     x, y = state.click_stage_2.coord_in_excluded(None)
@@ -1227,9 +1364,13 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                     enable=('completion',),
                     disable=tuple(['success', 'failure']),
                 )
-            if timer.reached_and_reset():
-                logger.warning('battle')
-                break
+            if timer.reached():
+                logger.warning('Get reward timeout, hand over to completion')
+                pub.per_battle.success = BattleResult.SUCCESS
+                return runtime.hook_enabled_update(
+                    enable=('completion',),
+                    disable=tuple(['success', 'failure']),
+                )
         return HookSignal.CONTINUE
 
     def _bw_failure_default(self, pub: PublicContext, pri: PrivateContext) -> HookSignal:
@@ -1304,6 +1445,7 @@ class BattleWait(BaseTask, GeneralBattleAssets):
 
         logger.info("Preset is enable")
         # 点击预设按钮
+        preset_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if self.appear(self.I_PRESET_ENSURE):
@@ -1311,6 +1453,8 @@ class BattleWait(BaseTask, GeneralBattleAssets):
             # 首个队伍没有满足5个式神，未出现预设按钮的情况下跳出循环
             if self.appear(self.I_PRESENT_LESS_THAN_5):
                 break
+            if preset_timer.reached():
+                raise GameStuckError('Preset: click preset button timeout')
             if self.appear_then_click(self.I_PRESET, threshold=0.8, interval=1):
                 continue
             if self.appear_then_click(self.I_PRESET_WIT_NUMBER, threshold=0.8, interval=1):
@@ -1323,69 +1467,55 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                 continue
         logger.info("Click preset button")
 
-        def get_unselect_color(tmp1, tmp2, tmp3, size):
-            # 获取未选择分组的颜色，3组之中必定存在两个颜色相似
-            color_1 = get_color(self.device.image,
-                                (tmp1.roi_back[0], tmp1.roi_back[1],
-                                 tmp1.roi_back[0] + size[0], tmp1.roi_back[1] + size[1]))
-            color_2 = get_color(self.device.image,
-                                (tmp2.roi_back[0], tmp2.roi_back[1],
-                                 tmp2.roi_back[0] + size[0], tmp2.roi_back[1] + size[1]))
-            color_3 = get_color(self.device.image,
-                                (tmp3.roi_back[0], tmp3.roi_back[1],
-                                 tmp3.roi_back[0] + size[0], tmp3.roi_back[1] + size[1]))
-            if color_similar(color_1, color_2):
-                return color_1
-            if color_similar(color_2, color_3):
-                return color_2
-            return color_3
+        def get_preset_click(prefix: str, number: int):
+            # 资产不存在时 getattr 返回 None（__getattribute__ 会先抛 AttributeError 使兜底不可达）
+            click = getattr(self, f'{prefix}_{number}', None)
+            if click is None:
+                logger.warning(f'Preset asset {prefix}_{number} not found, fallback to {prefix}_1')
+                click = getattr(self, f'{prefix}_1')
+            return click
+
+        def select_preset(click, color_size, unselected_color, label: str):
+            select_timer = Timer(30).start()
+            while True:
+                self.screenshot()
+                # roi_back 格式为 (x, y, w, h)，color_size 是取色区域的宽高
+                color_tmp = get_color(self.device.image,
+                                      (click.roi_back[0], click.roi_back[1], click.roi_back[0] + color_size[0],
+                                       click.roi_back[1] + color_size[1]))
+                if color_similar(color_tmp, unselected_color):
+                    if select_timer.reached():
+                        raise GameStuckError(f'Preset: select {label} timeout')
+                    self.click(click, interval=0.2)
+                    continue
+                break
 
         # 选择预设组
-        tmp = self.__getattribute__("C_PRESET_GROUP_" + str(pri_options.preset_group))
-        if tmp is None:
-            tmp = self.C_PRESET_GROUP_1
+        tmp = get_preset_click('C_PRESET_GROUP', pri_options.preset_group)
         color_size = [self.C_PRESET_GROUP_1.roi_back[2],
                       self.C_PRESET_GROUP_1.roi_back[3]]
         unselected_color = (224.9, 208.3, 187.4)
-        while True:
-            self.screenshot()
-            color_tmp = get_color(self.device.image,
-                                  (tmp.roi_back[0], tmp.roi_back[1], tmp.roi_back[0] + color_size[0],
-                                   tmp.roi_back[1] + color_size[1]))
-            if color_similar(color_tmp, unselected_color):
-                self.click(tmp, interval=0.2)
-                continue
-            break
+        select_preset(tmp, color_size, unselected_color, 'preset group')
         logger.info("Select preset group")
 
         # 选择预设的队伍
         time.sleep(0.5)
-        tmp = self.__getattribute__("C_PRESET_TEAM_" + str(pri_options.preset_team))
-        if tmp is None:
-            tmp = self.C_PRESET_TEAM_1
+        tmp = get_preset_click('C_PRESET_TEAM', pri_options.preset_team)
         color_size = [5, 5]
         unselected_color = (216.8, 185.0, 146.8)
-        while True:
-            self.screenshot()
-            color_tmp = get_color(self.device.image,
-                                  (tmp.roi_back[0], tmp.roi_back[1], tmp.roi_back[0] + color_size[0],
-                                   tmp.roi_back[1] + color_size[1]))
-            if color_similar(color_tmp, unselected_color):
-                self.click(tmp, interval=0.2)
-                continue
-            break
+        select_preset(tmp, color_size, unselected_color, 'preset team')
         self.click(tmp)
         logger.info("Select preset team")
 
         # 点击预设确认
         self.wait_until_appear(self.I_PRESET_ENSURE, wait_time=1)
-        click_timer = Timer(4).start()
+        click_timer = Timer(20).start()
         while 1:
             self.screenshot()
-            if click_timer.reached():
-                logger.warning("Switch preset failure")
             if not self.appear(self.I_PRESET_ENSURE):
                 break
+            if click_timer.reached():
+                raise GameStuckError('Switch preset failure: ensure timeout')
             if self.appear_then_click(self.I_PRESET_ENSURE, threshold=0.8, interval=1):
                 continue
         logger.info("Click preset ensure")
@@ -1410,10 +1540,18 @@ class BattleWait(BaseTask, GeneralBattleAssets):
             )
 
         # 等待那个准备的消失
+        prepare_timer = Timer(60).start()
         while 1:
             self.screenshot()
             if not self.appear(self.I_PREPARE_HIGHLIGHT):
                 break
+            if prepare_timer.reached():
+                logger.warning('Green mark: wait prepare disappear timeout, skip green mark')
+                state.done = True
+                return runtime.hook_enabled_update(
+                    enable=(),
+                    disable=('green',),
+                )
 
         if pri_options.green_mark_type == GreenMarkEnum.NAME:
             name = pri_options.green_mark_name
@@ -1441,8 +1579,8 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                             y = self.O_GREEN_MARK_AREA.roi[1] + ret.box[0, 1] + 30
                             best = {
                                 'name': ret.ocr_text,
-                                'x': min(1279, x),
-                                'y': min(719, y),
+                                'x': max(0, min(1279, int(x))),
+                                'y': max(0, min(719, int(y))),
                                 'similarity': similarity,
                             }
                     if best['similarity'] > 0.5:
@@ -1482,12 +1620,17 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                 case GreenMarkType.GREEN_MAIN:
                     x, y = self.C_GREEN_MAIN.coord()
                     logger.info("Green main")
+                case _:
+                    logger.warning(f'Unknown green mark: {pri_options.green_mark!r}')
 
-            # 判断有无坐标的偏移
-            self.appear_then_click(self.I_LOCAL)
-            time.sleep(0.3)
-            # 点击绿标
-            self.device.click(x, y)
+            if x is None or y is None:
+                logger.warning('Green mark coordinate is None, skip click')
+            else:
+                # 判断有无坐标的偏移
+                self.appear_then_click(self.I_LOCAL)
+                time.sleep(0.3)
+                # 点击绿标
+                self.device.click(x, y)
         state.done = True
         self.refresh_long_time()
         return runtime.hook_enabled_update(
@@ -1548,10 +1691,10 @@ class BattleWait(BaseTask, GeneralBattleAssets):
             self.appear(self.I_REWARD_GOLD),
             self.appear(self.I_REWARD_GOLD_SNAKE_SKIN)
         )
-        if not any([appear_ghost, appear_reward, appear_gold, appear_skin]):
+        if not any((appear_ghost, appear_reward, appear_gold, appear_skin)):
             return HookSignal.CONTINUE
         logger.info('Win battle')
-        timer = Timer(20).start()
+        timer = Timer(60).start()
         while 1:
             self.screenshot()
 
@@ -1562,7 +1705,7 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                 self.appear(self.I_REWARD_GOLD_SNAKE_SKIN)
             )
             # logger.info(f'_appear_ghost: {_appear_ghost} _appear_reward: {_appear_reward} _appear_gold: {_appear_gold} _appear_skin: {_appear_skin}')
-            if any([_appear_ghost, _appear_reward, _appear_gold, _appear_skin]):
+            if any((_appear_ghost, _appear_reward, _appear_gold, _appear_skin)):
                 self.click(action_click, interval=1.5)
             else:
                 logger.info('Get all reward')
@@ -1571,9 +1714,13 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                     enable=('completion',),
                     disable=tuple(['success', 'failure']),
                 )
-            if timer.reached_and_reset():
-                logger.warning('battle ')
-                break
+            if timer.reached():
+                logger.warning('Get reward timeout, hand over to completion')
+                pub.per_battle.success = BattleResult.SUCCESS
+                return runtime.hook_enabled_update(
+                    enable=('completion',),
+                    disable=tuple(['success', 'failure']),
+                )
         return HookSignal.CONTINUE
 
     @cached_property
@@ -1597,7 +1744,7 @@ class BattleWait(BaseTask, GeneralBattleAssets):
             return HookSignal.CONTINUE
 
         logger.info('Win battle')
-        timer = Timer(20).start()
+        timer = Timer(60).start()
         while 1:
             self.screenshot()
 
@@ -1617,7 +1764,7 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                 self.click(self.exclude_click_activity, interval=2.5)
             elif not self.appear(self.I_END_FIX_2):
                 self.screenshot()
-                if any([self.appear(self.I_UI_REWARD), self.appear(self.I_END_FIX_1), self.appear(self.I_END_FIX_2), self.appear(self.I_END_FIX_3)]):
+                if any((self.appear(self.I_UI_REWARD), self.appear(self.I_END_FIX_1), self.appear(self.I_END_FIX_2), self.appear(self.I_END_FIX_3))):
                     continue
                 logger.info('Get all reward')
                 pub.per_battle.success = BattleResult.SUCCESS
@@ -1626,9 +1773,13 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                     disable=tuple(['success', 'failure']),
                 )
 
-            if timer.reached_and_reset():
-                logger.warning('battle ')
-                break
+            if timer.reached():
+                logger.warning('Get reward timeout, hand over to completion')
+                pub.per_battle.success = BattleResult.SUCCESS
+                return runtime.hook_enabled_update(
+                    enable=('completion', ),
+                    disable=tuple(['success', 'failure']),
+                )
         return HookSignal.CONTINUE
 
 
@@ -1662,27 +1813,66 @@ class BattleWait(BaseTask, GeneralBattleAssets):
         if battle_wait_plan is None:
             battle_wait_plan = BattleWaitPlan()
 
-        setup_func = getattr(self, battle_wait_plan.function_setup_name, self._bw_setup_default)
-        setup_func()
-        runtime.hook_enabled_update(
-            enable=(),
-            disable=('setup',),
-        )
-        handlers = [getattr(self, func_name, None) for func_name in battle_wait_plan.sequence_function_names()]
-        self.setup_hook(handlers=handlers)
+        if runtime._battle_active:
+            raise RuntimeError('battle_wait_with_strategy is not reentrant: another battle is already running')
+        runtime._battle_active = True
+        # _bw_setup_default 会改写共享奖励资产的 name，结束时必须恢复
+        reward_names = (self.C_REWARD_1.name, self.C_REWARD_2.name, self.C_REWARD_3.name)
+        try:
+            setup_name = battle_wait_plan.function_setup_name
+            setup_func = getattr(self, setup_name, None)
+            if not callable(setup_func):
+                raise AttributeError(
+                    f'Battle wait setup handler not found: {setup_name!r} '
+                    f'(setup strategy={battle_wait_plan.setup!r})'
+                )
+            setup_func()
+            runtime.hook_enabled_update(
+                enable=(),
+                disable=('setup',),
+            )
+            handlers = []
+            for func_name in battle_wait_plan.sequence_function_names():
+                handler = getattr(self, func_name, None)
+                if not callable(handler):
+                    raise AttributeError(
+                        f'Battle wait handler not found: {func_name!r} '
+                        f'(event={runtime.hook2event(func_name)!r})'
+                    )
+                handlers.append(handler)
+            self.setup_hook(handlers=handlers)
 
-        while True:
-            self.screenshot()
-            hook_enabled = runtime.hook_enabled()
-            # self.state_show()
-            for handler in handlers:
-                if runtime.hook2event(handler.__name__) not in hook_enabled:
-                    continue
-                result = handler()
-                if handler.__name__.startswith('_bw_completion') and result == HookSignal.DONE:
-                    return runtime.pub_ctx.per_battle.success == BattleResult.SUCCESS
-                if result == HookSignal.CONTINUE:
-                    continue
+            # 无进展 300s 判定卡死（hook 集合变化或 handler 产生动作即算进展）；
+            # 整场 1800s 硬上限作为兜底，防止 handler 内部状态机停滞时永久挂死
+            progress_timer = Timer(300).start()
+            hard_timer = Timer(1800).start()
+            last_enabled = frozenset(runtime.hook_enabled())
+            while True:
+                self.screenshot()
+                hook_enabled = runtime.hook_enabled()
+                enabled_snapshot = frozenset(hook_enabled)
+                if enabled_snapshot != last_enabled:
+                    last_enabled = enabled_snapshot
+                    progress_timer.reset()
+                if progress_timer.reached() or hard_timer.reached():
+                    raise GameStuckError('Battle wait timeout')
+                # self.state_show()
+                for handler in handlers:
+                    if runtime.hook2event(handler.__name__) not in hook_enabled:
+                        continue
+                    result = handler()
+                    if result == HookSignal.DONE:
+                        # DONE 表示流程结束，对所有 handler 统一生效
+                        return runtime.pub_ctx.per_battle.success == BattleResult.SUCCESS
+                    if result == HookSignal.BUSY:
+                        # BUSY 表示本轮已处理（产生动作即进展），重置无进展计时
+                        progress_timer.reset()
+                        break
+                    if result == HookSignal.CONTINUE:
+                        continue
+        finally:
+            runtime._battle_active = False
+            self.C_REWARD_1.name, self.C_REWARD_2.name, self.C_REWARD_3.name = reward_names
 
     @classmethod
     def setup_hook(cls, handlers: list[Callable]):

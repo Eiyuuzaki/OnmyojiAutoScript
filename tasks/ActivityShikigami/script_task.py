@@ -1,13 +1,11 @@
 # This Python file uses the following encoding: utf-8
 # @author runhey
 # github https://github.com/runhey
-from enum import Enum, auto
 from time import sleep
 from datetime import datetime, timedelta
 import cv2
 import numpy as np
 import random
-from typing import Any
 from cached_property import cached_property
 
 from module.atom.image import RuleImage
@@ -22,9 +20,8 @@ from tasks.base_task import BaseTask
 from tasks.Component.GeneralBattle.battle_wait import battle_wait_strategy, battle_wait_options
 from tasks.Component.GeneralBattle.battle import Battle
 from tasks.ActivityShikigami.assets import ActivityShikigamiAssets
-from tasks.ActivityShikigami.config import SwitchSoulConfig, GeneralBattleConfig, ActivityShikigami
+from tasks.ActivityShikigami.config import GeneralBattleConfig, ActivityShikigami
 from tasks.Component.BaseActivity.base_activity import BaseActivity
-from tasks.Component.BaseActivity.config_activity import GeneralClimb
 from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
 from tasks.GameUi.game_ui import GameUi
 import tasks.Component.GeneralBattle.config_general_battle
@@ -34,14 +31,24 @@ import tasks.ActivityShikigami.page as game
 def _prepare_image_for_ocr(image: np.ndarray, asset: RuleOcr) -> np.ndarray:
     image_copy = image.copy()
     x, y, w, h = asset.roi
+    img_h, img_w = image_copy.shape[:2]
+    # Clip the ROI to the screenshot; an empty/out-of-bounds ROI would
+    # make the color conversion and thresholding below raise.
+    x = max(0, min(x, img_w))
+    y = max(0, min(y, img_h))
+    w = max(0, min(w, img_w - x))
+    h = max(0, min(h, img_h - y))
+    if w == 0 or h == 0:
+        logger.warning(f"Invalid OCR ROI {asset.roi} for asset '{asset.name}', skip preprocessing")
+        return image_copy
     roi_to_process = image_copy[y:y + h, x:x + w]
     if len(roi_to_process.shape) == 3:
         gray_image = cv2.cvtColor(roi_to_process, cv2.COLOR_BGR2GRAY)
     else:
         gray_image = roi_to_process
-    # 自适应二值化
+    # 自适应二值化（正反两份共用同一次 Otsu 阈值）
     _, binary_norm = cv2.threshold(gray_image, 127, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-    _, binary_inv = cv2.threshold(gray_image, 127, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    binary_inv = cv2.bitwise_not(binary_norm)
     if cv2.countNonZero(binary_norm) < cv2.countNonZero(binary_inv):
         binary_correct = binary_norm
     else:
@@ -88,7 +95,7 @@ class StateMachine(BaseTask):
     _count_map = None
 
     @cached_property
-    def conf(self) -> GeneralClimb:
+    def conf(self) -> ActivityShikigami:
         return self.config.model.activity_shikigami
 
     @property
@@ -149,6 +156,10 @@ class ScriptTask(StateMachine, GameUi, Battle, BaseActivity, SwitchSoul, Activit
     """
 
     def run(self) -> None:
+        # Reset per-run state so a reused instance cannot inherit the
+        # previous run's climb index or counts.
+        self.run_idx = 0
+        self._count_map = None
         self.limit_time: timedelta = self.conf.general_climb.limit_time_v
         #
         for climb_type in self.conf.general_climb.run_sequence_v:
@@ -233,7 +244,6 @@ class ScriptTask(StateMachine, GameUi, Battle, BaseActivity, SwitchSoul, Activit
         # self.switch_climb_mode_in_game('pass')
 
         ocr_limit_timer = Timer(1).start()
-        click_limit_timer = Timer(4).start()
         while 1:
             self.screenshot()
             self.put_status()
@@ -345,6 +355,7 @@ class ScriptTask(StateMachine, GameUi, Battle, BaseActivity, SwitchSoul, Activit
         更新前请先看 ./README.md
         """
         logger.hr(f'Start run climb type AP100')
+        logger.warning('AP100 climb is not implemented yet, skipping')
 
     def start_battle(self):
         click_times, max_times = 0, random.randint(4, 8)
@@ -440,11 +451,14 @@ class ScriptTask(StateMachine, GameUi, Battle, BaseActivity, SwitchSoul, Activit
         from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig as gbc
         self.conf.validate_switch_preset()
         enable_preset = getattr(self.conf.general_battle, f'enable_{self.climb_type}_preset', False)
-        group, team = getattr(self.conf.switch_soul_config, f'{self.climb_type}_group_team').split(',')
+        group, team = 1, 1
+        if enable_preset:
+            # validate_switch_preset above already guaranteed the format.
+            group, team = getattr(self.conf.switch_soul_config, f'{self.climb_type}_group_team').split(',')
         return gbc(lock_team_enable=not enable_preset,
                    preset_enable=enable_preset,
-                   preset_group=group if enable_preset else 1,
-                   preset_team=team if enable_preset else 1,
+                   preset_group=group,
+                   preset_team=team,
                    green_enable=getattr(self.conf.general_battle, f'enable_{self.climb_type}_green', False),
                    green_mark=getattr(self.conf.general_battle, f'{self.climb_type}_green_mark'),
                    random_click_swipt_enable=getattr(self.conf.general_battle, f'enable_{self.climb_type}_anti_detect',

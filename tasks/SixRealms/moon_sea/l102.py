@@ -1,4 +1,6 @@
 
+from module.base.timer import Timer
+from module.exception import GameStuckError
 from module.logger import logger
 from tasks.SixRealms.moon_sea.skills import MoonSeaSkills
 
@@ -8,7 +10,10 @@ class MoonSeaL102(MoonSeaSkills):
         logger.hr('Start Island battle')
         logger.info('Island 102')
         is_imitation = None
+        detect_timeout = Timer(60).start()
         while 1:
+            if detect_timeout.reached():
+                raise GameStuckError('Island 102 screen detection timed out')
             self.screenshot()
             if self.appear(self.I_COIN_RIGHT_TOP):
                 is_imitation = False
@@ -19,7 +24,10 @@ class MoonSeaL102(MoonSeaSkills):
         if not is_imitation:
             logger.info('Transfer skill')
             logger.info('Do not transfer skill and exit')
+            transfer_exit_timeout = Timer(60).start()
             while 1:
+                if transfer_exit_timeout.reached():
+                    raise GameStuckError('Island 102 transfer exit timed out')
                 self.screenshot()
                 if self.in_main():
                     break
@@ -39,9 +47,15 @@ class MoonSeaL102(MoonSeaSkills):
         # 仿造
         logger.info('Imitate')
         cnt_imitate = 0
+        imitate_timeout = Timer(60).start()
         while 1:
+            if imitate_timeout.reached():
+                raise GameStuckError('Island 102 imitation timed out')
             self.screenshot()
             if self.in_main():
+                # 只有仿造成功回到主界面才计入技能等级
+                self.cnt_skill101 += 1
+                logger.info(f'Skill 101 level: {self.cnt_skill101}')
                 break
             if self.appear_then_click(self.I_IMITATE_1, interval=2.5):
                 continue
@@ -52,7 +66,10 @@ class MoonSeaL102(MoonSeaSkills):
             if cnt_imitate >= 3:
                 logger.info('Finish Imitate Fail')
                 logger.info('The most possible reason is that the skill is max level')
+                failure_exit_timeout = Timer(60).start()
                 while 1:
+                    if failure_exit_timeout.reached():
+                        raise GameStuckError('Island 102 imitation failure exit timed out')
                     self.screenshot()
                     if self.in_main():
                         break
@@ -62,8 +79,6 @@ class MoonSeaL102(MoonSeaSkills):
             if self.appear_then_click(self.I_IMITATE, interval=1):
                 cnt_imitate += 1
                 continue
-        self.cnt_skill101 += 1
-        logger.info(f'Skill 101 level: {self.cnt_skill101}')
         logger.info('Finish Imitate')
 
 

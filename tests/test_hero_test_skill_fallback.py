@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from module.atom.click import RuleClick
+from module.base.timer import Timer
 from tasks.HeroTest.config import SkillMode
 from tasks.HeroTest.script_task import ScriptTask
 
@@ -81,7 +82,12 @@ class HeroTestSkillFallbackTests(unittest.TestCase):
 
     def test_empty_hero2_pvp_priority_list_does_not_retry_forever(self):
         task = ScriptedHeroTest(mode=SkillMode.PVP)
-        self.assert_fallback_then_confirm(task, 'hero2_skill_wait')
+        # 生产代码对空技能表直接走随机兜底，不进入 10s 重试循环：
+        # 不截图重试（frames=0），仍须先点随机 buff 再确认关闭面板。
+        self.assertTrue(task.hero2_skill_wait())
+        self.assertEqual([event for event, _ in task.events], ['fallback', 'confirm'])
+        self.assertIsInstance(task.events[0][1], RuleClick)
+        self.assertEqual(task.frames, 0)
 
     def test_hero1_recognized_skills_keep_their_priority(self):
         task = ScriptedHeroTest()
@@ -116,6 +122,62 @@ class HeroTestSkillFallbackTests(unittest.TestCase):
                 self.run_selection(task, method)
                 self.assertEqual(task.events, [])
                 self.assertEqual(task.frames, 2)
+
+
+class TimerContractTests(unittest.TestCase):
+    """Real Timer semantics under a controlled clock.
+
+    The skill-fallback tests above replace Timer wholesale, so they can
+    only verify pre-scripted timeout branches. These pin the real
+    start/reached/reached_and_reset contract (including the count
+    confirmation semantics) without real waiting.
+    """
+
+    def setUp(self):
+        self.now = [1000.0]
+        fake_time = SimpleNamespace(
+            time=lambda: self.now[0],
+            sleep=lambda seconds: self.now.__setitem__(0, self.now[0] + seconds),
+        )
+        patcher = patch('module.base.timer.time', fake_time)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def advance(self, seconds):
+        self.now[0] += seconds
+
+    def test_reached_only_after_limit(self):
+        timer = Timer(10).start()
+        self.assertFalse(timer.reached())
+        self.advance(9)
+        self.assertFalse(timer.reached())
+        self.advance(2)
+        self.assertTrue(timer.reached())
+
+    def test_start_is_idempotent_and_reset_restarts(self):
+        timer = Timer(10).start()
+        self.advance(5)
+        timer.start()  # already started: must not restart the clock
+        self.advance(6)
+        self.assertTrue(timer.reached())
+        timer.reset()
+        self.assertFalse(timer.reached())
+        self.advance(11)
+        self.assertTrue(timer.reached())
+
+    def test_reached_and_reset(self):
+        timer = Timer(10).start()
+        self.assertFalse(timer.reached_and_reset())
+        self.advance(11)
+        self.assertTrue(timer.reached_and_reset())
+        self.assertFalse(timer.reached())
+
+    def test_count_requires_confirmations_after_expiry(self):
+        timer = Timer(10, count=2).start()
+        self.advance(11)
+        self.assertFalse(timer.reached())
+        self.assertFalse(timer.reached())
+        self.assertTrue(timer.reached())
 
 
 if __name__ == '__main__':

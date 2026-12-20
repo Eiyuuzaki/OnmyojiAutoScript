@@ -34,7 +34,7 @@ class HeroTestConfig(BaseModel):
     # 限制时间
     limit_time: Time = Field(default=Time(minute=30), description="limit_time_help")
     # 限制次数
-    limit_count: int = Field(default=100, description="limit_count_help")
+    limit_count: int = Field(default=100, ge=1, description="limit_count_help")
     # 是否开启经验加成
     exp_50_buff_enable_help: bool = Field(default=False, description="打开经验50%加成")
     exp_100_buff_enable_help: bool = Field(

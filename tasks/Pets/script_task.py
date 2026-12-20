@@ -2,7 +2,8 @@
 # @author runhey
 # github https://github.com/runhey
 from module.logger import logger
-from module.exception import TaskEnd
+from module.exception import TaskEnd, GameStuckError
+from module.base.timer import Timer
 
 from tasks.GameUi.game_ui import GameUi
 from tasks.GameUi.page import page_main
@@ -15,10 +16,13 @@ class ScriptTask(GameUi, PetsAssets):
         self.goto_page(page_main)
         con: PetsConfig = self.config.pets.pets_config
         # 进入
+        enter_timer = Timer(120).start()
         while 1:
             self.screenshot()
             if self.appear(self.I_PET_FEAST):
                 break
+            if enter_timer.reached():
+                raise GameStuckError('Pets: timeout entering pet house')
             if self.appear_then_click(self.I_PET_HOUSE, interval=1):
                 continue
             if self.appear_then_click(self.I_PET_CLAW, interval=1):
@@ -40,7 +44,13 @@ class ScriptTask(GameUi, PetsAssets):
         """
         logger.hr('Feed', 3)
         self.ui_click(self.I_PET_FEAST, self.I_PET_FEED)
-        number = self.O_PET_FEED_AP.ocr(self.device.image)
+        # Digit OCR 失败也返回 0：连续 3 次读到 0 才认定已经投喂，避免单帧误读跳过投喂
+        number = 0
+        for _ in range(3):
+            self.screenshot()
+            number = self.O_PET_FEED_AP.ocr(self.device.image)
+            if number != 0:
+                break
         if number == 0:
             # 已经投喂过了
             logger.warning('Already feed')

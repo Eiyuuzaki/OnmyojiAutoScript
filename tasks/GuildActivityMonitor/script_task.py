@@ -60,13 +60,21 @@ class ScriptTask(GameUi, GuildActivityMonitorAssets):
     def monitor_activities(self, keyword_map: dict):
         """启动活动监控循环"""
         monitor_config = self.config.guild_activity_monitor.guild_activity_monitor_combat_time
-        interval = monitor_config.detection_interval
+        # 配置模型无下界约束，在使用处钳制：负间隔会让 sleep 抛异常，非正时长/复查间隔无意义
+        interval = max(1, int(monitor_config.detection_interval))
+        duration = int(monitor_config.monitor_duration)
         use_ocr = monitor_config.use_ocr
         keywords = list(keyword_map.keys())
-        logger.info(f"开始阴阳寮活动监控，持续{monitor_config.monitor_duration}分钟，"
+        if not keywords:
+            logger.info("未启用任何活动监控，结束监控")
+            raise TaskEnd('GuildActivityMonitor')
+        if duration <= 0:
+            logger.warning(f"监控时长配置无效: {duration}，跳过监控")
+            raise TaskEnd('GuildActivityMonitor')
+        logger.info(f"开始阴阳寮活动监控，持续{duration}分钟，"
                     f"每{interval}秒检测一次，模式: {'ocr' if use_ocr else 'adb'}")
 
-        check_timer = Timer(monitor_config.monitor_duration * 60)
+        check_timer = Timer(duration * 60)
         check_timer.start()
         log_timer = Timer(60)
         log_timer.start()
@@ -106,7 +114,8 @@ class ScriptTask(GameUi, GuildActivityMonitorAssets):
                     if task_name:
                         self.trigger_activity_task(notification_text, task_name)
 
-            time.sleep(interval)
+            # 休眠不超过剩余监控时长，避免临近截止时多等一整个间隔
+            time.sleep(min(interval, max(0.0, check_timer.remain())))
 
     def trigger_activity_task(self, keyword, task_name):
         """检测到活动关键字后拉起对应任务并结束监控"""
@@ -114,8 +123,8 @@ class ScriptTask(GameUi, GuildActivityMonitorAssets):
         monitor_config = self.config.guild_activity_monitor.guild_activity_monitor_combat_time
         self.set_next_run(task=task_name, success=False, finish=False, server=False, target=datetime.now())
         self.set_next_run(task='GuildActivityMonitor', success=False, finish=False, server=False,
-                          target=datetime.now() + timedelta(minutes=monitor_config.recheck_interval))
-        raise TaskEnd('GuildActivityMonitor')
+                          target=datetime.now() + timedelta(minutes=max(1, int(monitor_config.recheck_interval))))
+        raise TaskEnd('GuildActivityMonitor', success=False)
 
     def get_notification_info(self, keywords: list) -> tuple:
         """通过adb读取系统通知，返回最新活动通知的时间戳和关键字"""

@@ -6,7 +6,7 @@ import time
 from module.logger import logger
 from module.base.timer import Timer
 
-from tasks.GameUi.page import page_main, page_summon
+from tasks.GameUi.page import page_summon
 from tasks.GameUi.game_ui import GameUi
 from tasks.RichMan.assets import RichManAssets
 from tasks.RichMan.config import Shrine as ConfigShrine
@@ -21,7 +21,11 @@ class Shrine(GameUi, RichManAssets):
             return
         self.goto_page(page_summon)
 
+        enter_timeout = Timer(120).start()
         while 1:
+            if enter_timeout.reached():
+                logger.warning('Enter shrine timeout')
+                return
             self.screenshot()
             if self.appear(self.I_S_NEXT_PERIOD):
                 break

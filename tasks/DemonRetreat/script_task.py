@@ -2,18 +2,16 @@
 # @author runhey
 # github https://github.com/runhey
 from time import sleep
-from datetime import timedelta, datetime, time
-from cached_property import cached_property
+from datetime import datetime, time
 
-from module.exception import TaskEnd
+from module.exception import TaskEnd, GameStuckError
 from module.logger import logger
 from module.base.timer import Timer
 
 from tasks.GameUi.game_ui import GameUi
-from tasks.GameUi.page import page_main, page_hunt, page_shikigami_records, page_guild
+from tasks.GameUi.page import page_main, page_shikigami_records, page_guild
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
 from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig
-from tasks.Component.GeneralInvite.general_invite import GeneralInvite
 from tasks.Component.SwitchSoul.switch_soul import SwitchSoul
 from tasks.DemonRetreat.assets import DemonRetreatAssets
 from tasks.AbyssShadows.assets import AbyssShadowsAssets
@@ -62,7 +60,7 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, DemonRetreatAssets, AbyssSha
                 pass
             self.goto_main()
             self.set_next_run(task='DemonRetreat', finish=False, server=True, success=False)
-            raise TaskEnd
+            raise TaskEnd(success=False)
 
         # 首领退治战斗
         success = self.demon_retreat()
@@ -94,7 +92,7 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, DemonRetreatAssets, AbyssSha
         else:
             self.set_next_run(task="DemonRetreat", finish=True, server=True, success=False)
 
-        raise TaskEnd
+        raise TaskEnd(success=success)
 
 
 
@@ -213,11 +211,7 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, DemonRetreatAssets, AbyssSha
         if self.is_in_battle(False):
             self.green_mark(config.green_enable, config.green_mark)
 
-        win = self.battle_wait(config.random_click_swipt_enable)
-        if win:
-            return True
-        else:
-            return False
+        return self.battle_wait(config.random_click_swipt_enable)
 
 
 
@@ -234,8 +228,12 @@ class ScriptTask(GameUi, GeneralBattle, SwitchSoul, DemonRetreatAssets, AbyssSha
         logger.info("Start battle process")
         stuck_timer = Timer(180)
         stuck_timer.start()
+        # 本地硬上限：设备卡死检测会被每次点击重置，不能只靠它兜底
+        hard_timer = Timer(480).start()
         while 1:
             self.screenshot()
+            if hard_timer.reached():
+                raise GameStuckError('DemonRetreat battle timeout after 480s')
             if self.appear(self.I_WIN):
                 logger.info('Battle win')
                 self.ui_click_until_disappear(self.I_WIN)

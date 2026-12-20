@@ -29,19 +29,16 @@ class ScriptTask(KekkaiActivationScriptTask):
         logger.hr('Costume Test Start')
         timer = Timer(5)
         timer.start()
-        while 1:
+        logger.info('Detecting images...')
+        while not timer.reached():
             self.screenshot()
-            logger.info('Detecting images...')
 
             for i in images_count:
                 if self.appear(i[0]):
                     i[1] += 1
-                    # logger.info('Find image %s %d times' % (i[0], i[1]))
 
-            if timer.reached():
-                # 五秒测试结束
-                logger.info('Five seconds test over')
-                break
+        # 五秒测试结束
+        logger.info('Five seconds test over')
 
         print('--------------------------------------------------------')
         print('%-20s   %s' % ('Image', 'Count'))

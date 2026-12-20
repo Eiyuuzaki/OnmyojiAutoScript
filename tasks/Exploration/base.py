@@ -3,7 +3,6 @@
 # github https://github.com/runhey
 import time
 import numpy as np
-import random
 from enum import Enum
 from cached_property import cached_property
 from datetime import timedelta, datetime
@@ -13,20 +12,17 @@ from tasks.Component.GeneralRoom.general_room import GeneralRoom
 from tasks.Component.GeneralInvite.general_invite import GeneralInvite
 from tasks.Component.ReplaceShikigami.replace_shikigami import ReplaceShikigami
 from tasks.Exploration.assets import ExplorationAssets
-from tasks.Exploration.config import ChooseRarity, AutoRotate, AttackNumber, UpType
+from tasks.Exploration.config import ChooseRarity, UpType
 from tasks.Component.GeneralBattle.general_battle import GeneralBattle
 from tasks.GameUi.game_ui import GameUi
 from tasks.GameUi.page import page_shikigami_records, page_main
 import tasks.Exploration.page as pages
-from tasks.RealmRaid.script_task import ScriptTask as RealmRaidScriptTask
 from tasks.Utils.config_enum import ShikigamiClass
 
 from module.logger import logger
 from module.base.timer import Timer
-from module.exception import RequestHumanTakeover, TaskEnd, GameStuckError
-from module.atom.image_grid import ImageGrid
+from module.exception import TaskEnd, GameStuckError
 from module.atom.animate import RuleAnimate
-from module.base.utils import load_image
 
 class Scene(Enum):
     UNKNOWN = 0  #
@@ -381,6 +377,10 @@ class BaseExploration(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, Replace
                 # 现在改为左右各扩 50-80，强制只找垂直线附近的战斗图标
                 roi_back_y = max(0, y - 300)      # 向上找300像素
                 roi_back_h = y - 20 - roi_back_y  #直到UP图标上方20像素截止
+                if roi_back_h <= 0:
+                    # UP 图标贴近屏幕顶部，其上方没有可搜索区域
+                    logger.info('UP icon too close to top, no search area above')
+                    return None
                 
                 # 左右范围缩窄：防止误触旁边的怪
                 roi_back_x = max(0, x - 60)       
@@ -395,22 +395,15 @@ class BaseExploration(GameUi, GeneralBattle, GeneralRoom, GeneralInvite, Replace
                 )
                 
                 if matches:
-                    distances = []
-                    for match in matches:
-                        # 这里假设 match[1], match[2] 是 x, y
+                    def weighted_distance(match):
+                        # match 结构为 (score, x, y, w, h)，坐标为全局坐标
                         x_match = match[1] + match[3] / 2  # 战斗图标中心 X
                         y_match = match[2] + match[4] / 2  # 战斗图标中心 Y
-                        
                         # 这样能完美避开“距离很近但属于隔壁怪”的情况
-                        x_diff = abs(x_center - x_match)
-                        y_diff = abs(y_center - y_match)
-                        weighted_distance = (x_diff * 3) + y_diff
-                        
-                        distances.append((weighted_distance, match))
-                    
-                    # 按加权距离排序，取最正对着的一个
-                    distances.sort(key=lambda x: x[0], reverse=False)
-                    match = distances[0][1]
+                        return abs(x_center - x_match) * 3 + abs(y_center - y_match)
+
+                    # 取加权距离最小、最正对着 UP 图标的一个
+                    match = min(matches, key=weighted_distance)
                     
                     roi_front = list(match[1:])  # x,y,w,h
                     self.I_NORMAL_BATTLE_BUTTON.roi_front = roi_front
@@ -574,5 +567,4 @@ if __name__ == "__main__":
         # print(t.search_up_fight(UpType.EXP))
         t.screenshot()
         print(t.get_current_scene())
-    from PIL import Image
     # Image.fromarray(t.device.image.astype(np.uint8)).show()

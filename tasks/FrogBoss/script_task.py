@@ -14,8 +14,6 @@ from module.atom.click import RuleClick
 from module.atom.image import RuleImage
 from module.base.timer import Timer
 
-from tasks.GameUi.game_ui import GameUi
-from tasks.GameUi.page import page_main
 from tasks.Component.RightActivity.right_activity import RightActivity
 from tasks.Component.GeneralBattle.assets import GeneralBattleAssets
 from tasks.Component.config_base import TimeDelta
@@ -42,6 +40,7 @@ class ScriptTask(RightActivity, FrogBossAssets, GeneralBattleAssets):
             self.appear_then_click(self.I_FROG_LOG, interval=2)
         else:
             raise GameStuckError('FrogBoss record page did not open')
+        read_completed = False
         try:
             # Read only the currently visible rows; never scroll the record page.
             readings = []
@@ -57,6 +56,7 @@ class ScriptTask(RightActivity, FrogBossAssets, GeneralBattleAssets):
                 for stamp, won, side in dict.fromkeys(readings[0]):
                     result = self.oas_history.settle_record(stamp, won, selected_side=side)
                     logger.info(f'frog_oas record result: {result}, time={stamp}, won={won}, selected={side}')
+            read_completed = True
         finally:
             timer = Timer(10).start()
             while not timer.reached():
@@ -65,7 +65,10 @@ class ScriptTask(RightActivity, FrogBossAssets, GeneralBattleAssets):
                     break
                 self.appear_then_click(self.I_FROG_LOG_CLOSE, interval=2)
             else:
-                raise GameStuckError('FrogBoss record page did not close')
+                # 关闭失败不能掩盖读取阶段的原始异常
+                if read_completed:
+                    raise GameStuckError('FrogBoss record page did not close')
+                logger.error('FrogBoss record page did not close (original error preserved)')
 
     def enter_frog_boss(self):
         self.screenshot()
@@ -89,10 +92,14 @@ class ScriptTask(RightActivity, FrogBossAssets, GeneralBattleAssets):
         self.enter_frog_boss()
         history_checked = False
         idle_timer = Timer(5).start()
+        progress_timer = Timer(600).start()
         # 进入主界面
         while 1:
             self.screenshot()
+            if progress_timer.reached():
+                raise GameStuckError('FrogBoss no progress for 600 seconds')
             if self._try_next_competition_fallback(idle_timer):
+                progress_timer.reset()
                 continue
 
             if not history_checked and self.config.model.frog_boss.frog_boss_config.strategy_frog == Strategy.Oas:
@@ -102,48 +109,63 @@ class ScriptTask(RightActivity, FrogBossAssets, GeneralBattleAssets):
                     self.record_oas_history_page()
                     history_checked = True
                     idle_timer.reset()
+                    progress_timer.reset()
                     continue
 
             # 已经下注
             if self.appear(self.I_BETTED):
+                progress_timer.reset()
                 logger.info('You have betted')
                 break
             # 休息中
             if self.appear(self.I_FROG_BOSS_REST):
+                progress_timer.reset()
                 logger.info('Frog Boss Rest')
                 break
             # 竞猜成功
             if self.appear(self.I_BET_SUCCESS):
+                progress_timer.reset()
                 logger.info('You bet win')
                 self.detect()
                 while 1:
                     self.screenshot()
+                    if progress_timer.reached():
+                        raise GameStuckError('FrogBoss no progress for 600 seconds')
                     if self._try_next_competition_fallback(idle_timer):
+                        progress_timer.reset()
                         continue
                     # 下一局可能直接进入休息中，而不再显示左右投注入口。
                     if self.appear(self.I_FROG_BOSS_REST):
+                        progress_timer.reset()
                         break
                     if self.appear(self.I_BET_LEFT) and self.appear(self.I_BET_RIGHT):
+                        progress_timer.reset()
                         break
                     if self.appear_then_click(self.I_BET_SUCCESS_BOX, interval=1):
                         idle_timer.reset()
+                        progress_timer.reset()
                         continue
                     if self.appear_then_click(self.I_REWARD, interval=2):
                         idle_timer.reset()
+                        progress_timer.reset()
                         continue
                     if self.appear_then_click(self.I_NEXT_COMPETITION, interval=4):
                         idle_timer.reset()
+                        progress_timer.reset()
                         continue
                 continue
             # 竞猜失败
             if self.appear(self.I_BET_FAILURE):
+                progress_timer.reset()
                 logger.info('You bet lose')
                 if self.ui_click_until_disappear(self.I_NEXT_COMPETITION):
                     idle_timer.reset()
+                    progress_timer.reset()
                 self.detect()
                 continue
             # 正式竞猜
             if self.appear(self.I_BET_LEFT) and self.appear(self.I_BET_RIGHT):
+                progress_timer.reset()
                 self.do_bet()
                 idle_timer.reset()
                 continue
@@ -174,19 +196,33 @@ class ScriptTask(RightActivity, FrogBossAssets, GeneralBattleAssets):
         else:
             time_set = time_set.replace(hour=12)
 
-        self.set_next_run(task='FrogBoss', target=time_set - time_delta)
+        target = time_set - time_delta
+        if target <= time_now:
+            # 提前量大于距下一轮的时间时，退到轮次边界，避免排程到过去造成立即重跑循环
+            logger.warning(f'before_end_frog {time_delta} is too large, clamp next run to {time_set}')
+            target = time_set
+        self.set_next_run(task='FrogBoss', target=target)
 
     def do_bet(self):
         logger.hr('do bet', level=2)
         self.screenshot()
         count_left = self.O_LEFT_COUNT.ocr(self.device.image)
         count_right = self.O_RIGHT_COUNT.ocr(self.device.image)
+        if count_left == 0 and count_right == 0:
+            # Digit OCR 失败哨兵为 0：双 0 时重读一次，仍双 0 则拒绝盲目下注
+            self.screenshot()
+            count_left = self.O_LEFT_COUNT.ocr(self.device.image)
+            count_right = self.O_RIGHT_COUNT.ocr(self.device.image)
+            if count_left == 0 and count_right == 0:
+                raise GameStuckError('FrogBoss bet counts OCR failed (both 0)')
         match self.config.model.frog_boss.frog_boss_config.strategy_frog:
             case Strategy.Majority:
                 click_image = self.I_BET_LEFT if count_left > count_right else self.I_BET_RIGHT
             case Strategy.Minority:
                 click_image = self.I_BET_LEFT if count_left < count_right else self.I_BET_RIGHT
             case Strategy.Bilibili:
+                # Bilibili 策略尚未实现，明确回退为多数策略而不是静默替代
+                logger.warning('Bilibili strategy is not implemented, fall back to Majority')
                 click_image = self.I_BET_LEFT if count_left > count_right else self.I_BET_RIGHT
             case Strategy.Dashen:
                 click_image = self.get_dashen(count_left, count_right)
@@ -231,6 +267,7 @@ class ScriptTask(RightActivity, FrogBossAssets, GeneralBattleAssets):
         logger.info('Formal bet')
         timer = Timer(20).start()
         gold_selected = False
+        gold_reselected = False
         submit_attempts = 0
         while not timer.reached():
             self.screenshot()
@@ -254,6 +291,13 @@ class ScriptTask(RightActivity, FrogBossAssets, GeneralBattleAssets):
             if submit_attempts < 3 and self.appear_then_click(self.I_BET_SURE, interval=3):
                 submit_attempts += 1
                 continue
+            if submit_attempts >= 3 and not gold_reselected:
+                # 多次提交未生效，可能是金币袋点击未真正选中：重新选一次
+                logger.warning('Bet submit did not take effect, re-select gold bag')
+                gold_selected = False
+                gold_reselected = True
+                submit_attempts = 0
+                continue
         raise GameStuckError(
             f'FrogBoss betting confirmation timeout: gold_selected={gold_selected}, '
             f'submit_attempts={submit_attempts}'
@@ -276,10 +320,10 @@ class ScriptTask(RightActivity, FrogBossAssets, GeneralBattleAssets):
 
     def get_bilibili(self) -> RuleImage:
         """
-        获取博主的策略选择
+        获取博主的策略选择（尚未实现，调用方应回退其他策略）
         :return:
         """
-        pass
+        raise NotImplementedError('Bilibili strategy is not implemented')
 
     def get_dashen(self, count_left, count_right) -> RuleImage:
         """
@@ -291,10 +335,16 @@ class ScriptTask(RightActivity, FrogBossAssets, GeneralBattleAssets):
         red_regex = re.compile(r'(押红|押左|压红|压左|红方|红色|我红|我左|红优|左|红六|红七|红八|红九|红十|91开|82开|73开|64开)')
         blue_regex = re.compile(r'(押蓝|押右|压蓝|压右|蓝方|蓝色|我蓝|我右|蓝优|右|蓝六|蓝七|蓝八|蓝九|蓝十|19开|28开|37开|46开)')
 
+        session = requests.Session()
+
         # 获取 feedId 的函数
         def get_feed_id(uid):
             url = f'https://inf.ds.163.com/v1/web/feed/basic/getSomeOneFeeds?feedTypes=1,2,3,4,6,7,10,11&someOneUid={uid}'
-            response = requests.get(url)
+            try:
+                response = session.get(url, timeout=10)
+            except requests.RequestException as e:
+                logger.warning(f'get_feed_id request failed: {e}')
+                return None
             if response.status_code == 200:
                 data = response.json()
                 if 'result' in data and 'feeds' in data['result'] and len(data['result']['feeds']) > 0:
@@ -304,7 +354,11 @@ class ScriptTask(RightActivity, FrogBossAssets, GeneralBattleAssets):
         # 获取 feed 详细信息的函数
         def get_feed_details(feed_id):
             url = f'https://inf.ds.163.com/v1/web/feed/basic/facade?feedId={feed_id}'
-            response = requests.get(url)
+            try:
+                response = session.get(url, timeout=10)
+            except requests.RequestException as e:
+                logger.warning(f'get_feed_details request failed: {e}')
+                return None
             if response.status_code == 200:
                 data = response.json()
                 try:
@@ -330,14 +384,20 @@ class ScriptTask(RightActivity, FrogBossAssets, GeneralBattleAssets):
             # now = datetime(year=2024, month=10, day=3, hour=19, minute=45, second=0)  # 指定时间读取历史文章
             
             # 获取发布时间
-            post_time = datetime.fromtimestamp(create_time / 1000)  # 假设 create_time 是毫秒级时间戳
+            # 兼容秒级与毫秒级时间戳
+            timestamp = create_time / 1000 if create_time >= 10 ** 12 else create_time
+            post_time = datetime.fromtimestamp(timestamp)
             post_hour = post_time.hour
             
-            # 检查发布时间是否在有效时间段内
-            for start, end in valid_time_ranges:
-                if start <= post_hour < end and start <= now.hour < end:
-                    return True
-            return False
+            # 必须与当前时间处于同一天的同一时间段，跨天同段的旧帖不算
+            def window_start(moment):
+                if moment.hour < 10:
+                    return None
+                start_hour = 10 + ((moment.hour - 10) // 2) * 2
+                return moment.replace(hour=start_hour, minute=0, second=0, microsecond=0)
+
+            post_window = window_start(post_time)
+            return post_window is not None and post_window == window_start(now)
 
         # 分析 body_text 来判断投注结果
         def analyze_bet(body_text):
@@ -399,14 +459,7 @@ class ScriptTask(RightActivity, FrogBossAssets, GeneralBattleAssets):
                 # 检查 create_time 和 body_text
                 if details and is_time_valid(int(details['create_time'])) and details['body_text']:
                     bet_result = analyze_bet(details['body_text'])
-                    bet_rate = (re.compile(r"([5-9]\d%|\d+开|[一二三四五六七八九十零]+开|([红蓝][一二三四五六七八九十零,0-9])+)")
-                            .search(details.get('body_text')))
-                    if bet_rate:
-                        bet_rate = ',' + bet_rate.group()
-                    else:
-                        bet_rate = ''
-                    # 输出博主结论，可省略
-                    # logger.info(f"{name}({details['user_nick']}) has bet on the {bet_result}{bet_rate}")
+                    logger.debug(f"{name}({details['user_nick']}) has bet on the {bet_result}")
 
                     # 根据投注结果更新统计
                     if bet_result == 'LEFT':

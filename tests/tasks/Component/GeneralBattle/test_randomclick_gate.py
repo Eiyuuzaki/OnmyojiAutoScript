@@ -69,7 +69,7 @@ def test_not_in_battle_skips():
     fake, gate = make_gate()
     fake.in_battle = False
 
-    pub = make_pub(OptionRandomclickDefault(start_delay=(0.0, 0.0), cooldown=(0.0, 0.0), trigger_probability=1.0))
+    pub = make_pub(OptionRandomclickDefault(start_delay=(0.0, 0.0), trigger_probability=1.0))
     pri = make_pri()
     pri.per_battle.first_allowed_time = time.time() - 10  # 已过 delay
     pri.per_battle.execution_limit_resolved = 5
@@ -110,7 +110,7 @@ def test_start_delay_blocks_until_first_allowed_time():
 
 def test_execution_limit_blocks_after_count_reached():
     fake, gate = make_gate()
-    pub = make_pub(OptionRandomclickDefault(start_delay=(0.0, 0.0), cooldown=(0.0, 0.0), trigger_probability=1.0))
+    pub = make_pub(OptionRandomclickDefault(start_delay=(0.0, 0.0), trigger_probability=1.0))
     pri = make_pri()
     pri.per_battle.start_delay_resolved = 0.0
     pri.per_battle.execution_limit_resolved = 1
@@ -140,7 +140,7 @@ def test_cooldown_blocks_within_cooling_window():
 
 def test_cooldown_records_attempt_even_when_probability_blocked():
     fake, gate = make_gate()
-    pub = make_pub(OptionRandomclickDefault(start_delay=(0.0, 0.0), cooldown=(0.0, 0.0), trigger_probability=0.0))
+    pub = make_pub(OptionRandomclickDefault(start_delay=(0.0, 0.0), cooldown=(0.001, 0.001), trigger_probability=0.0))
     pri = make_pri()
     pri.per_battle.start_delay_resolved = 0.0
     pri.per_battle.execution_limit_resolved = 5
@@ -180,7 +180,7 @@ def test_cooldown_survives_reset_per_battle():
 
 def test_all_gates_pass_executes_once_and_increments():
     fake, gate = make_gate()
-    pub = make_pub(OptionRandomclickDefault(start_delay=(0.0, 0.0), cooldown=(0.0, 0.0), trigger_probability=1.0))
+    pub = make_pub(OptionRandomclickDefault(start_delay=(0.0, 0.0), cooldown=(0.001, 0.001), trigger_probability=1.0))
     pri = make_pri()
     pri.per_battle.start_delay_resolved = 0.0
     pri.per_battle.execution_limit_resolved = 3
@@ -194,3 +194,9 @@ def test_all_gates_pass_executes_once_and_increments():
     assert pri.per_battle.execution_count == 1
     # cooldown 周期刷新
     assert pri.per_task.last_attempt_time > time.time() - 1
+
+
+def test_zero_cooldown_is_rejected():
+    # 冷却窗口上界必须为正：expected_random_clicks 以冷却均值作分母建模
+    with pytest.raises(ValueError, match='cooldown upper bound must be > 0'):
+        OptionRandomclickDefault(start_delay=(0.0, 0.0), cooldown=(0.0, 0.0), trigger_probability=1.0)

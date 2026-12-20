@@ -14,7 +14,6 @@ from oashya.labels import id2label, CLASSIFY, CLASSINDEX, id2name
 from oashya.utils import draw_tracks
 from oashya.tracker import Tracker
 
-from tasks.base_task import BaseTask
 from module.logger import logger
 from tasks.Hyakkiyakou.agent.focus import Focus
 
@@ -29,7 +28,7 @@ def test_track(show: bool = False):
     folder_image = Path('./tasks/Hyakkiyakou/temp/20240621T221325')
     #
     start_time = datetime.now()
-    for index, file in enumerate(folder_image.iterdir()):
+    for index, file in enumerate(sorted(folder_image.iterdir(), key=lambda p: p.name)):
         print(f'{index}-----------------------------------------------------------------------------------------------')
         if file.suffix != '.png':
             continue
@@ -115,17 +114,31 @@ class Debugger:
         Debugger.sync_image = None
         self.sync_lock = Lock()
         self.stop_event = Event()
+        self._thread_started = False
         self.sync_thread = Thread(target=show_track, daemon=True, name='OAS Track Debugger',
                                   args=(Debugger.sync_image, self.sync_lock, self.stop_event))
 
-    def show(self, results):
-        image = draw_tracks(self.device.image, results)
-        cv2.imshow('OAS Tracker', image)
+    def show(self, results, image=None):
+        # Debugger 不持有 device：优先用传入图片，其次用同步缓存图片，都没有则跳过
+        if image is None:
+            image = Debugger.sync_image
+        if image is None:
+            logger.warning('OAS Track Debugger show skipped: no image available')
+            return
+        draw_image = draw_tracks(image, results)
+        cv2.imshow('OAS Tracker', draw_image)
 
     def show_start(self):
         logger.info('OAS Track Debugger show image start')
         Debugger.sync_image = np.zeros((720, 1280, 3), dtype=np.uint8)
+        if self._thread_started and self.sync_thread.is_alive():
+            return
+        # 线程对象不能重复 start：已结束的线程需要重建
+        self.stop_event = Event()
+        self.sync_thread = Thread(target=show_track, daemon=True, name='OAS Track Debugger',
+                                  args=(Debugger.sync_image, self.sync_lock, self.stop_event))
         self.sync_thread.start()
+        self._thread_started = True
 
     def show_sync(self, image=None):
         self.sync_lock.acquire()
@@ -138,10 +151,15 @@ class Debugger:
     def show_stop(self):
         logger.info('OAS Track Debugger show image stop')
         self.stop_event.set()
-        self.sync_thread.join()
+        if self._thread_started:
+            self.sync_thread.join(timeout=5)
+            self._thread_started = False
 
     def check_class(self, _class: int) -> bool:
         return _class in self.save_class
+
+    # 学习图片内存缓存上限，达到上限先落盘，避免长时间运行内存耗尽
+    MAX_CACHE_IMAGES = 200
 
     def deal_learning(self, image, tracks: list):
         save_flag: bool = False
@@ -153,10 +171,16 @@ class Debugger:
             return
         time_now_image_name = f'hya_{int(time.time() * 1000)}'
         self.images_cache[time_now_image_name] = image
+        if len(self.images_cache) >= self.MAX_CACHE_IMAGES:
+            self.save_images()
 
     def save_images(self):
         if not self.images_cache:
             self.images_cache: dict = {}
+            return
+        if not hasattr(self, 'hya_save_folder'):
+            logger.warning('OAS Track Debugger: continuous learning folder not set, drop cached images')
+            self.images_cache.clear()
             return
         logger.info('OAS Track Debugger save images to train model')
         for image_name, image in self.images_cache.items():
@@ -195,7 +219,7 @@ def test_debugger():
     debugger = Debugger(info_enable=False, continuous_learning=True)
     debugger.show_start()
     folder_image = Path('./tasks/Hyakkiyakou/temp/20240621T221325')
-    for index, file in enumerate(folder_image.iterdir()):
+    for index, file in enumerate(sorted(folder_image.iterdir(), key=lambda p: p.name)):
         print(f'{index}-----------------------------------------------------------------------------------------------')
         if file.suffix != '.png':
             continue

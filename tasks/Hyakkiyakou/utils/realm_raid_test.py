@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 import random
 
 from module.logger import logger
+from module.base.timer import Timer
 
 from tasks.RyouToppa.script_task import ScriptTask, area_map
 from tasks.RealmRaid.assets import RealmRaidAssets
@@ -20,12 +21,19 @@ class RealmRaidTest(ScriptTask):
         # self.ui_click(rcl, stop=RealmRaidAssets.I_FIRE, interval=2)
         # 塔塔开！
         click_failure_count = 0
+        fire_clicked = False
+        attack_timer = Timer(90).start()
         while True:
             self.screenshot()
+            if attack_timer.reached():
+                logger.warning("Attack area timeout, battle not started")
+                return False
             if click_failure_count >= 3:
                 logger.warning("Click failure, check your click position")
                 return False
-            if not self.appear(self.I_TOPPA_RECORD, threshold=0.85):
+            # 只有点过挑战按钮后，区域标记消失才代表进入战斗；
+            # 标记从一开始就不在时不能直接当成战斗开始
+            if fire_clicked and not self.appear(self.I_TOPPA_RECORD, threshold=0.85):
                 time.sleep(1.5)
                 self.screenshot()
                 if self.appear(self.I_TOPPA_RECORD, threshold=0.85):
@@ -35,10 +43,10 @@ class RealmRaidTest(ScriptTask):
 
             if self.appear_then_click(RealmRaidAssets.I_FIRE, interval=2, threshold=0.8):
                 click_failure_count += 1
+                fire_clicked = True
                 continue
             if self.click(rcl, interval=5):
                 continue
-        self.wait_until_appear(self.I_TOPPA_RECORD)
 
     def run30(self):
         for i in range(29):
