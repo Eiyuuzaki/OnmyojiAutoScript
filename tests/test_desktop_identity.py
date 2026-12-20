@@ -99,6 +99,11 @@ class DesktopIdentityTestCase(unittest.TestCase):
                 {'exe': r'C:\\game\\onmyoji.exe', 'created': 123},
                 {'exe': '', 'created': 0}),
             'unverifiable')
+        # current 侧完全空身份（进程已退出/查询失败）：不得判 match
+        self.assertEqual(
+            di._desktop_identity_verdict(
+                {'exe': r'C:\\game\\onmyoji.exe', 'created': 123}, {}),
+            'unverifiable')
         self.assertEqual(
             di._desktop_identity_verdict(
                 {'exe': r'C:\\game\\onmyoji.exe', 'created': 'abc'},
@@ -334,6 +339,58 @@ class DesktopIdentityTestCase(unittest.TestCase):
                 None, {5: {'exe': 'C:/game/onmyoji.exe', 'created': 42}}))
             self.assertTrue(path.exists())
             self.assertFalse(legacy.exists())
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_pending_cleanup_read_error_is_not_quarantined(self):
+        # 瞬时 OSError（PermissionError 等）不是损坏：返回 None 且不隔离文件
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.object(di.tempfile, 'gettempdir', return_value=tmpdir), \
+             patch.object(di.getpass, 'getuser', return_value='tester'):
+            path = Path(tmpdir) / 'oas_pending_cleanup_tester.json'
+            path.write_text('[]', encoding='utf-8')
+            old_mtime = time.time() - 3600
+            os.utime(path, (old_mtime, old_mtime))
+            with patch.object(
+                    Path, 'read_text', side_effect=PermissionError):
+                self.assertIsNone(di._desktop_pending_cleanup_records(None))
+            self.assertTrue(path.exists())
+            self.assertEqual(list(Path(tmpdir).glob('*.corrupt-*')), [])
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_pid_descends_from_parent_dead_and_reuse(self):
+        # 父（祖先）已死、创建时间读不到：子 exe 白名单才认领
+        with patch.object(
+                di, '_desktop_process_parent_pid', return_value=10), \
+             patch.object(
+                 di, '_desktop_process_creation_time',
+                 side_effect=[0, 100]), \
+             patch.object(
+                 di, '_desktop_process_image',
+                 return_value='C:/game/onmyoji.exe'):
+            self.assertTrue(di._desktop_pid_descends_from(20, {10}))
+        with patch.object(
+                di, '_desktop_process_parent_pid', return_value=10), \
+             patch.object(
+                 di, '_desktop_process_creation_time',
+                 side_effect=[0, 100]), \
+             patch.object(
+                 di, '_desktop_process_image',
+                 return_value='C:/other/notepad.exe'):
+            self.assertFalse(di._desktop_pid_descends_from(20, {10}))
+        # 父创建时间晚于子：PID 复用信号，拒绝认领
+        with patch.object(
+                di, '_desktop_process_parent_pid', return_value=10), \
+             patch.object(
+                 di, '_desktop_process_creation_time',
+                 side_effect=[200, 100]):
+            self.assertFalse(di._desktop_pid_descends_from(20, {10}))
+        # 正常父子创建时间序：认领
+        with patch.object(
+                di, '_desktop_process_parent_pid', return_value=10), \
+             patch.object(
+                 di, '_desktop_process_creation_time',
+                 side_effect=[100, 200]):
+            self.assertTrue(di._desktop_pid_descends_from(20, {10}))
 
     @unittest.skipIf(di is None, 'desktop_impl 导入失败')
     def test_state_identity_matches_legacy_format(self):

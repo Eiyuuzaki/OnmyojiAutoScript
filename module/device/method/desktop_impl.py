@@ -536,11 +536,22 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4) -> bool:
             return False
         parent_created = _desktop_process_creation_time(parent)
         child_created = _desktop_process_creation_time(current)
+        if parent in normalized:
+            if parent_created <= 0:
+                # 祖先已退出时创建时间读不到：以子进程 exe 白名单为附加证据，
+                # 证据不足仍 fail-closed 返回 False
+                if child_created <= 0:
+                    return False
+                image = _desktop_process_image(current)
+                return (isinstance(image, str)
+                        and Path(image).name.lower()
+                        in ('onmyoji.exe', 'launch.exe'))
+            if child_created <= 0 or parent_created > child_created:
+                return False
+            return True
         if (parent_created <= 0 or child_created <= 0
                 or parent_created > child_created):
             return False
-        if parent in normalized:
-            return True
         seen.add(parent)
         current = parent
     return False
@@ -615,7 +626,11 @@ def _desktop_pending_cleanup_records(profile) -> dict:
         data = json.loads(read_path.read_text(encoding='utf-8'))
         if not isinstance(data, list):
             raise ValueError('待清理记录不是列表')
-    except Exception as e:
+    except OSError:
+        # 瞬时读失败（权限/共享冲突）不是损坏：返回 None 表示不可确认，
+        # 不隔离、不丢记录，下轮重试
+        return None
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError) as e:
         try:
             mtime = read_path.stat().st_mtime
         except Exception:
@@ -789,7 +804,11 @@ def _desktop_foreign_pending_launchers(profile) -> set:
                 if not isinstance(data, dict):
                     raise ValueError('启动登记不是对象')
                 pid = int(str(data.get('launcher_pid')))
-            except Exception:
+            except OSError:
+                # 瞬时读失败不按损坏处理：归属不可确认，返回 None
+                return None
+            except (json.JSONDecodeError, UnicodeDecodeError, TypeError,
+                    ValueError):
                 try:
                     mtime = path.stat().st_mtime
                 except Exception:
@@ -1305,6 +1324,10 @@ def _desktop_state_identity_matches(state: dict) -> bool:
             return False
         exe = _desktop_process_image(pid)
         if not exe:
+            # 身份不可确认但窗口确属该 PID：窗口归属兜底认领并留痕，
+            # PID 被无关窗口进程复用且映像不可读的残余风险靠此日志可观测
+            logger.warning(
+                f'档案状态 PID={pid} 身份不可确认且映像不可读，凭窗口归属认领')
             return True
         return os.path.basename(exe).lower() in (
             'onmyoji.exe', 'launch.exe')
@@ -1314,6 +1337,8 @@ def _desktop_state_identity_matches(state: dict) -> bool:
             'onmyoji.exe', 'launch.exe')
     try:
         find_desktop_window_by_pid(pid)
+        logger.warning(
+            f'旧格式档案状态 PID={pid} 映像不可读，凭窗口归属认领')
         return True
     except EmulatorNotRunningError:
         return False
@@ -1647,6 +1672,14 @@ def _desktop_clear_launch_pending(profile) -> None:
         logger.warning(f'删除桌面启动登记失败: {path}: {e}')
 
 
+def _desktop_warn_weak_ambiguous(ambiguous_pids, context):
+    """弱候选（不能证明归属）只告警、不登记待清理，统一三处重复日志。"""
+    ambiguous_alive = sorted(
+        p for p in ambiguous_pids if desktop_pid_alive(p))
+    if ambiguous_alive:
+        logger.warning(f'{context}: {ambiguous_alive}')
+
+
 def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
                          attempt: int = 1, on_bound=None):
     """启动客户端并等其窗口就绪；返回 (bound_pid, spawned_pids, spawned_identities)，Popen 失败返回 None。
@@ -1834,11 +1867,8 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
                 p for p in last_candidate_pids
                 if desktop_pid_alive(p)
             }
-            ambiguous_alive = sorted(
-                p for p in ambiguous_pids if desktop_pid_alive(p))
-            if ambiguous_alive:
-                logger.warning(
-                    f'弱候选不登记待清理: {ambiguous_alive}')
+            _desktop_warn_weak_ambiguous(
+                ambiguous_pids, '弱候选不登记待清理')
         else:
             extra = {
                 p for p in last_candidate_pids
@@ -1853,11 +1883,8 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
                 remaining.update(_desktop_terminate_pids(
                     extra, root=root, identities=extra_identities))
             pending_orphans = set()
-            ambiguous_alive = sorted(
-                p for p in ambiguous_pids if desktop_pid_alive(p))
-            if ambiguous_alive:
-                logger.warning(
-                    f'弱候选不登记待清理: {ambiguous_alive}')
+            _desktop_warn_weak_ambiguous(
+                ambiguous_pids, '弱候选不登记待清理')
         pending_records = _desktop_pending_cleanup_records(profile)
         if pending_records is None:
             logger.error('无法读取待清理进程登记，启动超时进程未能持久化')
@@ -1884,11 +1911,8 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
         remaining = _desktop_terminate_pids(
             spawned, root=root, identities=spawned_identities)
         pending_records = _desktop_pending_cleanup_records(profile)
-        ambiguous_alive = sorted(
-            p for p in ambiguous_pids if desktop_pid_alive(p))
-        if ambiguous_alive:
-            logger.warning(
-                f'异常清理时弱候选不登记待清理: {ambiguous_alive}')
+        _desktop_warn_weak_ambiguous(
+            ambiguous_pids, '异常清理时弱候选不登记待清理')
         if pending_records is not None:
             for pid in remaining:
                 identity = _desktop_process_identity(pid)
@@ -1954,16 +1978,17 @@ def desktop_launch_instance(config) -> bool:
                 foreign = _desktop_foreign_owned_pids(profile)
                 if foreign is None:
                     logger.error(
-                        f'档案状态 PID={state_pid} 属于兄弟档案或归属不可确认，拒绝复用')
+                        f'档案状态 PID={state_pid} 归属不可确认，拒绝启动')
                     return False
                 if parsed_state_pid in foreign:
                     verdict = _desktop_state_identity_verdict(state)
                     if verdict != 'mismatch':
                         logger.warning(
-                            f'档案状态 PID={state_pid} 属于兄弟档案或归属不可确认，拒绝复用')
+                            f'档案状态 PID={state_pid} 属于兄弟档案，拒绝启动')
                         return False
                     identity_ok = False
-                    logger.warning(f'档案状态 PID={state_pid} 属于兄弟档案或归属不可确认，拒绝复用')
+                    logger.warning(
+                        f'档案状态 PID={state_pid} 属于兄弟档案，拒绝启动')
             if identity_ok:
                 logger.info(f'客户端实例已在运行（PID={state_pid}），跳过启动')
                 return True
@@ -2544,8 +2569,12 @@ class DesktopWindow:
                     if (foreign is None
                             or (prior_pid_int in foreign
                                 and prior_verdict != 'mismatch')):
-                        logger.error(
-                            f'档案状态 PID={prior_pid} 属于兄弟档案或归属不可确认，拒绝重复启动')
+                        if foreign is None:
+                            logger.error(
+                                f'档案状态 PID={prior_pid} 归属不可确认，拒绝重复启动')
+                        else:
+                            logger.error(
+                                f'档案状态 PID={prior_pid} 属于兄弟档案，拒绝重复启动')
                         return False
             carried = {}
 
@@ -3017,7 +3046,12 @@ class DesktopWindow:
             bound = None
 
         profile = self.desktop_profile_dir()
-        root = self.desktop_resolve_install_root()
+        try:
+            root = self.desktop_resolve_install_root()
+        except Exception:
+            root = None
+        # root 为空/解析失败时 trusted 恒 False：unverifiable 进程不强杀，
+        # 状态记录保留待人工处理，下轮清理重试（可用性换安全性）
         foreign = _desktop_foreign_owned_pids(profile)
         if foreign is None:
             self._desktop_spawned_pids = {
