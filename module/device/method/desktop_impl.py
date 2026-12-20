@@ -648,6 +648,15 @@ def _win_kernel32():
     use_last_error 使 _win_get_last_error() 有效；模块级缓存避免每次
     查询反复构造 WinDLL。测试 patch 本函数注入替身，不再 patch 全局
     ctypes 属性（patch di.ctypes 会改全局 ctypes 模块、与并行测试串扰）。
+
+    本函数返回进程级缓存的同一 WinDLL 对象；任何调用方在该对象上设置的
+    argtypes/restype 对全进程所有 kernel32 调用生效。调用方不得依赖 ctypes
+    默认值（默认按 32 位 int 收发，x64 句柄高位会被截断）；需要指针尺寸
+    签名的调用方须显式声明，如 _desktop_toolhelp_api_ready、
+    _desktop_job_api_ready 的做法。
+
+    缓存初始化幂等：重复调用只返回同一对象、不重建；各 *_api_ready 的
+    重复声明以 restype 守卫短路，重复设置同值无副作用。
     """
     global _WIN_KERNEL32
     if _WIN_KERNEL32 is None:
@@ -866,8 +875,9 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
         return False
 
     def child_in_descent_window(child_created, registered):
-        # created 缺失（0）时窗口校验不通过、调用方判 unknown 而非
-        # False：证据不足不硬否定——硬否定会让排除型调用点漏排除
+        # 本函数返回 False（窗口校验不通过），调用方据此判
+        # unknown_result（证据不足不硬否定）：函数层返回 False、
+        # 调用方层判 unknown_result。硬否定会让排除型调用点漏排除
         # 真后代、认领型调用点误杀；保守方向是判 unknown 交调用方
         # 极性（unknown_result）决定。
         return (registered > 0 and child_created > 0
