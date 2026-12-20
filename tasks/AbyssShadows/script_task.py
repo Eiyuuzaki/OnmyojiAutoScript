@@ -419,7 +419,11 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         True 找到敌人，并已经战斗完成
         '''
         logger.info(f"Find enemy: {enemy_type}")
+        timer = Timer(120).start()
         while 1:
+            if timer.reached():
+                logger.warning("find_enemy timeout while waiting for abyss map")
+                return False
             self.screenshot()
             # 点击战报按钮
             if self.appear(self.I_ABYSS_MAP):
@@ -511,7 +515,11 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         '''
         logger.info(f"Click enemy area: {click_area.name}")
         # 点击战报
+        timer = Timer(300).start()
         while 1:
+            if timer.reached():
+                logger.warning("click_enemy_area timeout while opening battle report")
+                return False
             self.screenshot()
             if self.appear_then_click(self.I_ABYSS_NAVIGATION, interval=1.5):
                 logger.info(f"Click {self.I_ABYSS_NAVIGATION.name}")
@@ -522,11 +530,14 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
             click_times = 0
             # 点击攻打区域
             while 1:
+                if timer.reached():
+                    logger.warning("click_enemy_area timeout while clicking enemy area")
+                    return False
                 self.screenshot()
                 # 如果点3次还没进去就表示目标已死亡,跳过
                 if click_times >= 3:
                     logger.warning(f"Failed to click {click_area}")
-                    return
+                    return False
                 # 出现前往按钮就退出
                 if self.appear(self.I_ABYSS_GOTO_ENEMY):
                     break
@@ -538,6 +549,9 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         
             # 点击前往按钮
             while 1:
+                if timer.reached():
+                    logger.warning("click_enemy_area timeout while clicking goto enemy")
+                    return False
                 self.screenshot()
                 if self.appear_then_click(self.I_ABYSS_GOTO_ENEMY,interval=1):
                     logger.info(f"Click {self.I_ABYSS_GOTO_ENEMY.name}")
@@ -556,7 +570,11 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
             logger.warning("Failed to enter fire")
         
         # 点击战斗按钮
+        timer = Timer(120).start()
         while 1:
+            if timer.reached():
+                logger.warning("click_enemy_area timeout while waiting for prepare highlight")
+                return False
             self.screenshot()
             if self.appear_then_click(self.I_ABYSS_FIRE,interval=1):
                   
