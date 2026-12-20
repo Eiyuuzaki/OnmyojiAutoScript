@@ -3,7 +3,7 @@
 # github https://github.com/runhey
 import re
 from datetime import timedelta, time, datetime
-from typing import Any
+from typing import Any, get_args
 
 from pydantic import BaseModel, ValidationError, model_validator
 from pydantic import (BeforeValidator,
@@ -183,29 +183,28 @@ class ConfigBase(BaseModel):
             if a ValidationError occurs, out-of-range numeric fields are
             clamped to the violated bound and format errors
             (FormatValueError) fall back to the field default; business-rule
-            rejections and all other errors are re-raised.
+            rejections and all other errors are re-raised. Nested fields
+            (loc length >= 2) are fixed at the leaf the same way, as long
+            as the kwargs path to the leaf is made of dicts.
             """
             from pydantic_core import PydanticUndefined
             range_error_types = ('greater_than_equal', 'greater_than',
                                  'less_than', 'less_than_equal')
-            # Fix *every* fixable field, not just the first error, otherwise
-            # fixing one field still leaves the rest to fail the retry.
-            fixed = []
-            for exc_info in exc.errors():
-                error_type = exc_info.get('type')
-                loc = exc_info.get('loc') or ()
-                if len(loc) != 1 or loc[0] not in self.model_fields:
+
+            def _default_value(field):
+                # default_factory 字段的 default 是 PydanticUndefined，
+                # get_default 统一取默认/工厂默认；pydantic 2.10 起
+                # call_default_factory=True 必须传 validated_data
+                default = field.get_default(
+                    call_default_factory=True, validated_data={})
+                if default is PydanticUndefined:
                     raise exc
-                key = loc[0]
-                field = self.model_fields[key]
-                # 值可能来自 positional 参数或 default_factory，kwargs 里没有就无从修补
-                if key not in kwargs:
-                    raise exc
-                original_value = kwargs[key]
+                return default
+
+            def _fix_field_value(field, original_value, error_type, ctx):
                 new_value = None
                 clamped = False
                 if error_type in range_error_types:
-                    ctx = exc_info.get('ctx') or {}
                     if error_type == 'greater_than_equal':
                         bound = ctx.get('ge')
                         if bound is not None:
@@ -226,34 +225,87 @@ class ConfigBase(BaseModel):
                             new_value, clamped = bound - 1, True
                     if not clamped:
                         # 无法夹取（非整数或缺少边界）时退回默认值
-                        if field.default is PydanticUndefined:
-                            raise exc
-                        new_value = field.default
+                        new_value = _default_value(field)
                 elif error_type == 'value_error':
                     # 只有格式解析失败允许回退默认值，业务规则拒绝必须上抛
-                    ctx = exc_info.get('ctx') or {}
                     if not isinstance(ctx.get('error'), FormatValueError):
                         raise exc
-                    if field.default is PydanticUndefined:
-                        raise exc
-                    new_value = field.default
+                    new_value = _default_value(field)
                 else:
                     raise exc
-                fixed.append((key, new_value, clamped))
+                return new_value, clamped
+
+            def _nested_model_class(annotation):
+                # Optional/Annotated/Union 包装里取第一个 BaseModel 子类
+                if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+                    return annotation
+                for argument in get_args(annotation):
+                    nested = _nested_model_class(argument)
+                    if nested is not None:
+                        return nested
+                return None
+
+            # Fix *every* fixable field, not just the first error, otherwise
+            # fixing one field still leaves the rest to fail the retry.
+            fixed = []
+            for exc_info in exc.errors():
+                error_type = exc_info.get('type')
+                loc = exc_info.get('loc') or ()
+                # 值可能来自 positional 参数或 default_factory，kwargs 里没有就无从修补
+                if len(loc) < 1 or loc[0] not in kwargs:
+                    raise exc
+
+                node = kwargs
+                for part in loc[:-1]:
+                    if not isinstance(node, dict) or part not in node:
+                        raise exc
+                    node = node[part]
+                if not isinstance(node, dict) or loc[-1] not in node:
+                    raise exc
+                original_value = node[loc[-1]]
+
+                model_cls = type(self)
+                for part in loc[:-1]:
+                    if not isinstance(part, str):
+                        raise exc
+                    parent_field = model_cls.model_fields.get(part)
+                    if parent_field is None:
+                        raise exc
+                    model_cls = _nested_model_class(
+                        getattr(parent_field, 'annotation', None))
+                    if model_cls is None:
+                        raise exc
+                if not isinstance(loc[-1], str):
+                    raise exc
+                field = model_cls.model_fields.get(loc[-1])
+                if field is None:
+                    raise exc
+
+                ctx = exc_info.get('ctx') or {}
+                new_value, clamped = _fix_field_value(
+                    field, original_value, error_type, ctx)
+                fixed.append((loc, new_value, clamped, original_value))
+
             from module.logger import logger
-            for key, new_value, clamped in fixed:
-                original_value = kwargs.get(key, '<missing>')
-                kwargs[key] = new_value
+            patched_kwargs = dict(kwargs)
+            for loc, new_value, clamped, original_value in fixed:
+                # 沿路径逐层拷贝 dict，避免改动调用方传入的嵌套 dict
+                node = patched_kwargs
+                for part in loc[:-1]:
+                    child = dict(node[part])
+                    node[part] = child
+                    node = child
+                node[loc[-1]] = new_value
+                path = '.'.join(str(part) for part in loc)
                 if clamped:
                     logger.warning(
-                        f'Field {key} value {original_value!r} out of range, '
+                        f'Field {path} value {original_value!r} out of range, '
                         f'clamped to {new_value!r}')
                 else:
                     logger.warning(
-                        f'Field {key} has invalid value {original_value!r}, '
+                        f'Field {path} has invalid value {original_value!r}, '
                         f'using default value {new_value!r}')
+            kwargs = patched_kwargs
             logger.warning(repr(exc))
             logger.warning(str(kwargs))
             super().__init__(*args, **kwargs)
-
-

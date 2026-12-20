@@ -2,9 +2,10 @@
 # run_sequence 空段清洗、preset_team=5 迁移钳制。
 # 纯函数测试，只写不跑——待 Rin/NAS 在 OAS 运行环境执行。
 from datetime import timedelta
+from typing import Optional
 
 import pytest
-from pydantic import Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from tasks.Component.BaseActivity.config_activity import GeneralClimb
 from tasks.Component.GeneralBattle.config_general_battle import GeneralBattleConfig
@@ -106,3 +107,72 @@ def test_float_gt_falls_back_to_default_not_bound_plus_one():
     assert _BoundsProbe(interval=0.0).interval == 0.3
     assert _BoundsProbe(interval=-1.0).interval == 0.3
     assert _BoundsProbe(interval=0.5).interval == 0.5
+
+
+class _NestedChild(ConfigBase):
+    interval: TimeDelta = Field(default=timedelta(hours=2))
+    factory_interval: TimeDelta = Field(
+        default_factory=lambda: timedelta(hours=3))
+    guarded: int = Field(default=1)
+
+    @field_validator("guarded")
+    @classmethod
+    def _business_rule(cls, v):
+        if v == 13:
+            raise ValueError("business rule rejection")
+        return v
+
+
+class _NestedParent(ConfigBase):
+    child: _NestedChild = Field(default_factory=_NestedChild)
+
+
+class _PlainChild(BaseModel):
+    # 非 ConfigBase：无 before 钳制器，范围错误须由父级 __init__ 叶子回退修复
+    count: int = Field(default=30, ge=1)
+
+
+class _PlainParent(ConfigBase):
+    child: _PlainChild = Field(default_factory=_PlainChild)
+
+
+class _OptionalParent(ConfigBase):
+    child: Optional[_NestedChild] = None
+
+
+def test_nested_format_error_falls_back_to_leaf_default():
+    assert _NestedParent(
+        child={"interval": "not-a-delta"}).child.interval == timedelta(hours=2)
+
+
+def test_nested_factory_leaf_format_error_uses_factory_default():
+    assert _NestedParent(
+        child={"factory_interval": "bogus"}).child.factory_interval == timedelta(hours=3)
+
+
+def test_nested_range_error_clamps_to_bound():
+    assert _PlainParent(child={"count": 0}).child.count == 1
+    assert _PlainParent(child={"count": -5}).child.count == 1
+
+
+def test_nested_business_rejection_propagates():
+    # 嵌套业务规则拒绝同样不得被静默改默认
+    with pytest.raises(ValidationError):
+        _NestedParent(child={"guarded": 13})
+
+
+def test_optional_nested_format_error_falls_back():
+    assert _OptionalParent(
+        child={"interval": "bogus"}).child.interval == timedelta(hours=2)
+
+
+def test_nested_non_dict_still_rejected():
+    with pytest.raises(ValidationError):
+        _NestedParent(child="not-a-dict")
+
+
+def test_nested_other_fields_preserved():
+    child = _NestedParent(
+        child={"interval": "bogus", "guarded": 7}).child
+    assert child.interval == timedelta(hours=2)
+    assert child.guarded == 7

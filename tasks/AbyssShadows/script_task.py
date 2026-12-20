@@ -18,7 +18,7 @@ from tasks.GameUi.page import page_main, page_shikigami_records, page_guild
 from module.logger import logger
 from module.exception import TaskEnd
 from module.base.timer import Timer
-from module.exception import GamePageUnknownError
+from module.exception import GamePageUnknownError, GameStuckError
 from pathlib import Path
 from tasks.AbyssShadows.config import AbyssShadows
 from tasks.AbyssShadows.assets import AbyssShadowsAssets
@@ -244,7 +244,16 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
             count_attr = "general_fight_count"
         else:
             count_attr = "elite_fight_count"
+        iterations = 0
+        fight_timer = Timer(1800).start()
         while fight_count < required_count: # 0-2
+            iterations += 1
+            if iterations > 30 or fight_timer.reached():
+                logger.warning(
+                    f"fight_and_switch {enemy_type.name} exceeded limits "
+                    f"(iterations={iterations}), stop")
+                self.battle_failed = True
+                return getattr(self, count_attr)
             before = getattr(self, count_attr)
             if not self.find_enemy(enemy_type):
                 logger.warning(f"Failed to find {enemy_type.name} enemy, exit")
@@ -354,13 +363,14 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
         '''
         logger.info("Entering abyss_shadows")
         self.goto_page(page_guild)
-        
-        while 1:
+
+        timer = Timer(300).start()
+        while not timer.reached():
             self.screenshot()
             # Entering Shenshe can resume an active Abyss Shadows map directly.
             if self.appear(self.I_ABYSS_NAVIGATION):
                 logger.info("Already in abyss_shadows")
-                break
+                return True
             # 进入神社
             if self.appear_then_click(self.I_RYOU_SHENSHE,interval=1):
                 logger.info("Enter Shenshe")
@@ -372,15 +382,16 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
             # 进入狭间
             if self.appear_then_click(self.I_ABYSS_SHADOWS):
                 logger.info("Enter abyss_shadows")
-                break
-        return True
+                return True
+        raise GameStuckError('AbyssShadows: goto_abyss_shadows timeout')
  
     def select_boss(self, area_name: AreaType) -> bool:
         ''' 选择暗域类型
         :return 
         '''
         click_times = 0
-        while 1:
+        timer = Timer(120).start()
+        while not timer.reached():
             self.screenshot()
             # 区域图片与入口图片不一致，使用点击进去
             
@@ -398,8 +409,9 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                     return False
                 continue
             if self.appear(self.I_ABYSS_NAVIGATION):
-                break
-        return True
+                return True
+        logger.warning(f"select boss: {area_name.name} timeout")
+        return False
 
     def find_enemy(self, enemy_type: EnemyType) -> bool:
         ''' 寻找敌人,并开始寻路进入战斗

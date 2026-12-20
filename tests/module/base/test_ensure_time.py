@@ -50,3 +50,26 @@ def test_negative_tuple_raises(spec):
 def test_non_string_passthrough():
     assert ensure_time(7) == 7
     assert ensure_time(2.5) == 2.5
+
+
+def test_leading_dot_single():
+    assert ensure_time(".5") == 0.5
+    assert ensure_time("+.5") == 0.5
+    assert ensure_time("5.") == 5
+
+
+def test_leading_dot_negative_raises():
+    with pytest.raises(ValueError):
+        ensure_time("-.5")
+
+
+def test_leading_dot_range():
+    for _ in range(50):
+        assert 0.5 <= ensure_time(".5-1.5") <= 1.5
+        assert 0.5 <= ensure_time(".5,.75") <= 0.75
+
+
+@pytest.mark.parametrize("spec", [".", ".5-", "-."])
+def test_dot_garbage_raises(spec):
+    with pytest.raises(ValueError):
+        ensure_time(spec)

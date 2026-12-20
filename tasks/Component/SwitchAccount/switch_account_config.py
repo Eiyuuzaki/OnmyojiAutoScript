@@ -54,7 +54,19 @@ class AccountInfo(BaseModel):
         if ocr_text == candidate:
             return True
         if '@' not in candidate:
-            return False
+            # 裸账号配置（无域名）：OCR 文本的本地部分与 candidate 全等即匹配。
+            # 本地部分取 '@' 前段；无 '@' 时取首个非字母数字分隔符前段
+            #（分隔符误读容错，与邮箱分支同口径）。全等判定，player1 不匹配 player12。
+            if '@' in ocr_text:
+                local_part = ocr_text.split('@', 1)[0]
+            else:
+                local_chars = []
+                for char in ocr_text:
+                    if not char.isalnum():
+                        break
+                    local_chars.append(char)
+                local_part = ''.join(local_chars)
+            return bool(local_part) and local_part == candidate
         account_local = AccountInfo.preprocessAccount(candidate)
         if not account_local:
             return False

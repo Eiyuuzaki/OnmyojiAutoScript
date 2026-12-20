@@ -1148,6 +1148,20 @@ def randomclick_gate(func: Callable) -> Callable:
     return wrapper
 
 
+def _frame_progress_decision(ref_thumb, thumb) -> tuple[bool, object]:
+    """参考帧进展判定：返回 (是否算进展, 新参考帧)。
+
+    ref 为 None 或形状变化时以当前帧重建参考帧，不算进展；
+    与参考帧的平均绝对差 > 8.0 才算进展并更新参考帧，
+    帧间小抖动/结算粒子（帧间差 > 2 但与参考帧差 <= 8）不算进展。
+    """
+    if ref_thumb is None or ref_thumb.shape != thumb.shape:
+        return False, thumb
+    if float(np.abs(thumb - ref_thumb).mean()) > 8.0:
+        return True, thumb
+    return False, ref_thumb
+
+
 class BattleWait(BaseTask, GeneralBattleAssets):
 
     def __new__(cls, *args, **kwargs):
@@ -1862,21 +1876,25 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                 handlers.append(handler)
             self.setup_hook(handlers=handlers)
 
-            # 画面帧差、hook 集合变化或 handler 返回 BUSY 都算进展，1800s 硬上限为真正兜底。
+            # 与参考帧差异明显、hook 集合变化或 handler 返回 BUSY 都算进展，
+            # 帧间粒子抖动不重置计时，1800s 硬上限为真正兜底。
             progress_timer = Timer(600).start()
             hard_timer = Timer(1800).start()
             last_enabled = frozenset(runtime.hook_enabled())
             previous_thumb = None
+            busy_streak = 0
             while True:
                 self.screenshot()
                 previous_thumb, frame_changed = self._battle_frame_progress(previous_thumb)
                 if frame_changed:
                     progress_timer.reset()
+                    busy_streak = 0
                 hook_enabled = runtime.hook_enabled()
                 enabled_snapshot = frozenset(hook_enabled)
                 if enabled_snapshot != last_enabled:
                     last_enabled = enabled_snapshot
                     progress_timer.reset()
+                    busy_streak = 0
                 if progress_timer.reached() or hard_timer.reached():
                     raise GameStuckError('Battle wait timeout')
                 # self.state_show()
@@ -1888,8 +1906,11 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                         # DONE 表示流程结束，对所有 handler 统一生效
                         return runtime.pub_ctx.per_battle.success == BattleResult.SUCCESS
                     if result == HookSignal.BUSY:
-                        # BUSY 表示本轮已处理（产生动作即进展），重置无进展计时
-                        progress_timer.reset()
+                        # BUSY 连续上限 20 次：超限后不再重置无进展计时，
+                        # 只剩参考帧变化/hook 集合变化/1800s 硬上限兜底
+                        if busy_streak < 20:
+                            progress_timer.reset()
+                        busy_streak += 1
                         break
                     if result == HookSignal.CONTINUE:
                         continue
@@ -1902,18 +1923,27 @@ class BattleWait(BaseTask, GeneralBattleAssets):
                 runtime.release_battle()
 
     def _battle_frame_progress(self, previous_thumb):
-        """帧差进展检测：返回 (当前缩略图, 是否较上一帧有明显变化)。
+        """参考帧进展检测：返回 (当前缩略图, 是否较参考帧有明显变化)。
 
-        步长采样避免全帧计算；image 为空或形状变化时不算进展。
+        previous_thumb 为 None（新战斗首帧）时重置参考帧；
+        只有与参考帧的平均绝对差 > 8.0 才算进展并更新参考帧，
+        帧间小抖动/结算粒子不重置无进展计时。image 为空时不算进展。
         astype 产生拷贝，避免缩略图与 device.image 缓冲别名导致帧差恒为 0。
         """
         image = self.device.image
         if image is None:
             return previous_thumb, False
         thumb = image[::16, ::16].astype(np.int16)
-        if previous_thumb is None or previous_thumb.shape != thumb.shape:
+        if previous_thumb is None:
+            self._battle_ref_thumb = thumb
+            self._battle_ref_since = time.monotonic()
             return thumb, False
-        return thumb, bool(np.abs(thumb - previous_thumb).mean() > 2.0)
+        changed, new_ref = _frame_progress_decision(
+            getattr(self, '_battle_ref_thumb', None), thumb)
+        if new_ref is not getattr(self, '_battle_ref_thumb', None):
+            self._battle_ref_thumb = new_ref
+            self._battle_ref_since = time.monotonic()
+        return thumb, changed
 
     @classmethod
     def setup_hook(cls, handlers: list[Callable]):

@@ -117,7 +117,9 @@ class MainManager(ConfigManager):
                 except FileNotFoundError:
                     logger.error(f'{instance} file not found')
                     continue
-            await self.script_process[instance].start()
+            started = await self.script_process[instance].start()
+            if not started:
+                logger.error(f'Restart script {instance} failed: previous process still running')
 
 
 mm = MainManager()

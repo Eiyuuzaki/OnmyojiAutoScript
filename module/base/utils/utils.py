@@ -164,7 +164,7 @@ def ensure_time(second, n=3, precision=3):
         # 与基线一致先去除全部空白，再全串匹配：'-' 是区间分隔符而非负号，
         # 嵌入的垃圾字符（如 "abc5xyz"）不能被静默提取为数字
         text = ''.join(second.split())
-        number = r'[+-]?\d+(?:\.\d+)?'
+        number = r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)'
         single = re.fullmatch(number, text)
         if single:
             value = float(text)

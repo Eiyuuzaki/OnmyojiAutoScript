@@ -46,3 +46,17 @@ def test_pending_due_effective_time_equal_now():
     """effective 时间恰好等于 now 时应判定为到期。"""
     now = datetime(2024, 1, 1, 12, 0)
     assert pending_due([now - timedelta(seconds=1)], now, now) is True
+
+
+def test_pending_due_wake_equal_future_task():
+    """wake 与未来任务时间相等时，任务仍未到期。"""
+    now = datetime(2024, 1, 1, 12, 0)
+    next_run = now + timedelta(seconds=1)
+    assert pending_due([next_run], next_run, now) is False
+
+
+def test_pending_due_wake_equal_past_task():
+    """wake 与过去任务时间相等时，任务应到期。"""
+    now = datetime(2024, 1, 1, 12, 0)
+    next_run = now - timedelta(seconds=1)
+    assert pending_due([next_run], next_run, now) is True

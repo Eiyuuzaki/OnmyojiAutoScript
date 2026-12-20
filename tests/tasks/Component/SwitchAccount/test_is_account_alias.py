@@ -32,11 +32,16 @@ def test_alias_exact_and_boundary():
     assert info.is_account_alias("player1@163.com") is True
 
 
-def test_non_email_account_exact_only():
+def test_bare_account_matches_local_part():
+    # 裸账号配置（无域名）：OCR 本地部分全等即匹配，域名不参与判定
     info = _info(account="player1")
+    assert info.is_account_alias("player1@163.com") is True
+    assert info.is_account_alias("player12@163.com") is False
+    assert info.is_account_alias("player1#163.com") is True  # '@' 误读为分隔符
     assert info.is_account_alias("player1") is True
     assert info.is_account_alias("player12") is False
-    assert info.is_account_alias("player1@163.com") is False
+    assert info.is_account_alias("player1@qq.com") is True
+    assert info.is_account_alias("") is False
 
 
 def test_empty_account_never_matches():

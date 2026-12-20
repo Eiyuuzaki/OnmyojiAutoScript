@@ -298,7 +298,9 @@ async def websocket_endpoint(websocket: WebSocket, script_name: str):
                 config.get_next()
                 await script_process.broadcast_state({"schedule": config.get_schedule_data()})
             elif data == 'start':
-                await script_process.start()
+                started = await script_process.start()
+                if not started:
+                    logger.error(f'[{script_name}] script start refused: previous process still running')
             elif data == 'stop':
                 await script_process.stop()
 
