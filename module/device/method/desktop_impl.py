@@ -560,7 +560,12 @@ def _desktop_exe_trusted_for_kill(exe, root=None) -> bool:
 
 
 def _desktop_process_parent_pid(pid):
-    """查询父 PID；任何 Windows API 失败都按未知父进程处理。"""
+    """查询父 PID：>0 父 PID；0 无父（自然终止）；None 查询失败。
+
+    查询失败（OpenProcess/NtQuery 失败或异常）是证据不足，与查询成功
+    确认无父必须分开：调用方据此区分「没命中」与「证据缺口」，把失败
+    当自然终止会让排除型调用点漏排除、认领型调用点误判链路终止。
+    """
     try:
         pid_int = int(str(pid))
         if pid_int <= 0:
@@ -587,7 +592,7 @@ def _desktop_process_parent_pid(pid):
         ntdll.NtQueryInformationProcess.restype = ctypes.c_long
         handle = kernel32.OpenProcess(0x1000, False, pid_int)
         if not handle:
-            return 0
+            return None
         try:
             information = PROCESS_BASIC_INFORMATION()
             return_length = ctypes.c_ulong()
@@ -595,12 +600,28 @@ def _desktop_process_parent_pid(pid):
                 handle, 0, ctypes.byref(information),
                 ctypes.sizeof(information), ctypes.byref(return_length))
             if status != 0:
-                return 0
+                return None
             return int(information.InheritedFromUniqueProcessId or 0)
         finally:
             kernel32.CloseHandle(handle)
     except Exception:
-        return 0
+        return None
+
+
+# Toolhelp32 进程条目布局，模块级定义供快照与测试共用同一布局
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ('dwSize', wintypes.DWORD),
+        ('cntUsage', wintypes.DWORD),
+        ('th32ProcessID', wintypes.DWORD),
+        ('th32DefaultHeapID', ctypes.c_void_p),
+        ('th32ModuleID', wintypes.DWORD),
+        ('cntThreads', wintypes.DWORD),
+        ('th32ParentProcessID', wintypes.DWORD),
+        ('pcPriClassBase', ctypes.c_long),
+        ('dwFlags', wintypes.DWORD),
+        ('szExeFile', wintypes.WCHAR * 260),
+    ]
 
 
 def _desktop_toolhelp_api_ready() -> None:
@@ -624,20 +645,6 @@ def _desktop_process_table_snapshot() -> dict:
     """用 Toolhelp32 快照枚举当前全进程表，失败时返回空表。"""
     _desktop_toolhelp_api_ready()
     kernel32 = ctypes.windll.kernel32
-
-    class PROCESSENTRY32W(ctypes.Structure):
-        _fields_ = [
-            ('dwSize', wintypes.DWORD),
-            ('cntUsage', wintypes.DWORD),
-            ('th32ProcessID', wintypes.DWORD),
-            ('th32DefaultHeapID', ctypes.c_void_p),
-            ('th32ModuleID', wintypes.DWORD),
-            ('cntThreads', wintypes.DWORD),
-            ('th32ParentProcessID', wintypes.DWORD),
-            ('pcPriClassBase', ctypes.c_long),
-            ('dwFlags', wintypes.DWORD),
-            ('szExeFile', wintypes.WCHAR * 260),
-        ]
 
     snapshot = None
     try:
@@ -680,6 +687,12 @@ def _desktop_refresh_observed(observed, process_table):
     不一致都说明 PID 已被新进程复用，旧记录作废重置，避免拿旧进程的
     窗口证据桥接新进程。采样读不到（0）时保留旧创建时间。快照中
     消失的 pid 记录保留——死中间进程的桥接靠它。
+
+    取舍量化：每轮对全表逐个采样（典型桌面 200-400 个进程，各一次
+    OpenProcess+GetProcessTimes），单轮开销数十毫秒量级；调用方在
+    90 秒 spawn 轮询窗口内每轮调用，开销可接受。全表重采换来同父
+    PID 复用可检出（只看父 PID 变化检不出同父复用）；不降频——
+    降频会拉长复用误桥接窗口。
     """
     for pid, parent in process_table.items():
         try:
@@ -720,8 +733,14 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
     三类：命中祖先 True；没命中（祖先集为空、父链自然终止、耗尽
     max_hops 且全程无证据缺口）或硬否定（exclude 命中、祖先 PID 复用、
     父创建时间晚于子、叶子 exe 读到且不在白名单）False；证据缺口
-    （输入非法、父链成环、死中间进程无记录、创建时间或 exe 读不到、
-    死祖先窗口不满足）unknown_result。Job 对象的严格路径不依赖桥接。
+    （输入非法、父查询失败、父链成环、死中间进程无记录、创建时间或
+    exe 读不到、死祖先窗口不满足）unknown_result。耗尽 max_hops 判
+    False 是有意接受的漏判：链深超过 max_hops 的真后代会被漏认领/
+    漏排除，但判 unknown_result 会让排除型调用点把整条长链候选全排除
+    （fix6 M-1 的回归形态）；漏判只影响单条深链，下一轮轮询的快照
+    桥接可补。max_hops=4 依据启动器链实测深度：onmyoji.exe 启动器
+    →游戏进程 1-2 跳，中间加壳/更新器至多 3-4 跳，4 跳覆盖经验上限。
+    Job 对象的严格路径不依赖桥接。
     """
     def normalize_int(value):
         try:
@@ -734,6 +753,8 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
         return unknown_result
     normalized = set()
     try:
+        # ancestors=None 与空集同归「空」：无祖先可命中，显式按没命中
+        # 处理（下方 normalized 为空早退），不算证据缺口
         for ancestor in ancestors or ():
             ancestor_int = normalize_int(ancestor)
             if ancestor_int is not None and ancestor_int > 0:
@@ -812,11 +833,14 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
     for _ in range(hops):
         parent = normalize_int(_desktop_process_parent_pid(current))
         if parent is None:
+            # 父查询失败（None）：证据缺口，不能当自然终止
             return unknown_result
         if parent <= 0:
-            # 父查询返回 0：用登记记录桥接父 PID；无桥接（或桥接父为 0）
-            # 即父链自然终止——已观察到的链路里没有祖先，没命中。
-            # 死中间进程无记录的证据缺口走下方 parent_created<=0 分支。
+            # 父查询成功确认无父（0）：先用登记记录桥接父 PID 作双保险
+            # （快照父 PID 与 NtQuery 同为创建者 PID 数据，0 时桥接通常
+            # 也为 0）；无桥接（或桥接父为 0）即父链自然终止——已观察到
+            # 的链路里没有祖先，没命中。死中间进程无记录的证据缺口走
+            # 下方 parent_created<=0 分支。
             bridge = recorded_map.get(current)
             parent = bridge.get('parent', 0) if bridge else 0
             if parent <= 0:
@@ -880,7 +904,10 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
         seen.add(parent)
         current = parent
         child_created = parent_created
-    # 耗尽 max_hops 且全程未遇证据缺口（缺口均已在循环内返回）：没命中
+    # 耗尽 max_hops 且全程未遇证据缺口（缺口均已在循环内返回）：已知
+    # 漏判，按 S-B 取舍判没命中（宁可漏判不全排除）
+    logger.debug(f'桌面进程归属耗尽 max_hops={hops} 判没命中'
+                 f'（已知漏判）: pid={pid}')
     return False
 
 
@@ -1036,9 +1063,15 @@ def _desktop_write_pending_cleanup(profile, records) -> bool:
                 if isinstance(identity, dict) else 0,
             })
         temporary = path.with_name(path.name + '.tmp')
-        temporary.write_text(json.dumps(data, ensure_ascii=False),
-                             encoding='utf-8')
-        os.replace(temporary, path)
+        text = json.dumps(data, ensure_ascii=False)
+        try:
+            temporary.write_text(text, encoding='utf-8')
+            os.replace(temporary, path)
+        except OSError:
+            # 与实例状态写入同口径：瞬时共享冲突等待后重试一次
+            time.sleep(0.2)
+            temporary.write_text(text, encoding='utf-8')
+            os.replace(temporary, path)
         if legacy is not None and legacy != path and legacy.exists():
             try:
                 legacy.unlink()
@@ -1670,9 +1703,9 @@ def desktop_write_instance_state(profile, pid, spawned=None, spawned_identities=
     给无关进程时跳过不杀。spawned=None 表示保留状态文件中既有记录
     （认领路径不丢启动器记录），空集合表示明确无残留。
 
-    返回 True 表示写入成功或无需写入（未配档案）；False 表示放弃写入
-    （spawned=None 且既有状态不可确认，为保全 spawned 记录）或写盘
-    失败，调用方应重试主 PID 落盘或至少留痕。
+    返回 True 表示写入成功或无需写入（未配档案）；False 表示重试后仍
+    放弃或失败。瞬时 OSError（读 previous 失败、写盘失败）内部 sleep
+    0.2 秒重试一次，调用方无需再重试，只需留痕。
     """
     path = desktop_instance_state_path(profile)
     if path is None:
@@ -1691,6 +1724,12 @@ def desktop_write_instance_state(profile, pid, spawned=None, spawned_identities=
                 'created': identity.get('created', 0)}
         if spawned is None:
             previous = desktop_read_instance_state(profile)
+            if previous is None:
+                # previous 为 None 只源于瞬时 OSError 读失败（不存在/损坏
+                # 返回 {}）：短暂等待让兄弟实例的 replace 竞态/共享冲突
+                # 消退后重读一次，仍不可确认才为保全 spawned 记录放弃
+                time.sleep(0.2)
+                previous = desktop_read_instance_state(profile)
             if previous is None:
                 logger.warning(
                     f'桌面实例状态不可确认，为保全 spawned 记录放弃写入: {path}')
@@ -1722,12 +1761,31 @@ def desktop_write_instance_state(profile, pid, spawned=None, spawned_identities=
                 }
             data['spawned'] = [saved_spawned[p] for p in sorted(saved_spawned)]
         tmp = path.with_suffix('.json.tmp')
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-        os.replace(tmp, path)
+        text = json.dumps(data, ensure_ascii=False)
+        try:
+            tmp.write_text(text, encoding='utf-8')
+            os.replace(tmp, path)
+        except OSError:
+            # 瞬时写盘失败（共享冲突/兄弟实例 replace 竞态）：等待后重试
+            # 一次，第二次仍失败抛给外层统一留痕；非 OSError 不重试
+            time.sleep(0.2)
+            tmp.write_text(text, encoding='utf-8')
+            os.replace(tmp, path)
         return True
     except Exception as e:
         logger.warning(f'写入桌面实例状态文件失败: {path}: {e}')
         return False
+
+
+def _desktop_write_state_or_log(profile, pid, scene, spawned=None,
+                                spawned_identities=None) -> bool:
+    """写实例状态，失败时以 error 留痕（scene 标注调用场景便于定位）。"""
+    if desktop_write_instance_state(
+            profile, pid, spawned=spawned,
+            spawned_identities=spawned_identities):
+        return True
+    logger.error(f'主 PID={pid} 状态落盘失败（{scene}）')
+    return False
 
 
 def _desktop_state_identity_matches(state: dict) -> bool:
@@ -2504,10 +2562,9 @@ def desktop_launch_instance(config) -> bool:
         }
         for p, identity in remaining.items():
             identities[p] = _desktop_merge_identity(identities.get(p), identity)
-        if not desktop_write_instance_state(
-                profile, bound_pid, spawned=merged,
-                spawned_identities=identities):
-            logger.error(f'主 PID={bound_pid} 状态落盘失败')
+        _desktop_write_state_or_log(
+            profile, bound_pid, '按钮启动绑定', spawned=merged,
+            spawned_identities=identities)
         _desktop_clear_launch_pending(profile)
         logger.info(f'已按按钮请求启动客户端实例 PID={bound_pid}')
         return True
@@ -3102,11 +3159,10 @@ class DesktopWindow:
                         identities[p] = _desktop_merge_identity(
                             identities.get(p), identity)
                     self._desktop_spawned_identities = identities
-                    if not desktop_write_instance_state(
-                            profile, bound_pid,
-                            spawned=self._desktop_spawned_pids,
-                            spawned_identities=identities):
-                        logger.error(f'主 PID={bound_pid} 状态落盘失败')
+                    _desktop_write_state_or_log(
+                        profile, bound_pid, '启动绑定',
+                        spawned=self._desktop_spawned_pids,
+                        spawned_identities=identities)
                     _desktop_clear_launch_pending(profile)
                     return True
                 if attempt == 1:
@@ -3283,11 +3339,10 @@ class DesktopWindow:
                     {'pid': pid, **(identity if isinstance(identity, dict) else {})}
                     for pid, identity in remaining.items()
                 ]
-                if not desktop_write_instance_state(
-                        profile, state_pid,
-                        spawned=spawned,
-                        spawned_identities=remaining):
-                    logger.error(f'主 PID={state_pid} 状态落盘失败')
+                _desktop_write_state_or_log(
+                    profile, state_pid, '身份不可确认保留状态',
+                    spawned=spawned,
+                    spawned_identities=remaining)
                 logger.warning(
                     f'主 PID={state_pid} 仍存活但身份不可确认，保留状态并等待合并清理')
             elif remaining:
@@ -3296,11 +3351,10 @@ class DesktopWindow:
                         {'pid': pid, **(identity if isinstance(identity, dict) else {})}
                         for pid, identity in remaining.items()
                     ]
-                    if not desktop_write_instance_state(
-                            profile, state_pid,
-                            spawned=spawned,
-                            spawned_identities=remaining):
-                        logger.error(f'主 PID={state_pid} 状态落盘失败')
+                    _desktop_write_state_or_log(
+                        profile, state_pid, '残留进程写回',
+                        spawned=spawned,
+                        spawned_identities=remaining)
                     logger.error(
                         f'主 PID={state_pid} 已退出，残留进程已写回状态等待清理')
                 else:
@@ -3384,16 +3438,10 @@ class DesktopWindow:
                 identities.get(pid_int), _desktop_process_identity(pid))
         except (TypeError, ValueError, OverflowError):
             pass
-        if not desktop_write_instance_state(
-                self.desktop_profile_dir(), pid,
-                spawned=getattr(self, '_desktop_spawned_pids', None),
-                spawned_identities=getattr(self, '_desktop_spawned_identities', None)):
-            # spawned=None 且既有状态不可确认时写入被放弃：重试一次主 PID 落盘
-            if not desktop_write_instance_state(
-                    self.desktop_profile_dir(), pid,
-                    spawned=getattr(self, '_desktop_spawned_pids', None),
-                    spawned_identities=getattr(self, '_desktop_spawned_identities', None)):
-                logger.error(f'主 PID={pid} 状态落盘失败')
+        _desktop_write_state_or_log(
+            self.desktop_profile_dir(), pid, '绑定窗口',
+            spawned=getattr(self, '_desktop_spawned_pids', None),
+            spawned_identities=getattr(self, '_desktop_spawned_identities', None))
         logger.info(f'Desktop client bound: PID={pid}, hwnd={hwnd}')
 
     def _desktop_send_enter(self, hwnd) -> None:
@@ -3501,16 +3549,10 @@ class DesktopWindow:
         logger.error(f'Desktop client PID={pid} not fully released '
                      f'(released={released}, leftovers_cleared={leftovers_cleared}), '
                      f'state retained for retry, manual cleanup may be needed')
-        if not desktop_write_instance_state(
-                self.desktop_profile_dir(), pid,
-                spawned=getattr(self, '_desktop_spawned_pids', None),
-                spawned_identities=getattr(self, '_desktop_spawned_identities', None)):
-            # spawned=None 且既有状态不可确认时写入被放弃：重试一次主 PID 落盘
-            if not desktop_write_instance_state(
-                    self.desktop_profile_dir(), pid,
-                    spawned=getattr(self, '_desktop_spawned_pids', None),
-                    spawned_identities=getattr(self, '_desktop_spawned_identities', None)):
-                logger.error(f'主 PID={pid} 状态落盘失败')
+        _desktop_write_state_or_log(
+            self.desktop_profile_dir(), pid, '停止未完全释放保留状态',
+            spawned=getattr(self, '_desktop_spawned_pids', None),
+            spawned_identities=getattr(self, '_desktop_spawned_identities', None))
         return False
 
     def _desktop_kill_spawned_leftovers(self, bound_pid) -> bool:

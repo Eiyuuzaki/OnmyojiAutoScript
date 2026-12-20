@@ -672,7 +672,7 @@ class DesktopIdentityTestCase(unittest.TestCase):
             {100: 200, 200: 4, 4: 0},
             {100: T0 + 20_000_000, 200: T0 + 10_000_000, 4: T0},
             {300}))
-        # 耗尽 max_hops 且无证据缺口
+        # 耗尽 max_hops 且无证据缺口：已知漏判（S-B 取舍，宁可漏判不全排除）
         self.assertFalse(run(
             {100: 200, 200: 300, 300: 400, 400: 500, 500: 600, 600: 0},
             {100: T0 + 50_000_000, 200: T0 + 40_000_000,
@@ -681,24 +681,58 @@ class DesktopIdentityTestCase(unittest.TestCase):
             {600}, max_hops=4))
 
     @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_descends_evidence_gap_returns_unknown_true(self):
+        def run(parents, created, ancestors, **kwargs):
+            with patch.object(
+                    di, '_desktop_process_parent_pid',
+                    side_effect=lambda p: parents.get(p, 0)), \
+                 patch.object(
+                     di, '_desktop_process_creation_time',
+                     side_effect=lambda p: created.get(p, 0)), \
+                 patch.object(
+                     di, '_desktop_process_image',
+                     return_value='C:/game/onmyoji.exe'):
+                return di._desktop_pid_descends_from(
+                    100, ancestors, recorded={}, **kwargs)
+
+        # 父查询失败（mock 返回 None）：证据缺口，排除型 True/认领型 False
+        self.assertTrue(run(
+            {100: None}, {100: T0 + 10_000_000}, {300},
+            unknown_result=True))
+        self.assertFalse(run(
+            {100: None}, {100: T0 + 10_000_000}, {300}))
+        # 父查询成功确认无父（0）且无桥接：自然终止，两种极性均 False
+        self.assertFalse(run(
+            {100: 0}, {100: T0 + 10_000_000}, {300},
+            unknown_result=True))
+        self.assertFalse(run(
+            {100: 0}, {100: T0 + 10_000_000}, {300}))
+        # 死中间进程无登记记录：证据缺口
+        self.assertTrue(run(
+            {100: 200, 200: 0},
+            {100: T0 + 10_000_000, 200: 0}, {300},
+            unknown_result=True))
+        # 父活着但子创建时间读不到：证据缺口
+        self.assertTrue(run(
+            {100: 200}, {100: 0, 200: T0}, {300},
+            unknown_result=True))
+        # 父链成环：两进程创建时间相等使每跳时间序均不触发复用 False，
+        # 第三跳 parent=200 命中 seen 触发证据缺口
+        self.assertTrue(run(
+            {100: 200, 200: 100},
+            {100: T0 + 10_000_000, 200: T0 + 10_000_000}, {300},
+            unknown_result=True))
+        # ancestors=None 归「空」：没命中，两种极性均 False
+        self.assertFalse(run(
+            {100: 200}, {100: T0 + 10_000_000, 200: T0}, None,
+            unknown_result=True))
+        self.assertFalse(run(
+            {100: 200}, {100: T0 + 10_000_000, 200: T0}, None))
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
     def test_snapshot_success_and_failure(self):
         import ctypes
-        from ctypes import wintypes
         from types import SimpleNamespace
-
-        class EntryStruct(ctypes.Structure):
-            _fields_ = [
-                ('dwSize', wintypes.DWORD),
-                ('cntUsage', wintypes.DWORD),
-                ('th32ProcessID', wintypes.DWORD),
-                ('th32DefaultHeapID', ctypes.c_void_p),
-                ('th32ModuleID', wintypes.DWORD),
-                ('cntThreads', wintypes.DWORD),
-                ('th32ParentProcessID', wintypes.DWORD),
-                ('pcPriClassBase', ctypes.c_long),
-                ('dwFlags', wintypes.DWORD),
-                ('szExeFile', wintypes.WCHAR * 260),
-            ]
 
         def function(func):
             func.restype = None
@@ -709,7 +743,8 @@ class DesktopIdentityTestCase(unittest.TestCase):
         index = {'value': 0}
 
         def first(_handle, ptr):
-            entry = ctypes.cast(ptr, ctypes.POINTER(EntryStruct)).contents
+            entry = ctypes.cast(
+                ptr, ctypes.POINTER(di.PROCESSENTRY32W)).contents
             entry.th32ProcessID, entry.th32ParentProcessID = records[0]
             index['value'] = 1
             return True
@@ -717,7 +752,8 @@ class DesktopIdentityTestCase(unittest.TestCase):
         def next_entry(_handle, ptr):
             if index['value'] >= len(records):
                 return False
-            entry = ctypes.cast(ptr, ctypes.POINTER(EntryStruct)).contents
+            entry = ctypes.cast(
+                ptr, ctypes.POINTER(di.PROCESSENTRY32W)).contents
             entry.th32ProcessID, entry.th32ParentProcessID = \
                 records[index['value']]
             index['value'] += 1
@@ -793,11 +829,115 @@ class DesktopIdentityTestCase(unittest.TestCase):
                 '"created": 133000000000000000}]}')
             path.write_text(original, encoding='utf-8')
             with patch.object(
-                    di, 'desktop_read_instance_state', return_value=None):
+                    di, 'desktop_read_instance_state', return_value=None), \
+                 patch.object(di.time, 'sleep'):
                 result = di.desktop_write_instance_state(
                     profile, 9, spawned=None)
             self.assertFalse(result)
             self.assertEqual(path.read_text(encoding='utf-8'), original)
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_write_instance_state_retries_transient_read(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            profile = Path(tmpdir)
+            path = profile / 'oas_instance.json'
+            state = {
+                'pid': 7,
+                'spawned': [{
+                    'pid': 8, 'exe': 'x',
+                    'created': 133000000000000000,
+                }],
+            }
+            # 首次读瞬时失败、重读成功：写入成功且 spawned 记录保留
+            with patch.object(
+                    di, 'desktop_read_instance_state',
+                    side_effect=[None, state]), \
+                 patch.object(
+                     di, '_desktop_process_identity',
+                     return_value={'exe': '', 'created': 0}), \
+                 patch.object(di.time, 'sleep') as sleep:
+                result = di.desktop_write_instance_state(
+                    profile, 9, spawned=None)
+            self.assertTrue(result)
+            sleep.assert_called_once_with(0.2)
+            written = json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual(written['pid'], 9)
+            self.assertEqual(written['spawned'], state['spawned'])
+
+            # 重读仍失败：重试后放弃，不覆盖既有文件
+            with patch.object(
+                    di, 'desktop_read_instance_state',
+                    side_effect=[None, None]), \
+                 patch.object(
+                     di, '_desktop_process_identity',
+                     return_value={'exe': '', 'created': 0}), \
+                 patch.object(di.time, 'sleep') as sleep:
+                result = di.desktop_write_instance_state(
+                    profile, 9, spawned=None)
+            self.assertFalse(result)
+            sleep.assert_called_once_with(0.2)
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_write_pending_cleanup_retries_transient_oserror(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            profile = Path(tmpdir)
+            real_replace = os.replace
+            calls = {'n': 0}
+
+            def flaky_replace(src, dst):
+                calls['n'] += 1
+                if calls['n'] == 1:
+                    raise PermissionError('sharing violation')
+                return real_replace(src, dst)
+
+            with patch.object(di.os, 'replace', side_effect=flaky_replace), \
+                 patch.object(di.time, 'sleep') as sleep:
+                result = di._desktop_write_pending_cleanup(
+                    profile,
+                    {8: {'exe': 'x', 'created': 133000000000000000}})
+            self.assertTrue(result)
+            sleep.assert_called_once_with(0.2)
+            records = di._desktop_pending_cleanup_records(profile)
+            self.assertIn(8, records)
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_note_read_oserror_throttles_after_three(self):
+        from types import SimpleNamespace
+
+        old_counts = dict(di._DESKTOP_READ_OSError_COUNTS)
+        old_error_times = dict(di._DESKTOP_ERROR_TIMES)
+        old_warn_times = dict(di._DESKTOP_WARN_TIMES)
+        di._DESKTOP_READ_OSError_COUNTS.clear()
+        di._DESKTOP_ERROR_TIMES.clear()
+        di._DESKTOP_WARN_TIMES.clear()
+        clock = {'now': 1000.0}
+        fake_time = SimpleNamespace(
+            monotonic=lambda: clock['now'], sleep=lambda s: None)
+        try:
+            with patch.object(di, 'time', fake_time), \
+                 patch.object(di.logger, 'error') as error, \
+                 patch.object(di.logger, 'warning') as warning:
+                results = [
+                    di._desktop_note_read_oserror('p', OSError('x'))
+                    for _ in range(5)
+                ]
+                self.assertEqual(results, [1, 2, 3, 4, 5])
+                # count==3 直发 1 条 + count==4 限频首发 1 条；
+                # count==5 在 600 秒窗内被限频
+                self.assertEqual(error.call_count, 2)
+                # count 1、2 同 key warning 限频只发 1 条
+                self.assertEqual(warning.call_count, 1)
+                clock['now'] += 601
+                self.assertEqual(
+                    di._desktop_note_read_oserror('p', OSError('x')), 6)
+                self.assertEqual(error.call_count, 3)
+        finally:
+            di._DESKTOP_READ_OSError_COUNTS.clear()
+            di._DESKTOP_READ_OSError_COUNTS.update(old_counts)
+            di._DESKTOP_ERROR_TIMES.clear()
+            di._DESKTOP_ERROR_TIMES.update(old_error_times)
+            di._DESKTOP_WARN_TIMES.clear()
+            di._DESKTOP_WARN_TIMES.update(old_warn_times)
 
     @unittest.skipIf(di is None, 'desktop_impl 导入失败')
     def test_write_instance_state_returns_true(self):
