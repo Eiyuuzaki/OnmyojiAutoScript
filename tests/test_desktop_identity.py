@@ -644,6 +644,146 @@ class DesktopIdentityTestCase(unittest.TestCase):
         }, unknown_result=True))
 
     @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_descends_no_hit_returns_false_under_unknown_true(self):
+        def run(parents, created, ancestors, **kwargs):
+            with patch.object(
+                    di, '_desktop_process_parent_pid',
+                    side_effect=lambda p: parents.get(p, 0)), \
+                 patch.object(
+                     di, '_desktop_process_creation_time',
+                     side_effect=lambda p: created.get(p, 0)), \
+                 patch.object(
+                     di, '_desktop_process_image',
+                     return_value='C:/game/onmyoji.exe'):
+                return di._desktop_pid_descends_from(
+                    100, ancestors, recorded={}, unknown_result=True,
+                    **kwargs)
+
+        # 空祖先集：没命中而非证据缺口
+        self.assertFalse(run({}, {}, set()))
+        self.assertFalse(run({}, {}, None))
+        # 自然根：200 活着且创建时间一致，父查询为 0 终止
+        self.assertFalse(run(
+            {100: 200, 200: 0},
+            {100: T0 + 10_000_000, 200: T0},
+            {300}))
+        # pending 非空但属别的树
+        self.assertFalse(run(
+            {100: 200, 200: 4, 4: 0},
+            {100: T0 + 20_000_000, 200: T0 + 10_000_000, 4: T0},
+            {300}))
+        # 耗尽 max_hops 且无证据缺口
+        self.assertFalse(run(
+            {100: 200, 200: 300, 300: 400, 400: 500, 500: 600, 600: 0},
+            {100: T0 + 50_000_000, 200: T0 + 40_000_000,
+             300: T0 + 30_000_000, 400: T0 + 20_000_000,
+             500: T0 + 10_000_000, 600: T0},
+            {600}, max_hops=4))
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_snapshot_success_and_failure(self):
+        import ctypes
+        from ctypes import wintypes
+        from types import SimpleNamespace
+
+        class EntryStruct(ctypes.Structure):
+            _fields_ = [
+                ('dwSize', wintypes.DWORD),
+                ('cntUsage', wintypes.DWORD),
+                ('th32ProcessID', wintypes.DWORD),
+                ('th32DefaultHeapID', ctypes.c_void_p),
+                ('th32ModuleID', wintypes.DWORD),
+                ('cntThreads', wintypes.DWORD),
+                ('th32ParentProcessID', wintypes.DWORD),
+                ('pcPriClassBase', ctypes.c_long),
+                ('dwFlags', wintypes.DWORD),
+                ('szExeFile', wintypes.WCHAR * 260),
+            ]
+
+        def function(func):
+            func.restype = None
+            func.argtypes = None
+            return func
+
+        records = [(100, 200), (200, 300)]
+        index = {'value': 0}
+
+        def first(_handle, ptr):
+            entry = ctypes.cast(ptr, ctypes.POINTER(EntryStruct)).contents
+            entry.th32ProcessID, entry.th32ParentProcessID = records[0]
+            index['value'] = 1
+            return True
+
+        def next_entry(_handle, ptr):
+            if index['value'] >= len(records):
+                return False
+            entry = ctypes.cast(ptr, ctypes.POINTER(EntryStruct)).contents
+            entry.th32ProcessID, entry.th32ParentProcessID = \
+                records[index['value']]
+            index['value'] += 1
+            return True
+
+        kernel32 = SimpleNamespace(
+            CreateToolhelp32Snapshot=function(lambda *a: 12345),
+            Process32FirstW=function(first),
+            Process32NextW=function(next_entry))
+        with patch.object(
+                di.ctypes, 'windll', SimpleNamespace(kernel32=kernel32),
+                create=True):
+            self.assertEqual(
+                di._desktop_process_table_snapshot(),
+                {100: 200, 200: 300})
+
+        failed_kernel32 = SimpleNamespace(
+            CreateToolhelp32Snapshot=function(lambda *a: 0),
+            Process32FirstW=function(first),
+            Process32NextW=function(next_entry))
+        with patch.object(
+                di.ctypes, 'windll',
+                SimpleNamespace(kernel32=failed_kernel32), create=True), \
+             patch.object(di, '_desktop_warn_throttled') as warn:
+            self.assertEqual(di._desktop_process_table_snapshot(), {})
+            self.assertTrue(any(
+                call.args and call.args[0] == 'desktop-snapshot-failed'
+                for call in warn.call_args_list))
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_refresh_observed(self):
+        observed = {}
+        created = {1: 100, 2: 100, 3: 200, 5: 0}
+        with patch.object(
+                di, '_desktop_process_creation_time',
+                side_effect=lambda pid: created.get(pid, 0)):
+            # 新 pid 建记录，返回同一 dict
+            self.assertIs(
+                di._desktop_refresh_observed(observed, {1: 10}), observed)
+            self.assertEqual(observed[1], {'parent': 10, 'created': 100})
+            # 同父同 created 不变
+            di._desktop_refresh_observed(observed, {1: 10, 2: 20})
+            self.assertEqual(observed[2], {'parent': 20, 'created': 100})
+            # 同父 created 变化：PID 复用，记录重置为新 created
+            created[2] = 150
+            di._desktop_refresh_observed(observed, {1: 10, 2: 20})
+            self.assertEqual(observed[2], {'parent': 20, 'created': 150})
+            # 父变化：记录重置
+            di._desktop_refresh_observed(observed, {1: 11, 2: 20, 3: 30})
+            self.assertEqual(observed[1], {'parent': 11, 'created': 100})
+            self.assertEqual(observed[3], {'parent': 30, 'created': 200})
+            # 采样读不到（0）：建记录 created=0，之后采样恢复则补上
+            di._desktop_refresh_observed(observed, {5: 50})
+            self.assertEqual(observed[5], {'parent': 50, 'created': 0})
+            created[5] = 500
+            di._desktop_refresh_observed(observed, {5: 50})
+            self.assertEqual(observed[5], {'parent': 50, 'created': 500})
+            # 采样再次读不到：保留旧 created
+            created[5] = 0
+            di._desktop_refresh_observed(observed, {5: 50})
+            self.assertEqual(observed[5], {'parent': 50, 'created': 500})
+            # 快照消失的 pid 记录保留（死中间进程桥接靠它）
+            di._desktop_refresh_observed(observed, {})
+            self.assertIn(1, observed)
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
     def test_write_instance_state_preserves_spawned_when_unconfirmable(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             profile = Path(tmpdir)
@@ -654,9 +794,41 @@ class DesktopIdentityTestCase(unittest.TestCase):
             path.write_text(original, encoding='utf-8')
             with patch.object(
                     di, 'desktop_read_instance_state', return_value=None):
-                di.desktop_write_instance_state(
+                result = di.desktop_write_instance_state(
                     profile, 9, spawned=None)
+            self.assertFalse(result)
             self.assertEqual(path.read_text(encoding='utf-8'), original)
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_write_instance_state_returns_true(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            profile = Path(tmpdir)
+            with patch.object(
+                    di, '_desktop_process_identity',
+                    return_value={'exe': '', 'created': 0}):
+                result = di.desktop_write_instance_state(
+                    profile, 9, spawned=[])
+            self.assertTrue(result)
+            with (profile / 'oas_instance.json').open(
+                    encoding='utf-8') as stream:
+                self.assertEqual(json.load(stream)['pid'], 9)
+
+    @unittest.skipIf(di is None, 'desktop_impl 导入失败')
+    def test_parse_created_float(self):
+        self.assertEqual(
+            di._desktop_parse_created(1.33e17),
+            ('valid', 133000000000000000))
+        self.assertEqual(di._desktop_parse_created(1.7e9), ('garbage', 0))
+        self.assertEqual(
+            di._desktop_parse_created(133000000000000000.0),
+            ('valid', 133000000000000000))
+        self.assertEqual(di._desktop_parse_created(0.0), ('absent', 0))
+        # float 往返舍入（≤16）不触发 verdict mismatch
+        recorded = {'exe': 'C:/game/onmyoji.exe', 'created': 1.33e17}
+        current = {'exe': 'C:/game/onmyoji.exe',
+                   'created': 133000000000000016}
+        self.assertEqual(
+            di._desktop_identity_verdict(recorded, current), 'match')
 
     @unittest.skipIf(di is None, 'desktop_impl 导入失败')
     def test_read_counter_cleared_when_file_vanishes(self):
