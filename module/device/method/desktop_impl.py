@@ -286,7 +286,7 @@ def desktop_keep_screen_on(enable: bool) -> None:
             logger.warning(f'wake input failed: {e}')
     state = ES_CONTINUOUS | (ES_DISPLAY_REQUIRED if enable else 0)
     try:
-        ctypes.windll.kernel32.SetThreadExecutionState(state)
+        _win_kernel32().SetThreadExecutionState(state)
         logger.info(f'Desktop screen keep-awake {"ON" if enable else "OFF"}')
     except Exception as e:
         logger.warning(f'SetThreadExecutionState({enable}) failed: {e}')
@@ -318,7 +318,7 @@ def _window_total_size(width: int, height: int, style: int, ex_style: int) -> tu
 
 def _desktop_process_image(pid) -> str:
     """返回进程 exe 完整路径；打开/查询失败（已退出、权限）返回空串。"""
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _win_kernel32()
     # PROCESS_QUERY_LIMITED_INFORMATION
     handle = kernel32.OpenProcess(0x1000, False, int(pid))
     if not handle:
@@ -365,7 +365,7 @@ def _desktop_process_creation_time(pid) -> int:
     与 exe 路径一起构成进程身份：PID 会被系统复用，创建时间不会撞车，
     状态文件凭两者校验认领的还是不是原来那个进程。
     """
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _win_kernel32()
     handle = kernel32.OpenProcess(0x1000, False, int(pid))
     if not handle:
         return 0
@@ -595,12 +595,12 @@ def _desktop_process_parent_pid(pid):
                 ('InheritedFromUniqueProcessId', ctypes.c_void_p),
             ]
 
-        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32 = _win_kernel32()
         kernel32.OpenProcess.restype = wintypes.HANDLE
         kernel32.OpenProcess.argtypes = [
             wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        ntdll = ctypes.windll.ntdll
+        ntdll = _win_ntdll()
         ntdll.NtQueryInformationProcess.argtypes = [
             wintypes.HANDLE, ctypes.c_ulong, ctypes.c_void_p,
             ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
@@ -608,7 +608,7 @@ def _desktop_process_parent_pid(pid):
         handle = kernel32.OpenProcess(0x1000, False, pid_int)
         if not handle:
             try:
-                error_code = ctypes.get_last_error()
+                error_code = _win_get_last_error()
             except Exception:
                 error_code = None
             _desktop_debug_throttled(
@@ -638,6 +638,36 @@ def _desktop_process_parent_pid(pid):
         return None
 
 
+_WIN_KERNEL32 = None
+_WIN_NTDLL = None
+
+
+def _win_kernel32():
+    """缓存的 kernel32 WinDLL（use_last_error=True）。
+
+    use_last_error 使 _win_get_last_error() 有效；模块级缓存避免每次
+    查询反复构造 WinDLL。测试 patch 本函数注入替身，不再 patch 全局
+    ctypes 属性（patch di.ctypes 会改全局 ctypes 模块、与并行测试串扰）。
+    """
+    global _WIN_KERNEL32
+    if _WIN_KERNEL32 is None:
+        _WIN_KERNEL32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    return _WIN_KERNEL32
+
+
+def _win_ntdll():
+    """缓存的 ntdll 句柄；测试 patch 本函数注入替身。"""
+    global _WIN_NTDLL
+    if _WIN_NTDLL is None:
+        _WIN_NTDLL = ctypes.windll.ntdll
+    return _WIN_NTDLL
+
+
+def _win_get_last_error():
+    """ctypes.get_last_error 的模块内引用名；测试 patch 本函数。"""
+    return ctypes.get_last_error()
+
+
 # Toolhelp32 进程条目布局，模块级定义供快照与测试共用同一布局
 class PROCESSENTRY32W(ctypes.Structure):
     _fields_ = [
@@ -660,7 +690,7 @@ def _desktop_toolhelp_api_ready() -> None:
     ctypes 默认按 32 位 int 收发返回值，x64 上快照句柄高位会被截断
     （与 _desktop_job_api_ready 同理）。
     """
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _win_kernel32()
     if kernel32.CreateToolhelp32Snapshot.restype is wintypes.HANDLE:
         return
     kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
@@ -674,7 +704,7 @@ def _desktop_toolhelp_api_ready() -> None:
 def _desktop_process_table_snapshot() -> dict:
     """用 Toolhelp32 快照枚举当前全进程表，失败时返回空表。"""
     _desktop_toolhelp_api_ready()
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _win_kernel32()
 
     snapshot = None
     try:
@@ -836,6 +866,10 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
         return False
 
     def child_in_descent_window(child_created, registered):
+        # created 缺失（0）时窗口校验不通过、调用方判 unknown 而非
+        # False：证据不足不硬否定——硬否定会让排除型调用点漏排除
+        # 真后代、认领型调用点误杀；保守方向是判 unknown 交调用方
+        # 极性（unknown_result）决定。
         return (registered > 0 and child_created > 0
                 and child_created >= registered - 10_000_000
                 and child_created - registered <= _DESKTOP_DESCENT_WINDOW)
@@ -896,7 +930,10 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
             # 通常也为 0）；无桥接（或桥接父为 0）判 False。两分支语义
             # 差异有意：None 是查询失败、证据缺口；0 是查询成功确认无父、
             # 自然终止。死中间进程无记录的证据缺口走下方
-            # parent_created<=0 分支。
+            # parent_created<=0 分支。0 分支桥接不做 created 窗口校验：
+            # 查询成功确认无父时桥接仅为双保险，且桥接父仍须过下方
+            # excluded/seen/父创建时间校验，故与 None 分支的口径差异
+            # 不构成 PID 复用误桥接通道。
             bridge = recorded_map.get(current)
             parent = (normalize_int(bridge.get('parent')) or 0) if bridge else 0
             if parent <= 0:
@@ -1429,7 +1466,7 @@ def _desktop_is_junction(path: Path) -> bool:
         except OSError:
             return False
     try:
-        get_attributes = ctypes.windll.kernel32.GetFileAttributesW
+        get_attributes = _win_kernel32().GetFileAttributesW
         get_attributes.restype = ctypes.c_ulong
         attrs = get_attributes(str(path))
         return attrs != 0xFFFFFFFF and bool(attrs & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
@@ -2006,7 +2043,7 @@ def _desktop_handle_identity(handle) -> dict:
     try:
         size = wintypes.DWORD(32768)
         buffer = ctypes.create_unicode_buffer(size.value)
-        if ctypes.windll.kernel32.QueryFullProcessImageNameW(
+        if _win_kernel32().QueryFullProcessImageNameW(
                 handle, 0, buffer, ctypes.byref(size)):
             identity['exe'] = buffer.value
     except Exception:
@@ -2016,7 +2053,7 @@ def _desktop_handle_identity(handle) -> dict:
         exit_time = wintypes.FILETIME()
         kernel_time = wintypes.FILETIME()
         user_time = wintypes.FILETIME()
-        if ctypes.windll.kernel32.GetProcessTimes(
+        if _win_kernel32().GetProcessTimes(
                 handle, ctypes.byref(creation), ctypes.byref(exit_time),
                 ctypes.byref(kernel_time), ctypes.byref(user_time)):
             value = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
@@ -2030,7 +2067,7 @@ def _desktop_handle_identity(handle) -> dict:
 def _desktop_terminate_pids(pids, wait: float = 5.0, root=None,
                             identities=None) -> set:
     """强杀指定 PID 集合并有界等待退出；先用目标句柄复核身份。"""
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _win_kernel32()
     remaining = set()
     identities = identities if isinstance(identities, dict) else {}
     for pid in pids:
@@ -2091,7 +2128,7 @@ def _desktop_job_api_ready() -> None:
     ctypes 默认按 32 位 int 收发返回值，x64 上句柄高位会被截断。这几个导出只在
     本模块的多开归属判定里使用，声明不影响文件内其他 kernel32 调用。
     """
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _win_kernel32()
     if kernel32.CreateJobObjectW.restype is wintypes.HANDLE:
         return
     kernel32.CreateJobObjectW.restype = wintypes.HANDLE
@@ -2111,7 +2148,7 @@ def _desktop_job_member_pids(job):
     空集混为一谈会让「查不到」被当成「没有成员」而放宽归属判定。
     成员数超过初始容量时按实际计数扩容重试一次。
     """
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _win_kernel32()
     pointer_size = ctypes.sizeof(ctypes.c_void_p)
     capacity = 2048
     for _ in range(2):
@@ -2140,7 +2177,7 @@ def _desktop_attach_job(pid) -> int:
     刻意不设 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE：OAS 退出不影响客户端继续运行，
     句柄关闭也不会杀成员。
     """
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _win_kernel32()
     try:
         _desktop_job_api_ready()
         job = kernel32.CreateJobObjectW(None, None)
@@ -2179,14 +2216,14 @@ def desktop_pid_alive(pid) -> bool:
         return False
     if pid_int <= 0:
         return False
-    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32 = _win_kernel32()
     # PROCESS_QUERY_LIMITED_INFORMATION(0x1000)，比 QUERY_INFORMATION 权限要求更低
     handle = kernel32.OpenProcess(0x1000, False, pid_int)
     if not handle:
         # 区分「进程不存在」与「无法查询」：ERROR_INVALID_PARAMETER(87) 才是
         # 确定不存在；权限不足(5)等其余错误按约定保守判活着——误报已退出会
         # 清掉档案状态并重复拉起实例，代价比多等一轮大得多
-        error = ctypes.get_last_error()
+        error = _win_get_last_error()
         if error == 87:
             return False
         _desktop_warn_throttled(
@@ -2527,7 +2564,7 @@ def desktop_spawn_client(exe: str, root: str, profile=None, timeout: int = 90,
             except Exception as e:
                 logger.warning(f'删除桌面启动登记失败: {pending_path}: {e}')
         if job:
-            ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(job))
+            _win_kernel32().CloseHandle(wintypes.HANDLE(job))
 
 
 def desktop_launch_instance(config) -> bool:
@@ -3286,7 +3323,7 @@ class DesktopWindow:
 
     def _desktop_kill_pids(self, pids, identities=None) -> None:
         """强杀指定 PID 集合（本轮启动失败的清理），逐个容错并验证真的退出。"""
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = _win_kernel32()
         wait = self._desktop_close_wait_seconds()
         root = self.desktop_resolve_install_root()
         for pid in pids:
@@ -3806,7 +3843,7 @@ class DesktopWindow:
         handle = None
         try:
             recorded = self._desktop_bound_recorded_identity(pid_int)
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = _win_kernel32()
             handle = kernel32.OpenProcess(0x1001, False, pid_int)
             if not handle:
                 return
@@ -3840,7 +3877,7 @@ class DesktopWindow:
             return
         finally:
             if handle:
-                ctypes.windll.kernel32.CloseHandle(handle)
+                _win_kernel32().CloseHandle(handle)
 
     def desktop_window_restore_if_minimized(self, wait: float = 3.0) -> bool:
         """桌面窗口被最小化（用户误操作）时还原并等待客户区恢复，返回是否发生过还原。
