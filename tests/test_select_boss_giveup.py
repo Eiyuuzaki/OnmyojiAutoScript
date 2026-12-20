@@ -11,11 +11,11 @@ import time as _time
 class _TimeProxy:
     """time 模块代理：覆盖 monotonic 与 sleep，其余成员委托真实模块。
 
-    select_boss 路径当前实际只用 monotonic（script_task.py:448、:469）
-    与 device.sleep（:459、:480，测试中为推进假时钟的 fake）。sleep(3)
-    （:630）在 click_enemy_area，不在该路径内。覆盖 sleep 是防御性写法：
-    路径将来改用 time.sleep 时仍推进假时钟、不真实等待。代理保留真实模块
-    其余成员，避免 SimpleNamespace 替换整个引用名后其他成员 AttributeError。
+    select_boss 路径中 time 模块只用 monotonic；device.sleep 为设备层，
+    测试中是推进假时钟的 fake。click_enemy_area 的 sleep(3) 不在该路径内。
+    覆盖 sleep 是防御性写法：路径将来改用 time.sleep 时仍推进假时钟、
+    不真实等待。代理保留真实模块其余成员，避免 SimpleNamespace 替换整个
+    引用名后其他成员 AttributeError。
     """
 
     def __init__(self, monotonic, sleep):
@@ -28,6 +28,13 @@ class _TimeProxy:
         if name == 'sleep':
             return self._sleep
         return getattr(_time, name)
+
+
+def _fake_time(clock):
+    """构造推进假时钟的 time 代理（monotonic 读 clock、sleep 推进 clock）。"""
+    return _TimeProxy(
+        monotonic=lambda: clock['now'],
+        sleep=lambda s: clock.__setitem__('now', clock['now'] + s))
 
 
 def test_select_boss_give_up_requires_minimum_click_span():
@@ -93,10 +100,7 @@ def test_select_boss_loop_gives_up_after_six_clicks():
     with patch.object(st, 'Timer', FakeTimer), \
             patch.object(
                 st, 'time',
-                _TimeProxy(
-                    monotonic=lambda: clock['now'],
-                    sleep=lambda s: clock.__setitem__(
-                        'now', clock['now'] + s))):
+                _fake_time(clock)):
         assert obj.select_boss(st.AreaType.DRAGON) is False
     assert clicks['n'] == 6
 
@@ -109,9 +113,6 @@ def test_select_boss_loop_returns_true_when_navigation_appears():
     with patch.object(st, 'Timer', FakeTimer), \
             patch.object(
                 st, 'time',
-                _TimeProxy(
-                    monotonic=lambda: clock['now'],
-                    sleep=lambda s: clock.__setitem__(
-                        'now', clock['now'] + s))):
+                _fake_time(clock)):
         assert obj.select_boss(st.AreaType.DRAGON) is True
     assert clicks['n'] == 2
