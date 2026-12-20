@@ -69,6 +69,9 @@ _DESKTOP_WARN_TIMES = {}
 # error 限频记录（key -> 上次错误的 monotonic 时间）
 _DESKTOP_ERROR_TIMES = {}
 
+# debug 限频记录（key -> 上次调试日志的 monotonic 时间）
+_DESKTOP_DEBUG_TIMES = {}
+
 
 def _desktop_bounded_set(mapping, key, value):
     """插入限频或计数记录，并限制字典最多保留 256 个路径/类型键。"""
@@ -118,6 +121,14 @@ def _desktop_error_throttled(key, message):
     if now - _DESKTOP_ERROR_TIMES.get(key, float('-inf')) >= 600:
         _desktop_bounded_set(_DESKTOP_ERROR_TIMES, key, now)
         logger.error(message)
+
+
+def _desktop_debug_throttled(key, message):
+    """同 key 的 debug 600 秒内只发一次，避免轮询路径刷屏。"""
+    now = time.monotonic()
+    if now - _DESKTOP_DEBUG_TIMES.get(key, float('-inf')) >= 600:
+        _desktop_bounded_set(_DESKTOP_DEBUG_TIMES, key, now)
+        logger.debug(message)
 
 
 def desktop_window_titles(config=None) -> tuple:
@@ -562,6 +573,7 @@ def _desktop_exe_trusted_for_kill(exe, root=None) -> bool:
 def _desktop_process_parent_pid(pid):
     """查询父 PID：>0 父 PID；0 无父（自然终止）；None 查询失败。
 
+    PID 4（System）是父链终点，其父查询不可靠且无意义，按无父返回 0。
     查询失败（OpenProcess/NtQuery 失败或异常）是证据不足，与查询成功
     确认无父必须分开：调用方据此区分「没命中」与「证据缺口」，把失败
     当自然终止会让排除型调用点漏排除、认领型调用点误判链路终止。
@@ -569,6 +581,9 @@ def _desktop_process_parent_pid(pid):
     try:
         pid_int = int(str(pid))
         if pid_int <= 0:
+            return 0
+        if pid_int == 4:
+            # System 进程是父链终点，其父查询不可靠且无意义
             return 0
 
         class PROCESS_BASIC_INFORMATION(ctypes.Structure):
@@ -592,6 +607,15 @@ def _desktop_process_parent_pid(pid):
         ntdll.NtQueryInformationProcess.restype = ctypes.c_long
         handle = kernel32.OpenProcess(0x1000, False, pid_int)
         if not handle:
+            get_last_error = getattr(kernel32, 'GetLastError', None)
+            try:
+                error_code = get_last_error() if get_last_error else None
+            except Exception:
+                error_code = None
+            _desktop_debug_throttled(
+                f'desktop-parent-open:{pid_int}',
+                f'查询桌面进程父 PID 的 OpenProcess 失败: pid={pid_int}, '
+                f'GetLastError={error_code}')
             return None
         try:
             information = PROCESS_BASIC_INFORMATION()
@@ -600,11 +624,18 @@ def _desktop_process_parent_pid(pid):
                 handle, 0, ctypes.byref(information),
                 ctypes.sizeof(information), ctypes.byref(return_length))
             if status != 0:
+                _desktop_debug_throttled(
+                    f'desktop-parent-ntquery:{pid_int}',
+                    f'查询桌面进程父 PID 的 NtQueryInformationProcess 失败: '
+                    f'pid={pid_int}, NTSTATUS=0x{status & 0xFFFFFFFF:08X}')
                 return None
             return int(information.InheritedFromUniqueProcessId or 0)
         finally:
             kernel32.CloseHandle(handle)
-    except Exception:
+    except Exception as e:
+        _desktop_debug_throttled(
+            f'desktop-parent-exception:{type(e).__name__}',
+            f'查询桌面进程父 PID 异常: {type(e).__name__}: {e}')
         return None
 
 
@@ -689,7 +720,8 @@ def _desktop_refresh_observed(observed, process_table):
     消失的 pid 记录保留——死中间进程的桥接靠它。
 
     取舍量化：每轮对全表逐个采样（典型桌面 200-400 个进程，各一次
-    OpenProcess+GetProcessTimes），单轮开销数十毫秒量级；调用方在
+    OpenProcess+GetProcessTimes），单轮开销估算数十毫秒量级（未实测，
+    随进程数与权限浮动）；调用方在
     90 秒 spawn 轮询窗口内每轮调用，开销可接受。全表重采换来同父
     PID 复用可检出（只看父 PID 变化检不出同父复用）；不降频——
     降频会拉长复用误桥接窗口。
@@ -737,10 +769,13 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
     exe 读不到、死祖先窗口不满足）unknown_result。耗尽 max_hops 判
     False 是有意接受的漏判：链深超过 max_hops 的真后代会被漏认领/
     漏排除，但判 unknown_result 会让排除型调用点把整条长链候选全排除
-    （fix6 M-1 的回归形态）；漏判只影响单条深链，下一轮轮询的快照
-    桥接可补。max_hops=4 依据启动器链实测深度：onmyoji.exe 启动器
-    →游戏进程 1-2 跳，中间加壳/更新器至多 3-4 跳，4 跳覆盖经验上限。
-    Job 对象的严格路径不依赖桥接。
+    （fix6 M-1 的回归形态）；调用方每轮把 Job 成员并入 spawned 祖先集
+    并刷新 observed 记录，深链中间进程被并入后后续轮次上溯距离缩短
+    （Job 不可用时此兜底不成立，漏认领只影响强认领、弱候选仍拒绝认领）。
+    max_hops=4 为经验估计：onmyoji.exe 启动器 →游戏进程 1-2 跳，中间
+    加壳/更新器至多 3-4 跳。descends 漏判不直接导致误杀，强杀路径另有
+    _desktop_identity_verdict 身份校验与 _desktop_exe_trusted_for_kill
+    程序可信校验（_desktop_terminate_pids 先用目标句柄复核身份）。
     """
     def normalize_int(value):
         try:
@@ -833,8 +868,13 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
     for _ in range(hops):
         parent = normalize_int(_desktop_process_parent_pid(current))
         if parent is None:
-            # 父查询失败（None）：证据缺口，不能当自然终止
-            return unknown_result
+            # 父查询失败（None）：先用登记记录桥接——死中间进程
+            # OpenProcess 失败返回 None，桥接是其唯一上溯通道；桥接父
+            # 仍落入后续 excluded/seen/创建时间校验。无桥接才是证据缺口
+            bridge = recorded_map.get(current)
+            parent = bridge.get('parent', 0) if bridge else 0
+            if parent <= 0:
+                return unknown_result
         if parent <= 0:
             # 父查询成功确认无父（0）：先用登记记录桥接父 PID 作双保险
             # （快照父 PID 与 NtQuery 同为创建者 PID 数据，0 时桥接通常
@@ -845,6 +885,9 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
             parent = bridge.get('parent', 0) if bridge else 0
             if parent <= 0:
                 return False
+        if parent == 4 and 4 not in normalized:
+            # 父链到达 System 终点且未命中祖先：自然终止，没命中
+            return False
         if parent in excluded:
             return False
         if parent in seen:
@@ -906,8 +949,9 @@ def _desktop_pid_descends_from(pid, ancestors, max_hops=4,
         child_created = parent_created
     # 耗尽 max_hops 且全程未遇证据缺口（缺口均已在循环内返回）：已知
     # 漏判，按 S-B 取舍判没命中（宁可漏判不全排除）
-    logger.debug(f'桌面进程归属耗尽 max_hops={hops} 判没命中'
-                 f'（已知漏判）: pid={pid}')
+    _desktop_debug_throttled(
+        f'desktop-descends-max-hops:{pid}',
+        f'桌面进程归属耗尽 max_hops={hops} 判没命中（已知漏判）: pid={pid}')
     return False
 
 
