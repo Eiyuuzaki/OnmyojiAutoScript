@@ -16,14 +16,14 @@ def test_select_boss_give_up_requires_minimum_click_span():
 
 def test_select_boss_click_interval_and_limit():
     # 首次点击允许
-    assert _select_boss_should_click(0, None, None, 100.0) is True
+    assert _select_boss_should_click(0, None, 100.0) is True
     # 距上次点击不足 5 秒不允许，满 5 秒允许
-    assert _select_boss_should_click(1, 100.0, 100.0, 104.9) is False
-    assert _select_boss_should_click(1, 100.0, 100.0, 105.0) is True
+    assert _select_boss_should_click(1, 100.0, 104.9) is False
+    assert _select_boss_should_click(1, 100.0, 105.0) is True
     # 已点 6 次后点击门控恒为 False，包括满 30 秒时；
     # 放弃由循环内点击前的前置判定收口，不再出现第 7 次点击
-    assert _select_boss_should_click(6, 100.0, 120.0, 125.0) is False
-    assert _select_boss_should_click(6, 100.0, 120.0, 130.0) is False
+    assert _select_boss_should_click(6, 120.0, 125.0) is False
+    assert _select_boss_should_click(6, 120.0, 130.0) is False
     assert _select_boss_should_give_up(6, 100.0, 130.0) is True
 
 
@@ -68,7 +68,9 @@ def test_select_boss_loop_gives_up_after_six_clicks():
     clicks = {'n': 0}
     obj, FakeTimer = _make_select_boss_obj(clock, clicks)
     with patch.object(st, 'Timer', FakeTimer), \
-            patch.object(st.time, 'monotonic', lambda: clock['now']):
+            patch.object(
+                st, 'time',
+                SimpleNamespace(monotonic=lambda: clock['now'])):
         assert obj.select_boss(st.AreaType.DRAGON) is False
     assert clicks['n'] == 6
 
@@ -79,6 +81,8 @@ def test_select_boss_loop_returns_true_when_navigation_appears():
     obj, FakeTimer = _make_select_boss_obj(
         clock, clicks, navigation_after=2)
     with patch.object(st, 'Timer', FakeTimer), \
-            patch.object(st.time, 'monotonic', lambda: clock['now']):
+            patch.object(
+                st, 'time',
+                SimpleNamespace(monotonic=lambda: clock['now'])):
         assert obj.select_boss(st.AreaType.DRAGON) is True
     assert clicks['n'] == 2

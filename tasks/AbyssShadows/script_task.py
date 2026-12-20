@@ -75,7 +75,7 @@ class ClickArea:
 
 
 def _select_boss_should_click(
-    click_times, first_click_at, last_click_at, now,
+    click_times, last_click_at, now,
     max_clicks=6, min_click_interval=5.0
 ):
     """select_boss 点击节流：30 秒容忍窗内最多点击 6 次、间隔至少 5 秒。
@@ -453,7 +453,7 @@ class ScriptTask(GeneralBattle, GameUi, SwitchSoul, AbyssShadowsAssets):
                     logger.info(f"select boss: {area_name.name} failed")
                     return False
                 if not _select_boss_should_click(
-                    click_times, first_click_at, last_click_at, now
+                    click_times, last_click_at, now
                 ):
                     # 节流等待中：不点击，但仍继续检测导航是否已出现
                     self.device.sleep(1)
