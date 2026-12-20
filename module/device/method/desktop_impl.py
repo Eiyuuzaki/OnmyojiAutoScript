@@ -1832,6 +1832,24 @@ def _desktop_write_state_or_log(profile, pid, scene, spawned=None,
     return False
 
 
+def _desktop_write_state_and_clear_pending(profile, pid, scene, spawned=None,
+                                           spawned_identities=None) -> bool:
+    """绑定路径写状态：成功才清启动登记，失败保留登记供下轮合并清理。
+
+    启动登记（oas_launch_pending.json）是兄弟实例排除本实例进程树的
+    证据；状态落盘失败时清掉它会让兄弟实例失去排除依据、可能误认领。
+    """
+    written = _desktop_write_state_or_log(
+        profile, pid, scene, spawned=spawned,
+        spawned_identities=spawned_identities)
+    if written:
+        _desktop_clear_launch_pending(profile)
+    else:
+        logger.warning(
+            f'主 PID={pid} 状态落盘失败（{scene}），保留启动登记待下轮合并清理')
+    return written
+
+
 def _desktop_state_identity_matches(state: dict) -> bool:
     """判断状态文件记录的 PID 是否仍是该档案认领的客户端进程。
 
@@ -2606,10 +2624,9 @@ def desktop_launch_instance(config) -> bool:
         }
         for p, identity in remaining.items():
             identities[p] = _desktop_merge_identity(identities.get(p), identity)
-        _desktop_write_state_or_log(
+        _desktop_write_state_and_clear_pending(
             profile, bound_pid, '按钮启动绑定', spawned=merged,
             spawned_identities=identities)
-        _desktop_clear_launch_pending(profile)
         logger.info(f'已按按钮请求启动客户端实例 PID={bound_pid}')
         return True
 
@@ -3203,11 +3220,10 @@ class DesktopWindow:
                         identities[p] = _desktop_merge_identity(
                             identities.get(p), identity)
                     self._desktop_spawned_identities = identities
-                    _desktop_write_state_or_log(
+                    _desktop_write_state_and_clear_pending(
                         profile, bound_pid, '启动绑定',
                         spawned=self._desktop_spawned_pids,
                         spawned_identities=identities)
-                    _desktop_clear_launch_pending(profile)
                     return True
                 if attempt == 1:
                     logger.warning('第 1 轮启动未就绪，清理本轮客户端后重试')
@@ -3383,24 +3399,34 @@ class DesktopWindow:
                     {'pid': pid, **(identity if isinstance(identity, dict) else {})}
                     for pid, identity in remaining.items()
                 ]
-                _desktop_write_state_or_log(
+                written = _desktop_write_state_or_log(
                     profile, state_pid, '身份不可确认保留状态',
                     spawned=spawned,
                     spawned_identities=remaining)
-                logger.warning(
-                    f'主 PID={state_pid} 仍存活但身份不可确认，保留状态并等待合并清理')
+                if written:
+                    logger.warning(
+                        f'主 PID={state_pid} 仍存活但身份不可确认，保留状态并等待合并清理')
+                else:
+                    logger.error(
+                        f'主 PID={state_pid} 身份不可确认且状态保留写盘失败，'
+                        f'记录可能丢失需人工检查')
             elif remaining:
                 if not state_pid_alive:
                     spawned = [
                         {'pid': pid, **(identity if isinstance(identity, dict) else {})}
                         for pid, identity in remaining.items()
                     ]
-                    _desktop_write_state_or_log(
+                    written = _desktop_write_state_or_log(
                         profile, state_pid, '残留进程写回',
                         spawned=spawned,
                         spawned_identities=remaining)
-                    logger.error(
-                        f'主 PID={state_pid} 已退出，残留进程已写回状态等待清理')
+                    if written:
+                        logger.error(
+                            f'主 PID={state_pid} 已退出，残留进程已写回状态等待清理')
+                    else:
+                        logger.error(
+                            f'主 PID={state_pid} 已退出，残留进程写回失败，'
+                            f'残留记录可能丢失需人工检查')
                 else:
                     logger.warning(
                         f'主 PID={state_pid} 仍存活但身份不可确认，保留状态并等待合并清理')
