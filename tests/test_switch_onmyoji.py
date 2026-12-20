@@ -12,10 +12,36 @@ must keep working unchanged.
 """
 import pytest
 
-from module.base.timer import Timer
 from module.exception import ScriptError
+from tasks.Component.SwitchOnmyoji import switch_onmyoji as switch_module
 from tasks.Component.SwitchOnmyoji.config import Onmyoji
 from tasks.Component.SwitchOnmyoji.switch_onmyoji import SwitchOnmyoji
+
+
+class FakeTimer:
+    """Deterministic Timer stand-in: `limit` is a reached()-call budget.
+
+    switch_role checks `timer.reached()` before screenshot/appear, so a
+    real Timer(0) expires on the very first check and the loop body (and
+    the healthy path) never runs. Counting reached() calls instead makes
+    the timeout fire only after a known number of loop iterations.
+    """
+
+    def __init__(self, limit, count=0):
+        self.budget = int(limit)
+        self.calls = 0
+
+    def start(self):
+        return self
+
+    def reached(self):
+        self.calls += 1
+        return self.calls > self.budget
+
+
+@pytest.fixture(autouse=True)
+def fake_timer(monkeypatch):
+    monkeypatch.setattr(switch_module, 'Timer', FakeTimer)
 
 
 class ScriptedSwitch(SwitchOnmyoji):
@@ -25,14 +51,15 @@ class ScriptedSwitch(SwitchOnmyoji):
     loop control flow of `switch_role` without a Config, a Device or a game.
     """
 
-    def __init__(self, appear_results, timeout=0):
+    def __init__(self, appear_results, timeout=5):
         # deliberately skip BaseTask.__init__: it needs a real Config/Device
         self._appear_results = list(appear_results)
         self._appear_calls = 0
         self.switch_clicks = 0
         self.battle_clicks = 0
         self.ui_clicks = 0
-        # override the real 20s guards so the test does not have to wait
+        # FakeTimer interprets the timeout as a reached()-call budget:
+        # loops get `timeout` iterations before the guard fires
         self.SWITCH_TAB_TIMEOUT = timeout
         self.SWITCH_BATTLE_TIMEOUT = timeout
 
@@ -67,6 +94,11 @@ def test_switch_role_raises_when_battle_list_never_appears():
     with pytest.raises(ScriptError):
         task.switch_role(role=None, battle_dict={'x': object()}, check_img=object())
 
+    # the loop body really ran (appear checked, switch clicked) before the
+    # guard fired — a zero timeout would raise before any of this
+    assert task._appear_calls > 0
+    assert task.switch_clicks > 0
+
 
 def test_switch_role_raises_when_check_icon_never_appears():
     # battle icon visible, confirm icon never does
@@ -74,6 +106,8 @@ def test_switch_role_raises_when_check_icon_never_appears():
 
     with pytest.raises(ScriptError):
         task.switch_role(role=Onmyoji.KAGURA, battle_dict={Onmyoji.KAGURA: object()}, check_img=object())
+
+    assert task.battle_clicks > 0
 
 
 def test_switch_role_still_switches_when_the_flow_is_healthy():
