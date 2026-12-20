@@ -898,12 +898,15 @@ class DesktopIdentityTestCase(unittest.TestCase):
                               'parent': bad_parent},
                     },
                     unknown_result=True))
+                # 桥接父非法属证据缺口（返回 unknown_result）：上方
+                # assertTrue 已钉 True 极性，此处显式传 False 钉
+                # False 极性，不靠默认值
                 self.assertFalse(di._desktop_pid_descends_from(
                     100, {300}, ancestor_created={300: T0},
                     recorded={
                         100: {'created': T0 + 10_000_000,
                               'parent': bad_parent},
-                    }))
+                    }, unknown_result=False))
             # 子创建时间远超桥接记录窗口：记录属上一代 PID，不桥接
             created[100] = T0 + 20_000_000_000
             self.assertTrue(di._desktop_pid_descends_from(
@@ -946,8 +949,7 @@ class DesktopIdentityTestCase(unittest.TestCase):
             Process32FirstW=function(first),
             Process32NextW=function(next_entry))
         with patch.object(
-                di.ctypes, 'windll', SimpleNamespace(kernel32=kernel32),
-                create=True):
+                di, '_win_kernel32', return_value=kernel32):
             self.assertEqual(
                 di._desktop_process_table_snapshot(),
                 {100: 200, 200: 300})
@@ -957,8 +959,7 @@ class DesktopIdentityTestCase(unittest.TestCase):
             Process32FirstW=function(first),
             Process32NextW=function(next_entry))
         with patch.object(
-                di.ctypes, 'windll',
-                SimpleNamespace(kernel32=failed_kernel32), create=True), \
+                di, '_win_kernel32', return_value=failed_kernel32), \
              patch.object(di, '_desktop_warn_throttled') as warn:
             self.assertEqual(di._desktop_process_table_snapshot(), {})
             self.assertTrue(any(
@@ -1116,7 +1117,6 @@ class DesktopIdentityTestCase(unittest.TestCase):
             CloseHandle=close_handle)
         ntdll = SimpleNamespace(
             NtQueryInformationProcess=query_information_process)
-        windll = SimpleNamespace(kernel32=kernel32, ntdll=ntdll)
 
         # pid<=0 与 pid 4（System 终点）不依赖 windll
         self.assertEqual(di._desktop_process_parent_pid(0), 0)
@@ -1124,13 +1124,11 @@ class DesktopIdentityTestCase(unittest.TestCase):
         self.assertEqual(di._desktop_process_parent_pid(4), 0)
 
         with patch.object(
-                di.ctypes, 'WinDLL',
-                lambda name, use_last_error=False: kernel32,
-                create=True), \
+                di, '_win_kernel32', return_value=kernel32), \
              patch.object(
-                 di.ctypes, 'get_last_error', return_value=5,
-                 create=True), \
-             patch.object(di.ctypes, 'windll', windll, create=True):
+                 di, '_win_ntdll', return_value=ntdll), \
+             patch.object(
+                 di, '_win_get_last_error', return_value=5):
             # OpenProcess 失败：查询失败 None
             self.assertIsNone(di._desktop_process_parent_pid(100))
             # NtQuery 失败：None 且句柄被关闭

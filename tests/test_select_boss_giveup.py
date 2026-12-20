@@ -5,6 +5,25 @@ from tasks.AbyssShadows.script_task import (
 import tasks.AbyssShadows.script_task as st
 from types import SimpleNamespace
 from unittest.mock import patch
+import time as _time
+
+
+class _TimeProxy:
+    """time 模块代理：只覆盖 monotonic，其余成员委托真实模块。
+
+    SimpleNamespace(monotonic=...) 替换整个 time 引用名后，路径若
+    用到 time.sleep 等其他成员会 AttributeError；代理模式保留真实
+    模块全部属性、只覆盖 monotonic（select_boss 路径实际只用
+    monotonic，代理为防御性写法）。
+    """
+
+    def __init__(self, monotonic):
+        self._monotonic = monotonic
+
+    def __getattr__(self, name):
+        if name == 'monotonic':
+            return self._monotonic
+        return getattr(_time, name)
 
 
 def test_select_boss_give_up_requires_minimum_click_span():
@@ -70,7 +89,7 @@ def test_select_boss_loop_gives_up_after_six_clicks():
     with patch.object(st, 'Timer', FakeTimer), \
             patch.object(
                 st, 'time',
-                SimpleNamespace(monotonic=lambda: clock['now'])):
+                _TimeProxy(monotonic=lambda: clock['now'])):
         assert obj.select_boss(st.AreaType.DRAGON) is False
     assert clicks['n'] == 6
 
@@ -83,6 +102,6 @@ def test_select_boss_loop_returns_true_when_navigation_appears():
     with patch.object(st, 'Timer', FakeTimer), \
             patch.object(
                 st, 'time',
-                SimpleNamespace(monotonic=lambda: clock['now'])):
+                _TimeProxy(monotonic=lambda: clock['now'])):
         assert obj.select_boss(st.AreaType.DRAGON) is True
     assert clicks['n'] == 2
