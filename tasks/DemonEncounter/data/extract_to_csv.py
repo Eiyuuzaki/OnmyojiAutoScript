@@ -13,9 +13,21 @@ class Extracter:
         self.df = pd.read_csv(self.data_file)
 
     @staticmethod
-    def parse_one(self, value):
-        # 分隔符为 4 个以上连字符，前可带问号；贪婪匹配取最后一个分隔符
-        result = re.search(r"(.*)？?-{4,}(.*)", value)
+    def parse_one(value):
+        # Excel 单元格可能是 NaN/数字/空，非字符串直接跳过，不能让 re 抛错中断整批导入
+        if not isinstance(value, str):
+            return None, None
+        # 与基线一致先规范化：去空白、半角标点转全角、破折号转连字符
+        text = re.sub(r'\s+', '', value)
+        text = (text.replace('?', '？')
+                .replace('!', '！')
+                .replace(',', '，')
+                .replace('—', '-'))
+        if not text:
+            return None, None
+        # 分隔符为「？后接任意个连字符」或「无？的 4 个以上连字符」；
+        # 非贪婪取第一个合法分隔符，题目键与答案都不残留分隔符连字符
+        result = re.match(r'^(.*?)(?:？-{1,}|-{4,})(.*)$', text, re.S)
         if result:
             return result[1], result[2]
         return None, None

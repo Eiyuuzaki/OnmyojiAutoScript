@@ -45,10 +45,30 @@ class GeneralClimb(ConfigBase):
                              seconds=self.limit_time.second)
         return self.limit_time
 
+    @model_validator(mode='before')
+    @classmethod
+    def _clean_run_sequence(cls, data):
+        # 旧配置可能带尾逗号或空段（"pass,ap," / "pass,,ap"），先清理空段再交给 after 校验；
+        # 清理后为空则保留原值，让 valid_run_sequence 报 'run sequence cannot be empty'
+        if isinstance(data, dict):
+            raw = data.get('run_sequence')
+            if isinstance(raw, str):
+                cleaned = ','.join(
+                    part.strip() for part in raw.split(',') if part.strip()
+                )
+                if cleaned and cleaned != raw:
+                    data = {**data, 'run_sequence': cleaned}
+        return data
+
     @property
     def run_sequence_v(self) -> list[str]:
         self.valid_run_sequence()
-        return [climb_type.strip() for climb_type in self.run_sequence.split(',')]
+        # 防御性过滤：属性在校验后被改成含空段的值时也不产出空标签
+        return [
+            climb_type.strip()
+            for climb_type in self.run_sequence.split(',')
+            if climb_type.strip()
+        ]
 
     def get_single_limit_time(self, climb_type: str, default: timedelta = None) -> Optional[timedelta]:
         """
@@ -71,7 +91,10 @@ class GeneralClimb(ConfigBase):
     def valid_run_sequence(self):
         if not self.run_sequence or not self.run_sequence.strip():
             raise ValueError('run sequence cannot be empty')
-        sequence_list = [climb_type.strip() for climb_type in self.run_sequence.split(',')]
+        # 空段（尾逗号等）不算标签：与 _clean_run_sequence 的清洗口径一致，
+        # 校验后属性被改成含空段的值时也不误报未知标签
+        sequence_list = [climb_type.strip() for climb_type in self.run_sequence.split(',')
+                         if climb_type.strip()]
         if not sequence_list or len(sequence_list) < 1:
             raise ValueError('run sequence cannot be empty')
         label_set = {field.replace('_limit', '') for field in type(self).model_fields if field.endswith('_limit')}

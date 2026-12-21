@@ -4,6 +4,18 @@ import math
 from datetime import datetime, timedelta
 
 
+def pending_due(next_runs, wake, now) -> bool:
+    """任一 pending 任务在 antiban 推迟后是否已到期。
+    effective = max(next_run, wake)（wake 为 None 时即 next_run）；
+    任一 effective <= now 返回 True。纯函数，不读时钟、不改状态。
+    """
+    for next_run in next_runs:
+        effective = max(next_run, wake) if wake is not None else next_run
+        if effective <= now:
+            return True
+    return False
+
+
 class AntiBanGuard:
     def __init__(self) -> None:
         self.reset()
