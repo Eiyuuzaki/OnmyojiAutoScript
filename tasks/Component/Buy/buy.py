@@ -17,6 +17,32 @@ from tasks.Component.Buy.assets import BuyAssets
 
 class Buy(BaseTask, BuyAssets):
 
+    @staticmethod
+    def _quantity_action(current, number):
+        """数量调整决策：小于目标加量，大于目标减量，相等则完成。
+        非正读数视为 OCR 失败，只重读。
+        """
+        if current <= 0:
+            return 'retry'
+        if current < number:
+            return 'add'
+        if current > number:
+            return 'sub'
+        return 'done'
+
+    @staticmethod
+    def _settle_decision(current, stable_value, verify_count, number):
+        """停点验证决策：current>number 返回 'sub'；current==number 返回 'done'；
+        current==stable_value 时 verify_count+1>=2 返回 'break' 否则 'wait'；
+        其余（数量已变化且小于目标）返回 'resume'。"""
+        if current > number:
+            return 'sub'
+        if current == number:
+            return 'done'
+        if current == stable_value:
+            return 'break' if verify_count + 1 >= 2 else 'wait'
+        return 'resume'
+
     def buy_one(self, start_click: Union[RuleImage, RuleOcr, RuleClick],
                 check_image: RuleImage):
         """
@@ -75,8 +101,8 @@ class Buy(BaseTask, BuyAssets):
                 reward_timeout = Timer(60).start()
                 while 1:
                     if reward_timeout.reached():
-                        logger.warning('Buy reward animation timeout')
-                        return False
+                        logger.warning('Buy reward animation timeout; purchase succeeded')
+                        break
                     self.screenshot()
                     # 等待动画结束
                     if not self.appear(self.I_UI_REWARD, threshold=0.6):
@@ -137,10 +163,16 @@ class Buy(BaseTask, BuyAssets):
             time.sleep(0.5)
             self.appear_then_click(self.I_BUY_PLUS, interval=0.4)
         else:
-            # 四次截图数字都一样，就可以退出了
+            # 目标数量需连续确认两次，加量时四次读数不变则按当前数量购买
             number_record = []
             ocr_failures = 0
             add_click_count = 0
+            sub_click_count = 0
+            sub_click_failures = 0
+            sub_gated_count = 0
+            settling = False
+            stable_value = None
+            verify_count = 0
             clear_add_click_record = number > 10
             ocr_timer = Timer(0.8)
             ocr_timer.start()
@@ -151,19 +183,12 @@ class Buy(BaseTask, BuyAssets):
                     return False
                 self.screenshot()
 
-                if self.appear_then_click(self.I_BUY_ADD, interval=0.8):
-                    if not clear_add_click_record:
-                        continue
-                    add_click_count += 1
-                    if add_click_count >= 7:
-                        self.device.click_record_remove(self.I_BUY_ADD)
-                        add_click_count = 0
-
                 if not ocr_timer.reached():
                     continue
                 ocr_timer.reset()
                 current = self.O_BUY_NUMBER.ocr(self.device.image)
-                if current == 0:
+                action = self._quantity_action(current, number)
+                if action == 'retry':
                     # OCR 失败哨兵不计入稳定性判断，连续失败直接中止购买
                     ocr_failures += 1
                     number_record.clear()
@@ -173,13 +198,61 @@ class Buy(BaseTask, BuyAssets):
                         return False
                     continue
                 ocr_failures = 0
-                if current >= number:
-                    break
-                number_record.append(current)
-                if len(number_record) >= 4:
-                    if number_record[0] == number_record[1] == number_record[2] == number_record[3]:
+
+                if settling:
+                    decision = self._settle_decision(current, stable_value, verify_count, number)
+                    if decision == 'break':
                         break
-                    number_record.pop(0)
+                    if decision == 'wait':
+                        verify_count += 1
+                        continue
+                    settling = False
+                    if decision == 'done':
+                        number_record = [current]
+                        continue
+                    if decision == 'resume':
+                        number_record = [current]
+                    else:
+                        number_record.clear()
+
+                if number_record and current != number_record[-1]:
+                    number_record.clear()
+                number_record.append(current)
+                if action == 'done':
+                    if len(number_record) >= 2:
+                        break
+                elif action == 'add':
+                    if len(number_record) >= 4:
+                        settling = True
+                        stable_value = current
+                        verify_count = 0
+                        number_record.clear()
+                        continue
+                    if self.appear_then_click(self.I_BUY_ADD, interval=0.8) and clear_add_click_record:
+                        add_click_count += 1
+                        if add_click_count >= 7:
+                            self.device.click_record_remove(self.I_BUY_ADD)
+                            add_click_count = 0
+                elif action == 'sub':
+                    number_record.clear()
+                    if self.appear_then_click(self.I_BUY_SUB, interval=0.8):
+                        sub_click_failures = 0
+                        sub_gated_count = 0
+                        sub_click_count += 1
+                        if sub_click_count >= 7:
+                            self.device.click_record_remove(self.I_BUY_SUB)
+                            sub_click_count = 0
+                    else:
+                        if self.appear(self.I_BUY_SUB):
+                            sub_gated_count += 1
+                            if sub_gated_count >= 8:
+                                logger.warning('Buy quantity decrease button click repeatedly gated; abort purchase')
+                                return False
+                        else:
+                            sub_click_failures += 1
+                            if sub_click_failures >= 4:
+                                logger.warning('Buy quantity decrease button unavailable; abort purchase')
+                                return False
 
         # 购买确认
         purchase_timeout = Timer(60).start()
@@ -194,8 +267,8 @@ class Buy(BaseTask, BuyAssets):
                 reward_timeout = Timer(60).start()
                 while 1:
                     if reward_timeout.reached():
-                        logger.warning('Buy reward animation timeout')
-                        return False
+                        logger.warning('Buy reward animation timeout; purchase succeeded')
+                        break
                     self.screenshot()
                     # 等待动画结束
                     if not self.appear(self.I_UI_REWARD, threshold=0.6):
@@ -373,8 +446,8 @@ class Buy(BaseTask, BuyAssets):
                 reward_timeout = Timer(60).start()
                 while 1:
                     if reward_timeout.reached():
-                        logger.warning('Buy reward animation timeout')
-                        return False
+                        logger.warning('Buy reward animation timeout; purchase succeeded')
+                        return True
                     self.screenshot()
                     # 等待动画结束
                     if not self.appear(self.I_UI_REWARD, threshold=0.6):

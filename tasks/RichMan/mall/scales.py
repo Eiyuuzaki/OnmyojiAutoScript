@@ -52,8 +52,15 @@ class Scales(Buy, MallNavbar):
             time.sleep(0.5)
             self.appear_then_click(self.I_BUY_PLUS, interval=0.4)
         else:
-            # 四次截图数字都一样，就可以退出了
+            # 目标数量需连续确认两次，加量时四次读数不变则按当前数量购买
             number_record = []
+            ocr_failures = 0
+            sub_click_failures = 0
+            sub_gated_count = 0
+            sub_click_count = 0
+            settling = False
+            stable_value = None
+            verify_count = 0
             quantity_timeout = Timer(120).start()
             while 1:
                 if quantity_timeout.reached():
@@ -61,16 +68,65 @@ class Scales(Buy, MallNavbar):
                     return False
                 self.screenshot()
                 current = self.O_BUY_NUMBER.ocr(self.device.image)
-                if current >= number:
-                    break
-                number_record.append(current)
-                if len(number_record) >= 4:
-                    if number_record[0] == number_record[1] == number_record[2] == number_record[3]:
-                        break
-                    number_record.pop(0)
-
-                if self.appear_then_click(self.I_BUY_ADD, interval=0.6):
+                action = self._quantity_action(current, number)
+                if action == 'retry':
+                    ocr_failures += 1
+                    number_record.clear()
+                    logger.warning('Scales buy quantity OCR failed: %s', current)
+                    if ocr_failures >= 4:
+                        logger.warning('Scales buy quantity OCR failed repeatedly')
+                        return False
                     continue
+                ocr_failures = 0
+                if settling:
+                    decision = self._settle_decision(current, stable_value, verify_count, number)
+                    if decision == 'break':
+                        break
+                    if decision == 'wait':
+                        verify_count += 1
+                        continue
+                    settling = False
+                    if decision == 'done':
+                        number_record = [current]
+                        continue
+                    if decision == 'resume':
+                        number_record = [current]
+                    else:
+                        number_record.clear()
+                if number_record and current != number_record[-1]:
+                    number_record.clear()
+                number_record.append(current)
+                if action == 'done':
+                    if len(number_record) >= 2:
+                        break
+                elif action == 'add':
+                    if len(number_record) >= 4:
+                        settling = True
+                        stable_value = current
+                        verify_count = 0
+                        number_record.clear()
+                        continue
+                    self.appear_then_click(self.I_BUY_ADD, interval=0.6)
+                elif action == 'sub':
+                    number_record.clear()
+                    if self.appear_then_click(self.I_BUY_SUB, interval=0.6):
+                        sub_click_failures = 0
+                        sub_gated_count = 0
+                        sub_click_count += 1
+                        if sub_click_count >= 7:
+                            self.device.click_record_remove(self.I_BUY_SUB)
+                            sub_click_count = 0
+                    else:
+                        if self.appear(self.I_BUY_SUB):
+                            sub_gated_count += 1
+                            if sub_gated_count >= 8:
+                                logger.warning('Scales buy quantity decrease button click repeatedly gated; abort purchase')
+                                return False
+                        else:
+                            sub_click_failures += 1
+                            if sub_click_failures >= 4:
+                                logger.warning('Scales buy quantity decrease button unavailable; abort purchase')
+                                return False
         return True
 
     def _scales_buy_more(self, start_click, number: int = None) -> bool:
@@ -133,8 +189,8 @@ class Scales(Buy, MallNavbar):
                 dismiss_timeout = Timer(120).start()
                 while 1:
                     if dismiss_timeout.reached():
-                        logger.warning('Dismiss scales sea reward timeout')
-                        return False
+                        logger.warning('Dismiss scales sea reward timeout; purchase succeeded')
+                        return True
                     self.screenshot()
                     if not self.appear(self.I_SCA_SIX_STAR):
                         break

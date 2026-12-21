@@ -209,7 +209,8 @@ class BuyTest(unittest.TestCase):
         buy = self.make_buy()
         buy.appear.side_effect = lambda target, **kwargs: target is buy.I_BUY_PLUS
         buy.appear_then_click.side_effect = lambda target, **kwargs: target is buy.I_BUY_ADD
-        buy.O_BUY_NUMBER.ocr.side_effect = [1, 2, 3, 4, 5, 6, 20]
+        # 新契约：先 OCR 再点击加号，目标数量 20 需连续两次读数确认
+        buy.O_BUY_NUMBER.ocr.side_effect = [1, 2, 3, 4, 5, 6, 7, 20, 20]
         buy.ui_reward_appear_click.return_value = True
         self.assertTrue(buy.buy_more(buy.start_click, 20))
         self.assertEqual(buy.appear_then_click.call_count, 7)

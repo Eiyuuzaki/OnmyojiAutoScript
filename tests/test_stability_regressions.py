@@ -142,11 +142,16 @@ class BuyClickProtectionTests(unittest.TestCase):
             return t
         task = SimpleNamespace(
             screenshot=Mock(), device=device,
-            O_BUY_NUMBER=SimpleNamespace(ocr=Mock(side_effect=lambda _: number if len(add_clicks) >= 8 else len(add_clicks))),
+            # 新契约：先 OCR 再决定加/减，且数量决策由 Buy 静态方法提供
+            O_BUY_NUMBER=SimpleNamespace(
+                ocr=Mock(side_effect=lambda _: number if len(add_clicks) >= 8 else len(add_clicks) + 1)
+            ),
             ui_reward_appear_click=Mock(return_value=True),
             click=Mock(return_value=False),
             I_BUY_PLUS=Buy.I_BUY_PLUS, I_BUY_ADD=Buy.I_BUY_ADD,
             I_UI_REWARD=object(), C_BUY_MORE=object(),
+            _quantity_action=Buy._quantity_action,
+            _settle_decision=Buy._settle_decision,
         )
         task.appear = lambda rule, **kwargs: rule is Buy.I_BUY_PLUS
         def add(rule, **kwargs):
