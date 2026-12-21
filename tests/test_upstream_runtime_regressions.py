@@ -25,8 +25,13 @@ class WaitUntilTests(unittest.TestCase):
         config = SimpleNamespace(
             start_watching=Mock(), update_scheduler=Mock(), should_reload=Mock(return_value=False),
             pending_task=[], waiting_task=[],
+            script=SimpleNamespace(anti_ban=None),
         )
-        return SimpleNamespace(config=config, instance_guard=None)
+        return SimpleNamespace(
+            config=config,
+            instance_guard=None,
+            anti_ban_guard=SimpleNamespace(wake_time=Mock(return_value=None)),
+        )
 
     def test_due_task_interrupts_wait_without_mtime_change(self):
         script = self.make_script()
@@ -48,6 +53,34 @@ class WaitUntilTests(unittest.TestCase):
         with patch('script.time.sleep', side_effect=[None, AssertionError('due task did not interrupt')]):
             with self.assertRaisesRegex(ValueError, 'invalid schedule'):
                 Script.wait_until(script, datetime.now() + timedelta(hours=1))
+
+    def test_pending_task_respects_antiban_wake_time(self):
+        script = self.make_script()
+        clock = {'mono': 1000.0, 'current': datetime(2026, 1, 1, 12, 0, 0)}
+        wake = clock['current'] + timedelta(minutes=30)
+
+        class _FakeDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock['current']
+
+        def wait(seconds):
+            clock['mono'] += seconds
+            clock['current'] += timedelta(seconds=seconds)
+            return False
+
+        script._stop_event = SimpleNamespace(is_set=Mock(return_value=False), wait=wait)
+        script.anti_ban_guard = SimpleNamespace(wake_time=Mock(return_value=wake))
+        script.config.update_scheduler.side_effect = lambda: script.config.pending_task.append(
+            SimpleNamespace(next_run=clock['current'] - timedelta(seconds=1))
+        )
+
+        with patch('script.datetime', _FakeDatetime), \
+                patch('script.time', SimpleNamespace(monotonic=lambda: clock['mono'])):
+            self.assertTrue(Script.wait_until(script, clock['current'] + timedelta(seconds=10)))
+
+        self.assertEqual(script.config.update_scheduler.call_count, 3)
+        script.anti_ban_guard.wake_time.assert_called_with(clock['current'], None)
 
 
 class ConsoleFailureTests(unittest.TestCase):
