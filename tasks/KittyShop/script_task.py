@@ -77,7 +77,13 @@ class ScriptTask(GameUi, ActivityShikigamiAssets, KittyShopAssets):
         # Farming 本身可能持续较久，用无进展超时而不是总时长超时；
         # 进展信号 = 成功点击 / 画面变化 / 主旗标出现状态翻转，
         # 猫全忙等正常等待期间画面仍在动，不会被误杀
+        # 硬上限仅防动画型卡死无限重置无进展计时
+        farming_hard_cap_seconds = (
+            self.config.model.kitty_shop.kitty_shop_config
+            .farming_hard_cap_seconds
+        )
         no_progress_timer = Timer(300).start()
+        hard_timer = Timer(farming_hard_cap_seconds).start()
         previous_thumb = None
         previous_main_flag = None
         while 1:
@@ -98,6 +104,9 @@ class ScriptTask(GameUi, ActivityShikigamiAssets, KittyShopAssets):
                 break
             if no_progress_timer.reached():
                 raise GameStuckError('KittyShop: farming made no progress for 300s')
+            if hard_timer.reached():
+                raise GameStuckError(
+                    f'KittyShop: farming exceeded {farming_hard_cap_seconds}s hard cap')
             if self.config.model.kitty_shop.kitty_shop_config.kitty_quit_when_finished:
                 if self.appear_then_click(self.I_UI_CONFIRM, interval=0.7):
                     no_progress_timer.reset()

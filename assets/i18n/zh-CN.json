@@ -152,5 +152,7 @@
   "green_mark_name": "绿标式神名称",
   "green_mark_name_help": "仅当绿标按式神名匹配时生效，填写目标式神名",
   "Chess": "百鬼棋局",
-  "chess_config": "百鬼棋局配置"
+  "chess_config": "百鬼棋局配置",
+  "farming_hard_cap_seconds": "刷取硬上限（秒）",
+  "farming_hard_cap_seconds_help": "刷取流程的硬上限秒数，仅用于防止动画型卡死导致无限等待，正常刷取时长远小于该值。下限 600 秒，填得过小可能误杀正常等待。默认 7200 秒。"
 }
