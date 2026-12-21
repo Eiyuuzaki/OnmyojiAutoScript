@@ -57,17 +57,22 @@ def step_plan():
 
 
 class OfflineBattleWait(BattleWait):
-    def __init__(self, clock, outcomes, mutate_names=False):
+    def __init__(self, clock, outcomes, mutate_names=False, changing_frames=False):
         self.clock = clock
         self.outcomes = list(outcomes)
         self.screenshots = 0
         self.step_calls = 0
         self.mutate_names = mutate_names
+        self.changing_frames = changing_frames
         self.device = SimpleNamespace()
 
     def screenshot(self):
         self.screenshots += 1
         self.clock.now += 1.0
+        if self.changing_frames:
+            # 每帧较参考帧平均差 > 8.0，持续产生参考帧进展，避免 600s 无进展超时
+            value = (self.screenshots * 16) % 256
+            self.device.image = np.full((32, 32, 3), value, dtype=np.uint8)
 
     def _bw_setup_probe(self, pub, pri):
         if self.mutate_names:
@@ -84,11 +89,24 @@ class OfflineBattleWait(BattleWait):
 
 def test_mf2_battle_wait_busy_resets_progress_timeout(fake_runtime, monkeypatch):
     enable_only(monkeypatch, {'step'})
-    task = OfflineBattleWait(fake_runtime, [HookSignal.BUSY] * 350 + [HookSignal.DONE])
+    # BUSY 连续上限 20 次：前 20 次 BUSY 仍重置无进展计时，之后不再重置。
+    # BUSY 20 次后再持续 CONTINUE，无进展计时从第 20 次重置点起算 600s。
+    task = OfflineBattleWait(fake_runtime, [HookSignal.BUSY] * 20 + [HookSignal.CONTINUE])
 
-    assert task.battle_wait_with_strategy(battle_wait_plan=step_plan()) is False
-    assert task.screenshots == 351
-    assert task.step_calls == 351
+    with pytest.raises(GameStuckError, match='Battle wait timeout'):
+        task.battle_wait_with_strategy(battle_wait_plan=step_plan())
+    assert task.screenshots == 621
+    assert task.step_calls == 620
+    assert runtime._battle_active is False
+
+    # 超出上限的 BUSY 不再重置无进展计时：700 次 BUSY 同样在 600s 处超时
+    fake_runtime.now = 1000.0
+    task = OfflineBattleWait(fake_runtime, [HookSignal.BUSY] * 700)
+
+    with pytest.raises(GameStuckError, match='Battle wait timeout'):
+        task.battle_wait_with_strategy(battle_wait_plan=step_plan())
+    assert task.screenshots == 621
+    assert task.step_calls == 620
     assert runtime._battle_active is False
 
 
@@ -98,14 +116,15 @@ def test_mf2_battle_wait_no_progress_raises(fake_runtime, monkeypatch):
 
     with pytest.raises(GameStuckError, match='Battle wait timeout'):
         task.battle_wait_with_strategy(battle_wait_plan=step_plan())
-    assert task.screenshots == 301
-    assert task.step_calls == 300
+    assert task.screenshots == 601
+    assert task.step_calls == 600
     assert runtime._battle_active is False
 
 
 def test_mf2_battle_wait_hard_cap_1800_and_reentrancy(fake_runtime, monkeypatch):
     enable_only(monkeypatch, {'step'})
-    task = OfflineBattleWait(fake_runtime, [HookSignal.BUSY])
+    # 画面持续变化使无进展计时不断重置，才能触达 1800s 硬上限
+    task = OfflineBattleWait(fake_runtime, [HookSignal.BUSY], changing_frames=True)
 
     with pytest.raises(GameStuckError, match='Battle wait timeout'):
         task.battle_wait_with_strategy(battle_wait_plan=step_plan())
@@ -147,16 +166,24 @@ def test_mf2_battle_frame_progress_detects_changed_frames_only():
     _, changed = task._battle_frame_progress(thumb)
     assert changed is False
 
+    # 参考帧阈值 8.0：帧间小抖动 +5（> 旧阈值 2.0 但 <= 8.0）不算进展
     task.device.image = np.full((32, 32, 3), 5, dtype=np.uint8)
-    _, changed = task._battle_frame_progress(thumb)
-    assert changed is True
-
-    # 平均差 2.0 不严格大于阈值 2.0，不算进展
-    task.device.image = np.full((32, 32, 3), 2, dtype=np.uint8)
     _, changed = task._battle_frame_progress(thumb)
     assert changed is False
 
-    # 形状变化不沿用旧缩略图，也不算进展
+    # 平均差恰好 8.0 不严格大于阈值 8.0，不算进展
+    task.device.image = np.full((32, 32, 3), 8, dtype=np.uint8)
+    _, changed = task._battle_frame_progress(thumb)
+    assert changed is False
+
+    # 与参考帧平均差 9.0（单像素 36）> 8.0 算进展
+    changed_frame = np.zeros((32, 32, 3), dtype=np.uint8)
+    changed_frame[0, 0] = 36
+    task.device.image = changed_frame
+    _, changed = task._battle_frame_progress(thumb)
+    assert changed is True
+
+    # 形状变化重建参考帧，不沿用旧缩略图也不算进展
     task.device.image = np.zeros((48, 32, 3), dtype=np.uint8)
     new_thumb, changed = task._battle_frame_progress(thumb)
     assert new_thumb.shape == (3, 2, 3) and changed is False
